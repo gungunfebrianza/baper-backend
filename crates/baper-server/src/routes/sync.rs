@@ -1,0 +1,328 @@
+use crate::auth::{verify_vault_owner, AuthContext};
+use crate::db::now_ms;
+use crate::error::{AppError, AppResult};
+use crate::state::AppState;
+use axum::extract::{Path, Query, State};
+use axum::Json;
+use baper_sync_proto::{
+    is_valid_sha256, CommitOp, CommitRequest, CommitResponse, CommittedFile, ConflictDetail, FileEntry,
+    ManifestResponse,
+};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::Deserialize;
+
+const MAX_COMMIT_OPS: usize = 500;
+
+#[derive(Debug, Deserialize)]
+pub struct ManifestQuery {
+    #[serde(default)]
+    pub include_deleted: bool,
+}
+
+/// `GET /v1/vaults/{id}/manifest` — full vault snapshot at current `seq` for initial clone.
+pub async fn get_manifest(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(vault_id): Path<String>,
+    Query(q): Query<ManifestQuery>,
+) -> AppResult<Json<ManifestResponse>> {
+    let resp = state
+        .db
+        .run(move |conn| {
+            verify_vault_owner(conn, &vault_id, &auth.user_id)?;
+            let seq: i64 = conn.query_row("SELECT latest_seq FROM vaults WHERE id = ?1", [&vault_id], |r| r.get(0))?;
+            let sql = if q.include_deleted {
+                "SELECT path, rev, hash, size, mtime_ms, deleted, updated_by, updated_at
+                 FROM files WHERE vault_id = ?1 ORDER BY path ASC"
+            } else {
+                "SELECT path, rev, hash, size, mtime_ms, deleted, updated_by, updated_at
+                 FROM files WHERE vault_id = ?1 AND deleted = 0 ORDER BY path ASC"
+            };
+            let mut stmt = conn.prepare(sql)?;
+            let files = stmt
+                .query_map([&vault_id], |r| {
+                    Ok(FileEntry {
+                        path: r.get(0)?,
+                        rev: r.get(1)?,
+                        hash: r.get(2)?,
+                        size: r.get(3)?,
+                        mtime_ms: r.get(4)?,
+                        deleted: r.get::<_, i64>(5)? != 0,
+                        updated_by: r.get(6)?,
+                        updated_at: r.get(7)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(ManifestResponse { vault_id, seq, files })
+        })
+        .await?;
+    Ok(Json(resp))
+}
+
+fn validate_basic_path(raw: &str) -> AppResult<String> {
+    let trimmed = raw.trim().replace('\\', "/");
+    if trimmed.is_empty() || trimmed.starts_with('/') || trimmed.ends_with('/') {
+        return Err(AppError::BadRequest(format!("invalid path: {raw}")));
+    }
+    if trimmed.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..") {
+        return Err(AppError::BadRequest(format!("path traversal rejected: {raw}")));
+    }
+    Ok(trimmed)
+}
+
+#[derive(Debug)]
+struct CurrentRow {
+    rev: i64,
+    hash: String,
+    size: i64,
+    deleted: bool,
+}
+
+fn fetch_file(conn: &Connection, vault_id: &str, path: &str) -> AppResult<Option<CurrentRow>> {
+    conn.query_row(
+        "SELECT rev, hash, size, deleted FROM files WHERE vault_id = ?1 AND path = ?2",
+        params![vault_id, path],
+        |r| Ok(CurrentRow { rev: r.get(0)?, hash: r.get(1)?, size: r.get(2)?, deleted: r.get::<_, i64>(3)? != 0 }),
+    )
+    .optional()
+    .map_err(AppError::from)
+}
+
+fn check_case_collision(conn: &Connection, vault_id: &str, path: &str, path_lower: &str) -> AppResult<Option<String>> {
+    conn.query_row(
+        "SELECT path FROM files WHERE vault_id = ?1 AND path_lower = ?2 AND path != ?3 AND deleted = 0 LIMIT 1",
+        params![vault_id, path_lower, path],
+        |r| r.get(0),
+    )
+    .optional()
+    .map_err(AppError::from)
+}
+
+/// `POST /v1/vaults/{id}/commit` — atomic batch commit with optimistic `base_rev` CAS.
+pub async fn commit_changes(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(vault_id): Path<String>,
+    Json(req): Json<CommitRequest>,
+) -> AppResult<Json<CommitResponse>> {
+    if req.ops.is_empty() {
+        return Err(AppError::BadRequest("commit ops cannot be empty".into()));
+    }
+    if req.ops.len() > MAX_COMMIT_OPS {
+        return Err(AppError::BadRequest(format!("too many ops in one commit (max {MAX_COMMIT_OPS})")));
+    }
+
+    let now = now_ms();
+    let max_blob = state.config.max_blob_bytes as i64;
+    let blobs_store = state.blobs.clone();
+    let resp = state
+        .db
+        .run(move |conn| {
+            let tx = conn.transaction()?;
+            verify_vault_owner(&tx, &vault_id, &auth.user_id)?;
+
+            let (mut latest_seq, quota_bytes): (i64, Option<i64>) = tx.query_row(
+                "SELECT latest_seq, quota_bytes FROM vaults WHERE id = ?1",
+                [&vault_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let mut total_bytes: i64 = tx.query_row(
+                "SELECT COALESCE(SUM(size), 0) FROM files WHERE vault_id = ?1 AND deleted = 0",
+                [&vault_id],
+                |r| r.get(0),
+            )?;
+
+            // Flatten Rename ops into Delete(from) + Put(to) while checking all conflicts first.
+            enum FlatOp {
+                Put { path: String, base_rev: i64, hash: String, size: i64, mtime_ms: i64 },
+                Delete { path: String, base_rev: i64 },
+            }
+
+            let mut flat = Vec::with_capacity(req.ops.len());
+            for op in req.ops {
+                match op {
+                    CommitOp::Put { path, base_rev, hash, size, mtime_ms } => {
+                        let path = validate_basic_path(&path)?;
+                        let hash = hash.trim().to_lowercase();
+                        if !is_valid_sha256(&hash) {
+                            return Err(AppError::BadRequest(format!("invalid sha256 for {path}")));
+                        }
+                        if size < 0 || size > max_blob {
+                            return Err(AppError::PayloadTooLarge(format!("invalid size for {path}")));
+                        }
+                        flat.push(FlatOp::Put { path, base_rev, hash, size, mtime_ms });
+                    }
+                    CommitOp::Delete { path, base_rev } => {
+                        let path = validate_basic_path(&path)?;
+                        flat.push(FlatOp::Delete { path, base_rev });
+                    }
+                    CommitOp::Rename { from_path, from_base_rev, to_path, to_base_rev, hash, size, mtime_ms } => {
+                        let from_path = validate_basic_path(&from_path)?;
+                        let to_path = validate_basic_path(&to_path)?;
+                        let hash = hash.trim().to_lowercase();
+                        if !is_valid_sha256(&hash) {
+                            return Err(AppError::BadRequest(format!("invalid sha256 for {to_path}")));
+                        }
+                        if size < 0 || size > max_blob {
+                            return Err(AppError::PayloadTooLarge(format!("invalid size for {to_path}")));
+                        }
+                        flat.push(FlatOp::Delete { path: from_path, base_rev: from_base_rev });
+                        flat.push(FlatOp::Put { path: to_path, base_rev: to_base_rev, hash, size, mtime_ms });
+                    }
+                }
+            }
+
+            let mut conflicts = Vec::new();
+            let mut committed = Vec::with_capacity(flat.len());
+
+            for op in flat {
+                match op {
+                    FlatOp::Put { path, base_rev, hash, size, mtime_ms } => {
+                        // Blob must be uploaded before commit references it.
+                        let blob_exists: bool =
+                            tx.query_row("SELECT EXISTS(SELECT 1 FROM blobs WHERE hash = ?1)", [&hash], |r| r.get(0))?;
+                        if !blob_exists || !blobs_store.exists(&hash) {
+                            return Err(AppError::BadRequest(format!(
+                                "blob {hash} for {path} must be uploaded before commit"
+                            )));
+                        }
+
+                        let cur = fetch_file(&tx, &vault_id, &path)?;
+                        let cur_rev = cur.as_ref().map_or(0, |c| c.rev);
+                        if cur_rev != base_rev {
+                            conflicts.push(ConflictDetail {
+                                path,
+                                expected_rev: base_rev,
+                                current_rev: cur_rev,
+                                current_hash: cur.as_ref().map_or_else(String::new, |c| c.hash.clone()),
+                                current_deleted: cur.as_ref().is_some_and(|c| c.deleted),
+                                reason: "revision mismatch".into(),
+                            });
+                            continue;
+                        }
+
+                        let path_lower = path.to_lowercase();
+                        if let Some(other) = check_case_collision(&tx, &vault_id, &path, &path_lower)? {
+                            conflicts.push(ConflictDetail {
+                                path,
+                                expected_rev: base_rev,
+                                current_rev: cur_rev,
+                                current_hash: String::new(),
+                                current_deleted: false,
+                                reason: format!("case-insensitive path collision with existing file '{other}'"),
+                            });
+                            continue;
+                        }
+
+                        let old_live_size = cur.as_ref().filter(|c| !c.deleted).map_or(0, |c| c.size);
+                        let next_total = total_bytes - old_live_size + size;
+                        if let Some(quota) = quota_bytes {
+                            if next_total > quota {
+                                return Err(AppError::QuotaExceeded(format!(
+                                    "vault quota of {quota} bytes exceeded"
+                                )));
+                            }
+                        }
+                        total_bytes = next_total;
+
+                        let next_rev = cur_rev + 1;
+                        latest_seq += 1;
+                        tx.execute(
+                            "INSERT INTO files (
+                                vault_id, path, path_lower, rev, hash, size, mtime_ms,
+                                deleted, deleted_at, updated_by, updated_at
+                             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, NULL, ?8, ?9)
+                             ON CONFLICT(vault_id, path) DO UPDATE SET
+                                path_lower = excluded.path_lower,
+                                rev = excluded.rev,
+                                hash = excluded.hash,
+                                size = excluded.size,
+                                mtime_ms = excluded.mtime_ms,
+                                deleted = 0,
+                                deleted_at = NULL,
+                                updated_by = excluded.updated_by,
+                                updated_at = excluded.updated_at",
+                            params![vault_id, path, path_lower, next_rev, hash, size, mtime_ms, auth.device_id, now],
+                        )?;
+                        tx.execute(
+                            "INSERT INTO changes (vault_id, seq, path, rev, hash, size, mtime_ms, deleted, device_id, created_at)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9)",
+                            params![vault_id, latest_seq, path, next_rev, hash, size, mtime_ms, auth.device_id, now],
+                        )?;
+                        tx.execute(
+                            "INSERT INTO revisions (vault_id, path, rev, hash, size, mtime_ms, deleted, device_id, created_at)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8)",
+                            params![vault_id, path, next_rev, hash, size, mtime_ms, auth.device_id, now],
+                        )?;
+                        committed.push(CommittedFile { path, rev: next_rev, seq: latest_seq, deleted: false });
+                    }
+                    FlatOp::Delete { path, base_rev } => {
+                        let cur = fetch_file(&tx, &vault_id, &path)?;
+                        let cur_rev = cur.as_ref().map_or(0, |c| c.rev);
+                        if cur_rev != base_rev {
+                            conflicts.push(ConflictDetail {
+                                path,
+                                expected_rev: base_rev,
+                                current_rev: cur_rev,
+                                current_hash: cur.as_ref().map_or_else(String::new, |c| c.hash.clone()),
+                                current_deleted: cur.as_ref().is_some_and(|c| c.deleted),
+                                reason: "revision mismatch".into(),
+                            });
+                            continue;
+                        }
+                        if let Some(c) = cur.as_ref() {
+                            if !c.deleted {
+                                total_bytes = (total_bytes - c.size).max(0);
+                            }
+                        }
+                        let next_rev = cur_rev + 1;
+                        latest_seq += 1;
+                        let path_lower = path.to_lowercase();
+                        let prev_hash = cur.as_ref().map_or_else(String::new, |c| c.hash.clone());
+                        tx.execute(
+                            "INSERT INTO files (
+                                vault_id, path, path_lower, rev, hash, size, mtime_ms,
+                                deleted, deleted_at, updated_by, updated_at
+                             ) VALUES (?1, ?2, ?3, ?4, '', 0, ?5, 1, ?5, ?6, ?5)
+                             ON CONFLICT(vault_id, path) DO UPDATE SET
+                                rev = excluded.rev,
+                                hash = '',
+                                size = 0,
+                                mtime_ms = excluded.mtime_ms,
+                                deleted = 1,
+                                deleted_at = excluded.deleted_at,
+                                updated_by = excluded.updated_by,
+                                updated_at = excluded.updated_at",
+                            params![vault_id, path, path_lower, next_rev, now, auth.device_id],
+                        )?;
+                        tx.execute(
+                            "INSERT INTO changes (vault_id, seq, path, rev, hash, size, mtime_ms, deleted, device_id, created_at)
+                             VALUES (?1, ?2, ?3, ?4, '', 0, ?5, 1, ?6, ?5)",
+                            params![vault_id, latest_seq, path, next_rev, now, auth.device_id],
+                        )?;
+                        tx.execute(
+                            "INSERT INTO revisions (vault_id, path, rev, hash, size, mtime_ms, deleted, device_id, created_at)
+                             VALUES (?1, ?2, ?3, ?4, 0, ?5, 1, ?6, ?5)",
+                            params![vault_id, path, next_rev, prev_hash, now, auth.device_id],
+                        )?;
+                        committed.push(CommittedFile { path, rev: next_rev, seq: latest_seq, deleted: true });
+                    }
+                }
+            }
+
+            if !conflicts.is_empty() {
+                // Transaction drops and rolls back atomically.
+                return Err(AppError::Conflict(conflicts));
+            }
+
+            tx.execute(
+                "UPDATE vaults SET latest_seq = ?1, updated_at = ?2 WHERE id = ?3",
+                params![latest_seq, now, vault_id],
+            )?;
+            tx.commit()?;
+            Ok(CommitResponse { vault_id, latest_seq, committed })
+        })
+        .await?;
+
+    Ok(Json(resp))
+}

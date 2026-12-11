@@ -8,7 +8,7 @@ pub mod state;
 
 use crate::state::AppState;
 use axum::extract::State;
-use axum::routing::get;
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use baper_sync_proto::HealthResponse;
 use tower_http::cors::{Any, CorsLayer};
@@ -23,7 +23,11 @@ pub fn build_router(state: AppState) -> Router {
             "/v1/vaults/{id}",
             get(routes::vaults::get_vault).patch(routes::vaults::update_vault).delete(routes::vaults::delete_vault),
         )
+        .route("/v1/vaults/{id}/manifest", get(routes::sync::get_manifest))
         .route("/v1/vaults/{id}/changes", get(routes::changes::list_changes))
+        .route("/v1/vaults/{id}/blobs/missing", post(routes::blobs::check_missing_blobs))
+        .route("/v1/vaults/{id}/blobs/{hash}", put(routes::blobs::upload_blob).get(routes::blobs::download_blob))
+        .route("/v1/vaults/{id}/commit", post(routes::sync::commit_changes))
         .route(
             "/v1/profile/settings",
             get(routes::profile::get_profile_settings).put(routes::profile::put_profile_settings),
@@ -209,5 +213,217 @@ mod tests {
         let p2: ProfileSettings = serde_json::from_slice(&r2.into_body().collect().await.unwrap().to_bytes()).unwrap();
         assert_eq!(p2.rev, 2);
         assert_eq!(p2.settings["theme"], "light");
+    }
+
+    #[tokio::test]
+    async fn full_sync_flow_dedup_commit_conflict_and_manifest() {
+        use axum::http::header::{ETAG, IF_NONE_MATCH};
+        use baper_sync_proto::{
+            sha256_hex, BlobUploadResponse, CommitOp, CommitRequest, CommitResponse, ConflictResponse,
+            ManifestResponse, MissingBlobsRequest, MissingBlobsResponse,
+        };
+
+        let t = TestApp::new();
+        let auth_hdr = format!("Bearer {}", t.token);
+
+        // 1. Create vault
+        let resp = t
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/vaults")
+                    .header(AUTHORIZATION, &auth_hdr)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&CreateVaultRequest {
+                            name: "Notes".into(),
+                            e2ee: false,
+                            e2ee_salt: None,
+                            e2ee_check: None,
+                        })
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let vault: VaultInfo = serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+
+        let content1 = b"# Hello from Mac\n".to_vec();
+        let hash1 = sha256_hex(&content1);
+
+        // 2. Check missing blobs -> reports hash1 missing
+        let resp = t
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/v1/vaults/{}/blobs/missing", vault.id))
+                    .header(AUTHORIZATION, &auth_hdr)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(serde_json::to_vec(&MissingBlobsRequest { hashes: vec![hash1.clone()] }).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let miss: MissingBlobsResponse =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(miss.missing, vec![hash1.clone()]);
+
+        // 3. Upload blob
+        let resp = t
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri(format!("/v1/vaults/{}/blobs/{hash1}", vault.id))
+                    .header(AUTHORIZATION, &auth_hdr)
+                    .body(Body::from(content1.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let up: BlobUploadResponse =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert!(!up.deduplicated);
+
+        // Re-checking missing now returns empty
+        let resp = t
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/v1/vaults/{}/blobs/missing", vault.id))
+                    .header(AUTHORIZATION, &auth_hdr)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(serde_json::to_vec(&MissingBlobsRequest { hashes: vec![hash1.clone()] }).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let miss2: MissingBlobsResponse =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert!(miss2.missing.is_empty());
+
+        // Download blob + ETag 304 check
+        let resp = t
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/v1/vaults/{}/blobs/{hash1}", vault.id))
+                    .header(AUTHORIZATION, &auth_hdr)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let etag = resp.headers().get(ETAG).unwrap().to_str().unwrap().to_string();
+        let downloaded = resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(downloaded.as_ref(), content1.as_slice());
+
+        let resp304 = t
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/v1/vaults/{}/blobs/{hash1}", vault.id))
+                    .header(AUTHORIZATION, &auth_hdr)
+                    .header(IF_NONE_MATCH, etag)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp304.status(), StatusCode::NOT_MODIFIED);
+
+        // 4. Commit Put
+        let resp = t
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/v1/vaults/{}/commit", vault.id))
+                    .header(AUTHORIZATION, &auth_hdr)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&CommitRequest {
+                            ops: vec![CommitOp::Put {
+                                path: "inbox/note.md".into(),
+                                base_rev: 0,
+                                hash: hash1.clone(),
+                                size: content1.len() as i64,
+                                mtime_ms: 1_700_000_000_000,
+                            }],
+                        })
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let c1: CommitResponse = serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(c1.latest_seq, 1);
+        assert_eq!(c1.committed[0].rev, 1);
+
+        // 5. Conflicting commit with stale base_rev=0 rolls back and returns 409
+        let resp = t
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/v1/vaults/{}/commit", vault.id))
+                    .header(AUTHORIZATION, &auth_hdr)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&CommitRequest {
+                            ops: vec![CommitOp::Put {
+                                path: "inbox/note.md".into(),
+                                base_rev: 0,
+                                hash: hash1.clone(),
+                                size: content1.len() as i64,
+                                mtime_ms: 1_700_000_001_000,
+                            }],
+                        })
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        let conflict: ConflictResponse =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(conflict.conflicts.len(), 1);
+        assert_eq!(conflict.conflicts[0].current_rev, 1);
+
+        // 6. Manifest shows the committed file
+        let resp = t
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/v1/vaults/{}/manifest", vault.id))
+                    .header(AUTHORIZATION, &auth_hdr)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let man: ManifestResponse =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(man.seq, 1);
+        assert_eq!(man.files.len(), 1);
+        assert_eq!(man.files[0].path, "inbox/note.md");
     }
 }
