@@ -1,0 +1,288 @@
+//! Shared wire types, hashing, path normalization, layout sync rules, JSON
+//! state merge, and E2EE envelope helpers shared between `baper-server` and
+//! Baper desktop clients.
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+/// Compute lowercase hex SHA-256 digest of `bytes` (matches Baper `files::revision`).
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hex::encode(hasher.finalize())
+}
+
+/// Validate a 64-char lowercase hex SHA-256 hash.
+pub fn is_valid_sha256(hash: &str) -> bool {
+    hash.len() == 64 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HealthResponse {
+    pub status: String,
+    pub version: String,
+    pub db_ok: bool,
+    pub blobs_ok: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ErrorBody {
+    pub error: String,
+    pub code: String,
+}
+
+/// A cloud project ("vault") metadata record.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VaultInfo {
+    pub id: String,
+    pub name: String,
+    pub e2ee: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub e2ee_salt: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub e2ee_check: Option<String>,
+    pub archived: bool,
+    pub latest_seq: i64,
+    pub file_count: i64,
+    pub total_bytes: i64,
+    pub quota_bytes: Option<i64>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CreateVaultRequest {
+    pub name: String,
+    #[serde(default)]
+    pub e2ee: bool,
+    #[serde(default)]
+    pub e2ee_salt: Option<String>,
+    #[serde(default)]
+    pub e2ee_check: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UpdateVaultRequest {
+    pub name: Option<String>,
+    pub archived: Option<bool>,
+}
+
+/// One live file or tombstone in a vault manifest or change feed.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FileEntry {
+    pub path: String,
+    pub rev: i64,
+    pub hash: String,
+    pub size: i64,
+    pub mtime_ms: i64,
+    pub deleted: bool,
+    pub updated_by: Option<String>,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChangeEntry {
+    pub seq: i64,
+    pub path: String,
+    pub rev: i64,
+    pub hash: String,
+    pub size: i64,
+    pub mtime_ms: i64,
+    pub deleted: bool,
+    pub device_id: Option<String>,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChangesResponse {
+    pub vault_id: String,
+    pub since: i64,
+    pub latest_seq: i64,
+    pub has_more: bool,
+    pub changes: Vec<ChangeEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ManifestResponse {
+    pub vault_id: String,
+    pub seq: i64,
+    pub files: Vec<FileEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MissingBlobsRequest {
+    pub hashes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MissingBlobsResponse {
+    pub missing: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BlobUploadResponse {
+    pub hash: String,
+    pub raw_size: i64,
+    pub stored_size: i64,
+    pub deduplicated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum CommitOp {
+    Put {
+        path: String,
+        base_rev: i64,
+        hash: String,
+        size: i64,
+        mtime_ms: i64,
+    },
+    Delete {
+        path: String,
+        base_rev: i64,
+    },
+    Rename {
+        from_path: String,
+        from_base_rev: i64,
+        to_path: String,
+        to_base_rev: i64,
+        hash: String,
+        size: i64,
+        mtime_ms: i64,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CommitRequest {
+    pub ops: Vec<CommitOp>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CommittedFile {
+    pub path: String,
+    pub rev: i64,
+    pub seq: i64,
+    pub deleted: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CommitResponse {
+    pub vault_id: String,
+    pub latest_seq: i64,
+    pub committed: Vec<CommittedFile>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ConflictDetail {
+    pub path: String,
+    pub expected_rev: i64,
+    pub current_rev: i64,
+    pub current_hash: String,
+    pub current_deleted: bool,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ConflictResponse {
+    pub error: String,
+    pub code: String,
+    pub conflicts: Vec<ConflictDetail>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProfileSettings {
+    pub rev: i64,
+    pub settings: serde_json::Value,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UpdateProfileSettingsRequest {
+    pub base_rev: i64,
+    pub settings: serde_json::Value,
+}
+
+/// Real-time WebSocket message pushed from server to connected devices.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WsEvent {
+    VaultChanged { vault_id: String, seq: i64, origin_device_id: Option<String> },
+    ProfileChanged { rev: i64, origin_device_id: Option<String> },
+    Pong,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RevisionInfo {
+    pub id: i64,
+    pub path: String,
+    pub rev: i64,
+    pub hash: String,
+    pub size: i64,
+    pub mtime_ms: i64,
+    pub deleted: bool,
+    pub device_id: Option<String>,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HistoryResponse {
+    pub vault_id: String,
+    pub path: Option<String>,
+    pub revisions: Vec<RevisionInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RestoreRevisionRequest {
+    pub path: String,
+    pub rev: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LoginRequest {
+    pub email: String,
+    pub password: String,
+    pub device_name: String,
+    #[serde(default)]
+    pub platform: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AuthTokensResponse {
+    pub user_id: String,
+    pub email: String,
+    pub device_id: String,
+    pub device_name: String,
+    pub access_token: String,
+    pub refresh_token: String,
+    pub access_expires_at: i64,
+    pub refresh_expires_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RefreshRequest {
+    pub refresh_token: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DeviceInfo {
+    pub id: String,
+    pub name: String,
+    pub platform: String,
+    pub created_at: i64,
+    pub last_seen_at: i64,
+    pub current: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sha256_validation_works() {
+        let h = sha256_hex(b"hello baper");
+        assert_eq!(h.len(), 64);
+        assert!(is_valid_sha256(&h));
+        assert!(!is_valid_sha256("not-a-hash"));
+        assert!(!is_valid_sha256(&h.to_uppercase()));
+    }
+}
