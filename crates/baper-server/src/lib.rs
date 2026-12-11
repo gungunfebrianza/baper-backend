@@ -1,7 +1,9 @@
+pub mod auth;
 pub mod blobs;
 pub mod config;
 pub mod db;
 pub mod error;
+pub mod routes;
 pub mod state;
 
 use crate::state::AppState;
@@ -14,7 +16,21 @@ use tower_http::trace::TraceLayer;
 
 pub fn build_router(state: AppState) -> Router {
     let cors = CorsLayer::new().allow_origin(Any).allow_methods(Any).allow_headers(Any);
-    Router::new().route("/healthz", get(healthz)).layer(TraceLayer::new_for_http()).layer(cors).with_state(state)
+    Router::new()
+        .route("/healthz", get(healthz))
+        .route("/v1/vaults", get(routes::vaults::list_vaults).post(routes::vaults::create_vault))
+        .route(
+            "/v1/vaults/{id}",
+            get(routes::vaults::get_vault).patch(routes::vaults::update_vault).delete(routes::vaults::delete_vault),
+        )
+        .route("/v1/vaults/{id}/changes", get(routes::changes::list_changes))
+        .route(
+            "/v1/profile/settings",
+            get(routes::profile::get_profile_settings).put(routes::profile::put_profile_settings),
+        )
+        .layer(TraceLayer::new_for_http())
+        .layer(cors)
+        .with_state(state)
 }
 
 async fn healthz(State(state): State<AppState>) -> Json<HealthResponse> {
@@ -29,25 +45,169 @@ async fn healthz(State(state): State<AppState>) -> Json<HealthResponse> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod test_support {
     use super::*;
     use crate::config::ServerConfig;
+
+    #[allow(dead_code)]
+    pub struct TestApp {
+        pub _dir: tempfile::TempDir,
+        pub state: AppState,
+        pub router: Router,
+        pub user_id: String,
+        pub device_id: String,
+        pub token: String,
+    }
+
+    impl TestApp {
+        pub fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let cfg = ServerConfig { data_dir: dir.path().to_path_buf(), ..Default::default() };
+            let state = AppState::open(cfg).unwrap();
+            let user_id = auth::create_user_sync(&state.db, "tester@baper.app", "correct horse battery", None).unwrap();
+            let issued = auth::issue_device_sync(&state.db, &user_id, "Test-PC", "windows", 3600, 7200).unwrap();
+            let router = build_router(state.clone());
+            Self { _dir: dir, state, router, user_id, device_id: issued.device_id, token: issued.access_token }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::TestApp;
+    use super::*;
     use axum::body::Body;
-    use axum::http::{Request, StatusCode};
+    use axum::http::header::{AUTHORIZATION, CONTENT_TYPE};
+    use axum::http::{Method, Request, StatusCode};
+    use baper_sync_proto::{
+        ChangesResponse, CreateVaultRequest, ProfileSettings, UpdateProfileSettingsRequest, UpdateVaultRequest,
+        VaultInfo,
+    };
     use http_body_util::BodyExt;
     use tower::ServiceExt;
 
     #[tokio::test]
     async fn healthz_reports_ok() {
-        let dir = tempfile::tempdir().unwrap();
-        let cfg = ServerConfig { data_dir: dir.path().to_path_buf(), ..Default::default() };
-        let app = build_router(AppState::open(cfg).unwrap());
-
-        let resp = app.oneshot(Request::builder().uri("/healthz").body(Body::empty()).unwrap()).await.unwrap();
+        let t = TestApp::new();
+        let resp =
+            t.router.clone().oneshot(Request::builder().uri("/healthz").body(Body::empty()).unwrap()).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         let body = resp.into_body().collect().await.unwrap().to_bytes();
         let health: HealthResponse = serde_json::from_slice(&body).unwrap();
         assert_eq!(health.status, "ok");
         assert!(health.db_ok && health.blobs_ok);
+    }
+
+    #[tokio::test]
+    async fn vault_crud_and_changes_cursor() {
+        let t = TestApp::new();
+        let auth_hdr = format!("Bearer {}", t.token);
+
+        // Create vault
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/v1/vaults")
+            .header(AUTHORIZATION, &auth_hdr)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::to_vec(&CreateVaultRequest {
+                    name: "Research Notes".into(),
+                    e2ee: false,
+                    e2ee_salt: None,
+                    e2ee_check: None,
+                })
+                .unwrap(),
+            ))
+            .unwrap();
+        let resp = t.router.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let vault: VaultInfo = serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(vault.name, "Research Notes");
+        assert_eq!(vault.latest_seq, 0);
+
+        // Rename & archive
+        let req = Request::builder()
+            .method(Method::PATCH)
+            .uri(format!("/v1/vaults/{}", vault.id))
+            .header(AUTHORIZATION, &auth_hdr)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::to_vec(&UpdateVaultRequest { name: Some("PhD Notes".into()), archived: Some(true) })
+                    .unwrap(),
+            ))
+            .unwrap();
+        let resp = t.router.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let updated: VaultInfo = serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(updated.name, "PhD Notes");
+        assert!(updated.archived);
+
+        // List active vaults excludes archived
+        let req = Request::builder().uri("/v1/vaults").header(AUTHORIZATION, &auth_hdr).body(Body::empty()).unwrap();
+        let list: Vec<VaultInfo> = serde_json::from_slice(
+            &t.router.clone().oneshot(req).await.unwrap().into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert!(list.is_empty());
+
+        // Changes cursor starts empty at seq 0
+        let req = Request::builder()
+            .uri(format!("/v1/vaults/{}/changes?since=0", vault.id))
+            .header(AUTHORIZATION, &auth_hdr)
+            .body(Body::empty())
+            .unwrap();
+        let ch: ChangesResponse = serde_json::from_slice(
+            &t.router.clone().oneshot(req).await.unwrap().into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(ch.latest_seq, 0);
+        assert!(ch.changes.is_empty() && !ch.has_more);
+
+        // Delete vault
+        let req = Request::builder()
+            .method(Method::DELETE)
+            .uri(format!("/v1/vaults/{}", vault.id))
+            .header(AUTHORIZATION, &auth_hdr)
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(t.router.clone().oneshot(req).await.unwrap().status(), StatusCode::NO_CONTENT);
+    }
+
+    #[tokio::test]
+    async fn profile_settings_cas_prevents_stale_overwrite() {
+        let t = TestApp::new();
+        let auth_hdr = format!("Bearer {}", t.token);
+
+        let put = |base_rev: i64, theme: &str| {
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/v1/profile/settings")
+                .header(AUTHORIZATION, &auth_hdr)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&UpdateProfileSettingsRequest {
+                        base_rev,
+                        settings: serde_json::json!({ "theme": theme }),
+                    })
+                    .unwrap(),
+                ))
+                .unwrap()
+        };
+
+        let r1 = t.router.clone().oneshot(put(0, "dark")).await.unwrap();
+        assert_eq!(r1.status(), StatusCode::OK);
+        let p1: ProfileSettings = serde_json::from_slice(&r1.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(p1.rev, 1);
+
+        // Stale base_rev=0 returns 409 Conflict
+        let r_conflict = t.router.clone().oneshot(put(0, "light")).await.unwrap();
+        assert_eq!(r_conflict.status(), StatusCode::CONFLICT);
+
+        // Fresh base_rev=1 succeeds
+        let r2 = t.router.clone().oneshot(put(1, "light")).await.unwrap();
+        assert_eq!(r2.status(), StatusCode::OK);
+        let p2: ProfileSettings = serde_json::from_slice(&r2.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(p2.rev, 2);
+        assert_eq!(p2.settings["theme"], "light");
     }
 }
