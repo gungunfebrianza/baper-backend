@@ -4,9 +4,10 @@ use crate::error::{AppError, AppResult};
 use crate::state::AppState;
 use axum::extract::{Path, Query, State};
 use axum::Json;
+use baper_sync_proto::paths::{case_fold_key, normalize_vault_path};
 use baper_sync_proto::{
     is_valid_sha256, CommitOp, CommitRequest, CommitResponse, CommittedFile, ConflictDetail, FileEntry,
-    ManifestResponse,
+    ManifestResponse, WsEvent,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Deserialize;
@@ -60,14 +61,7 @@ pub async fn get_manifest(
 }
 
 fn validate_basic_path(raw: &str) -> AppResult<String> {
-    let trimmed = raw.trim().replace('\\', "/");
-    if trimmed.is_empty() || trimmed.starts_with('/') || trimmed.ends_with('/') {
-        return Err(AppError::BadRequest(format!("invalid path: {raw}")));
-    }
-    if trimmed.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..") {
-        return Err(AppError::BadRequest(format!("path traversal rejected: {raw}")));
-    }
-    Ok(trimmed)
+    normalize_vault_path(raw).map_err(|e| AppError::BadRequest(e.to_string()))
 }
 
 #[derive(Debug)]
@@ -115,6 +109,8 @@ pub async fn commit_changes(
     let now = now_ms();
     let max_blob = state.config.max_blob_bytes as i64;
     let blobs_store = state.blobs.clone();
+    let user_id_ws = auth.user_id.clone();
+    let device_id_ws = auth.device_id.clone();
     let resp = state
         .db
         .run(move |conn| {
@@ -201,7 +197,7 @@ pub async fn commit_changes(
                             continue;
                         }
 
-                        let path_lower = path.to_lowercase();
+                        let path_lower = case_fold_key(&path);
                         if let Some(other) = check_case_collision(&tx, &vault_id, &path, &path_lower)? {
                             conflicts.push(ConflictDetail {
                                 path,
@@ -277,7 +273,7 @@ pub async fn commit_changes(
                         }
                         let next_rev = cur_rev + 1;
                         latest_seq += 1;
-                        let path_lower = path.to_lowercase();
+                        let path_lower = case_fold_key(&path);
                         let prev_hash = cur.as_ref().map_or_else(String::new, |c| c.hash.clone());
                         tx.execute(
                             "INSERT INTO files (
@@ -323,6 +319,15 @@ pub async fn commit_changes(
             Ok(CommitResponse { vault_id, latest_seq, committed })
         })
         .await?;
+
+    state.ws.publish(
+        &user_id_ws,
+        WsEvent::VaultChanged {
+            vault_id: resp.vault_id.clone(),
+            seq: resp.latest_seq,
+            origin_device_id: Some(device_id_ws),
+        },
+    );
 
     Ok(Json(resp))
 }

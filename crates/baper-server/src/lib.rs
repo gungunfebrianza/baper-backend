@@ -5,6 +5,7 @@ pub mod db;
 pub mod error;
 pub mod routes;
 pub mod state;
+pub mod ws_hub;
 
 use crate::state::AppState;
 use axum::extract::State;
@@ -18,6 +19,7 @@ pub fn build_router(state: AppState) -> Router {
     let cors = CorsLayer::new().allow_origin(Any).allow_methods(Any).allow_headers(Any);
     Router::new()
         .route("/healthz", get(healthz))
+        .route("/v1/ws", get(routes::ws::ws_handler))
         .route("/v1/vaults", get(routes::vaults::list_vaults).post(routes::vaults::create_vault))
         .route(
             "/v1/vaults/{id}",

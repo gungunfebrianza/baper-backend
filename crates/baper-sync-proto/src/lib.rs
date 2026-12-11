@@ -2,6 +2,9 @@
 //! state merge, and E2EE envelope helpers shared between `baper-server` and
 //! Baper desktop clients.
 
+pub mod paths;
+pub mod rules;
+
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 

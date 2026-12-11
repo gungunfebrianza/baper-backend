@@ -4,7 +4,7 @@ use crate::error::{AppError, AppResult};
 use crate::state::AppState;
 use axum::extract::State;
 use axum::Json;
-use baper_sync_proto::{ProfileSettings, UpdateProfileSettingsRequest};
+use baper_sync_proto::{ProfileSettings, UpdateProfileSettingsRequest, WsEvent};
 use rusqlite::{params, OptionalExtension};
 
 const MAX_PROFILE_SETTINGS_BYTES: usize = 512 * 1024;
@@ -50,6 +50,8 @@ pub async fn put_profile_settings(
         return Err(AppError::PayloadTooLarge("profile settings exceed 512 KiB".into()));
     }
 
+    let user_id_ws = auth.user_id.clone();
+    let device_id_ws = auth.device_id.clone();
     let now = now_ms();
     let updated = state
         .db
@@ -81,6 +83,8 @@ pub async fn put_profile_settings(
             Ok(ProfileSettings { rev: next_rev, settings: req.settings, updated_at: now })
         })
         .await?;
+
+    state.ws.publish(&user_id_ws, WsEvent::ProfileChanged { rev: updated.rev, origin_device_id: Some(device_id_ws) });
 
     Ok(Json(updated))
 }
