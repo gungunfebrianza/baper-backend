@@ -1,6 +1,7 @@
 use crate::blobs::BlobStore;
 use crate::db::{now_ms, Db};
 use crate::error::AppResult;
+use crate::routes::uploads::UPLOAD_IDLE_MS;
 use rusqlite::params;
 use serde::Serialize;
 use std::collections::HashSet;
@@ -14,6 +15,10 @@ pub struct GcReport {
     pub compacted_changes: usize,
     pub pruned_blobs: usize,
     pub freed_bytes: i64,
+    /// Vault visibility rows dropped for blobs the vault no longer references.
+    pub pruned_visibility: usize,
+    /// Resumable uploads idle for more than 24 h (plus stray partial files) removed.
+    pub pruned_uploads: usize,
 }
 
 /// Garbage-collect expired revisions, expired soft-deleted file tombstones, and
@@ -22,7 +27,7 @@ pub fn run_gc(db: &Db, blobs: &BlobStore, retention_days: u64, dry_run: bool) ->
     let cutoff = now_ms() - (retention_days as i64) * 24 * 3600 * 1000;
     let mut report = GcReport { dry_run, ..Default::default() };
 
-    let (orphan_hashes, freed_bytes) = db.with_conn(|conn| {
+    let (orphan_hashes, freed_bytes, upload_files) = db.with_conn(|conn| {
         let tx = conn.transaction()?;
 
         // 1. Prune old revisions beyond retention window, keeping at least the latest revision of every live file.
@@ -110,6 +115,24 @@ pub fn run_gc(db: &Db, blobs: &BlobStore, retention_days: u64, dry_run: bool) ->
 
         // 4. Find DB blobs not referenced anywhere and older than 1 hour (grace window for in-flight uploads).
         let blob_grace = now_ms() - 3600 * 1000;
+
+        // 3b. Drop vault visibility of blobs the vault itself no longer references
+        // (uploaded but never committed, or whose revisions were pruned above), after
+        // the same grace window. Storage stays while any other vault references it.
+        let vis_sql_where = "vault_blobs.created_at < ?1
+               AND NOT EXISTS (SELECT 1 FROM files f WHERE f.vault_id = vault_blobs.vault_id AND f.hash = vault_blobs.hash)
+               AND NOT EXISTS (SELECT 1 FROM revisions r WHERE r.vault_id = vault_blobs.vault_id AND r.hash = vault_blobs.hash)
+               AND NOT EXISTS (SELECT 1 FROM vault_snapshots s
+                               WHERE s.vault_id = vault_blobs.vault_id AND s.blob_hash = vault_blobs.hash)";
+        let vis_cutoff = if retention_days == 0 { i64::MAX } else { blob_grace };
+        report.pruned_visibility = if dry_run {
+            tx.query_row(&format!("SELECT COUNT(*) FROM vault_blobs WHERE {vis_sql_where}"), [vis_cutoff], |r| {
+                r.get::<_, i64>(0)
+            })? as usize
+        } else {
+            tx.execute(&format!("DELETE FROM vault_blobs WHERE {vis_sql_where}"), [vis_cutoff])?
+        };
+
         let mut orphans = Vec::new();
         let mut freed: i64 = 0;
         {
@@ -127,24 +150,70 @@ pub fn run_gc(db: &Db, blobs: &BlobStore, retention_days: u64, dry_run: bool) ->
         if !dry_run {
             for h in &orphans {
                 tx.execute("DELETE FROM blobs WHERE hash = ?1", [h])?;
+                tx.execute("DELETE FROM vault_blobs WHERE hash = ?1", [h])?;
             }
+        }
+
+        // 5. Resumable uploads idle for more than 24 h.
+        let upload_cutoff = now_ms() - UPLOAD_IDLE_MS;
+        let stale_uploads: Vec<String> = {
+            let mut s = tx.prepare("SELECT id FROM uploads WHERE updated_at < ?1")?;
+            let rows = s.query_map([upload_cutoff], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+        if !dry_run {
+            tx.execute("DELETE FROM uploads WHERE updated_at < ?1", [upload_cutoff])?;
+        }
+        let live_uploads: HashSet<String> = {
+            let mut s = tx.prepare("SELECT id FROM uploads")?;
+            let rows = s.query_map([], |r| r.get::<_, String>(0))?.collect::<Result<HashSet<_>, _>>()?;
+            rows
+        };
+
+        if !dry_run {
             tx.commit()?;
         } else {
             drop(tx);
         }
 
-        // Also catch stray disk blobs missing from DB.
+        // Also catch stray disk blobs missing from DB (older than the grace window, so a
+        // blob whose upload is just being recorded is never removed).
         for disk_hash in blobs.list_hashes()? {
             if !referenced.contains(&disk_hash) && !orphans.contains(&disk_hash) {
                 let in_db: bool =
                     conn.query_row("SELECT EXISTS(SELECT 1 FROM blobs WHERE hash = ?1)", [&disk_hash], |r| r.get(0))?;
-                if !in_db {
+                if !in_db && (retention_days == 0 || blobs.modified_ms(&disk_hash).is_some_and(|m| m < blob_grace)) {
                     orphans.push(disk_hash);
                 }
             }
         }
 
-        Ok((orphans, freed))
+        // Partial upload files: those of stale uploads, plus files without a row.
+        let mut upload_files = Vec::new();
+        let mut pruned_uploads = stale_uploads.len();
+        if let Ok(entries) = std::fs::read_dir(blobs.uploads_dir()) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                let Some(id) = name.strip_suffix(".part") else { continue };
+                let stale = stale_uploads.iter().any(|s| s == id);
+                let unknown = !stale && !live_uploads.contains(id) && {
+                    let mtime = entry.metadata().ok().and_then(|m| m.modified().ok());
+                    mtime.is_some_and(|t| {
+                        let ms = t.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
+                        ms < blob_grace
+                    })
+                };
+                if unknown {
+                    pruned_uploads += 1;
+                }
+                if stale || unknown {
+                    upload_files.push(entry.path());
+                }
+            }
+        }
+        report.pruned_uploads = pruned_uploads;
+
+        Ok((orphans, freed, upload_files))
     })?;
 
     report.pruned_blobs = orphan_hashes.len();
@@ -153,6 +222,9 @@ pub fn run_gc(db: &Db, blobs: &BlobStore, retention_days: u64, dry_run: bool) ->
     if !dry_run {
         for h in &orphan_hashes {
             let _ = blobs.delete(h);
+        }
+        for f in &upload_files {
+            let _ = std::fs::remove_file(f);
         }
     }
 

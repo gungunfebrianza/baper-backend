@@ -1,6 +1,7 @@
 use crate::auth::{generate_token, hash_password, hash_token, issue_device_sync, verify_password, AuthContext};
 use crate::db::{now_ms, now_secs};
 use crate::error::{AppError, AppResult};
+use crate::rate_limit::{login_locked_error, ClientIp};
 use crate::state::AppState;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -10,15 +11,51 @@ use baper_sync_proto::{
 };
 use rusqlite::{params, OptionalExtension};
 
+/// Reject with 429 + `Retry-After` while this (email, ip) is locked out after repeated failures.
+fn guard_check(state: &AppState, email: &str, ip: &str) -> AppResult<()> {
+    state.login_guard.check(email, ip).map_err(|wait| {
+        state.metrics.login_blocked();
+        tracing::warn!(%email, %ip, retry_after_secs = wait.as_secs(), "sign-in attempt rejected: locked out");
+        login_locked_error(wait)
+    })
+}
+
+/// Feed the outcome of a credential check into the brute-force limiter.
+fn guard_record<T>(state: &AppState, email: &str, ip: &str, res: &AppResult<T>, is_failure: fn(&AppError) -> bool) {
+    match res {
+        Ok(_) => state.login_guard.record_success(email, ip),
+        Err(e) if is_failure(e) => {
+            let outcome = state.login_guard.record_failure(email, ip);
+            state.metrics.login_failure(outcome.new_lockouts);
+            if outcome.new_lockouts > 0 {
+                tracing::warn!(%email, %ip, "sign-in lockout started after repeated failures");
+            }
+        }
+        Err(_) => {}
+    }
+}
+
+fn is_unauthorized(e: &AppError) -> bool {
+    matches!(e, AppError::Unauthorized(_))
+}
+
 /// `POST /v1/auth/login` — verify email + Argon2id password and issue per-device tokens.
 pub async fn login(
     State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
     Json(req): Json<LoginRequest>,
 ) -> AppResult<Json<AuthTokensResponse>> {
     let email = req.email.trim().to_lowercase();
     if email.is_empty() || req.password.is_empty() {
         return Err(AppError::BadRequest("email and password are required".into()));
     }
+    guard_check(&state, &email, &ip)?;
+    let res = login_inner(&state, email.clone(), req).await;
+    guard_record(&state, &email, &ip, &res, is_unauthorized);
+    res.map(Json)
+}
+
+async fn login_inner(state: &AppState, email: String, req: LoginRequest) -> AppResult<AuthTokensResponse> {
     let device_name = if req.device_name.trim().is_empty() {
         "Baper Desktop".to_string()
     } else {
@@ -31,7 +68,7 @@ pub async fn login(
     let db = state.db.clone();
     let password = req.password;
 
-    let resp = tokio::task::spawn_blocking(move || -> AppResult<AuthTokensResponse> {
+    tokio::task::spawn_blocking(move || -> AppResult<AuthTokensResponse> {
         let user: Option<(String, String, String)> = db.with_conn(|conn| {
             conn.query_row("SELECT id, email, password_hash FROM users WHERE email = ?1", [&email], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?))
@@ -60,9 +97,7 @@ pub async fn login(
         })
     })
     .await
-    .map_err(AppError::internal)??;
-
-    Ok(Json(resp))
+    .map_err(AppError::internal)?
 }
 
 /// `POST /v1/auth/refresh` — rotate access & refresh tokens for an active non-revoked device.
@@ -219,12 +254,21 @@ pub async fn logout(State(state): State<AppState>, auth: AuthContext) -> AppResu
 /// `POST /v1/auth/register` — redeem a one-time invite token to create an account & sign in.
 pub async fn register_invite(
     State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
     Json(req): Json<RegisterInviteRequest>,
 ) -> AppResult<(StatusCode, Json<AuthTokensResponse>)> {
     let email = req.email.trim().to_lowercase();
     if email.is_empty() || !email.contains('@') {
         return Err(AppError::BadRequest("valid email address is required".into()));
     }
+    guard_check(&state, &email, &ip)?;
+    let res = register_inner(&state, email.clone(), req).await;
+    // Invalid / used / expired / mis-bound invite tokens count as failures (token guessing).
+    guard_record(&state, &email, &ip, &res, |e| matches!(e, AppError::Unauthorized(_) | AppError::Forbidden(_)));
+    res.map(|r| (StatusCode::CREATED, Json(r)))
+}
+
+async fn register_inner(state: &AppState, email: String, req: RegisterInviteRequest) -> AppResult<AuthTokensResponse> {
     let invite_hash = hash_token(req.invite_token.trim());
     let device_name = if req.device_name.trim().is_empty() {
         "Baper Desktop".to_string()
@@ -237,7 +281,7 @@ pub async fn register_invite(
     let db = state.db.clone();
     let password = req.password;
 
-    let resp = tokio::task::spawn_blocking(move || -> AppResult<AuthTokensResponse> {
+    tokio::task::spawn_blocking(move || -> AppResult<AuthTokensResponse> {
         let pw_hash = hash_password(&password)?;
         let now_s = now_secs();
         let now_m = now_ms();
@@ -313,19 +357,20 @@ pub async fn register_invite(
         })
     })
     .await
-    .map_err(AppError::internal)??;
-
-    Ok((StatusCode::CREATED, Json(resp)))
+    .map_err(AppError::internal)?
 }
 
 /// `POST /v1/auth/password` — rotate the authenticated user's password after verifying current password.
 pub async fn change_password(
     State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
     auth: AuthContext,
     Json(req): Json<ChangePasswordRequest>,
 ) -> AppResult<StatusCode> {
+    let email = auth.email.trim().to_lowercase();
+    guard_check(&state, &email, &ip)?;
     let db = state.db.clone();
-    tokio::task::spawn_blocking(move || -> AppResult<()> {
+    let res = tokio::task::spawn_blocking(move || -> AppResult<()> {
         let cur_hash: String = db.with_conn(|conn| {
             conn.query_row("SELECT password_hash FROM users WHERE id = ?1", [&auth.user_id], |r| r.get(0))
                 .map_err(AppError::from)
@@ -345,7 +390,74 @@ pub async fn change_password(
         Ok(())
     })
     .await
-    .map_err(AppError::internal)??;
+    .map_err(AppError::internal)
+    .and_then(|r| r);
+    guard_record(&state, &email, &ip, &res, is_unauthorized);
+    res.map(|()| StatusCode::NO_CONTENT)
+}
 
-    Ok(StatusCode::NO_CONTENT)
+#[cfg(test)]
+mod tests {
+    use crate::test_support::TestApp;
+    use axum::body::Body;
+    use axum::http::header::{CONTENT_TYPE, RETRY_AFTER};
+    use axum::http::{Method, Request, StatusCode};
+    use baper_sync_proto::LoginRequest;
+    use tower::ServiceExt;
+
+    fn login_req(password: &str, ip: &str) -> Request<Body> {
+        Request::builder()
+            .method(Method::POST)
+            .uri("/v1/auth/login")
+            .header(CONTENT_TYPE, "application/json")
+            .header("x-forwarded-for", ip)
+            .body(Body::from(
+                serde_json::to_vec(&LoginRequest {
+                    email: "Tester@Baper.app".into(),
+                    password: password.into(),
+                    device_name: "PC".into(),
+                    platform: "linux".into(),
+                })
+                .unwrap(),
+            ))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn repeated_wrong_passwords_lock_out_with_retry_after() {
+        let t = TestApp::new();
+        for _ in 0..5 {
+            let resp = t.router.clone().oneshot(login_req("wrong password!", "198.51.100.7")).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        }
+        // Even the correct password is now refused from this (email, ip) …
+        let resp = t.router.clone().oneshot(login_req("correct horse battery", "198.51.100.7")).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        let retry: u64 = resp.headers()[RETRY_AFTER].to_str().unwrap().parse().unwrap();
+        assert!((290..=300).contains(&retry), "retry-after {retry}");
+        let body: serde_json::Value =
+            serde_json::from_slice(&http_body_util::BodyExt::collect(resp.into_body()).await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(body["code"], "rate_limited");
+
+        // … but the real user on another IP is not locked out.
+        let resp = t.router.clone().oneshot(login_req("correct horse battery", "192.0.2.10")).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn successful_login_resets_failure_count() {
+        let t = TestApp::new();
+        for _ in 0..4 {
+            t.router.clone().oneshot(login_req("wrong password!", "198.51.100.8")).await.unwrap();
+        }
+        let ok = t.router.clone().oneshot(login_req("correct horse battery", "198.51.100.8")).await.unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
+        for _ in 0..4 {
+            let r = t.router.clone().oneshot(login_req("wrong password!", "198.51.100.8")).await.unwrap();
+            assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+        }
+        let ok = t.router.clone().oneshot(login_req("correct horse battery", "198.51.100.8")).await.unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
+    }
 }

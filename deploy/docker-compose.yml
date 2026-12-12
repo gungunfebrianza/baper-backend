@@ -10,8 +10,34 @@ services:
       BAPER_MAX_BLOB_BYTES: "104857600"
       BAPER_RETENTION_DAYS: "30"
       BAPER_LOG_JSON: "true"
+      # Daily online backups go to a separate host directory (not the data volume).
+      BAPER_AUTO_BACKUP_HOURS: "24"
+      BAPER_BACKUP_DIR: "/backups"
+      BAPER_BACKUP_KEEP: "7"
+      # Optional offsite hook run via /bin/sh after each backup; gets the backup .db path and
+      # manifest path as arguments (also $BAPER_BACKUP_FILE / $BAPER_BACKUP_MANIFEST).
+      # Failures/timeouts are logged, never fatal. Easiest: a script on the backups mount, e.g.
+      #   BAPER_BACKUP_COMMAND=/backups/offsite.sh   (in deploy/.env)
+      # (inside this file write $$1 instead of $1 to escape compose interpolation).
+      BAPER_BACKUP_COMMAND: "${BAPER_BACKUP_COMMAND:-}"
+      # Enables GET /metrics (Prometheus) for requests with "Authorization: Bearer <token>".
+      BAPER_METRICS_TOKEN: "${BAPER_METRICS_TOKEN:-}"
+      BAPER_MAX_BLOCKING_THREADS: "16"
+      # Belt-and-braces: the binary uses mimalloc, this caps glibc arenas otherwise.
+      MALLOC_ARENA_MAX: "2"
     volumes:
       - baper_data:/var/lib/baper-backend
+      # Host dir must be writable by the container user:
+      #   sudo mkdir -p /opt/baper/backups && sudo chown "$(docker compose run --rm --entrypoint id baper-backend -u)" /opt/baper/backups
+      - ${BAPER_BACKUP_HOST_DIR:-/opt/baper/backups}:/backups
+    mem_limit: 512m
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     expose:
       - "8787"
 

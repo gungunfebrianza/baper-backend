@@ -36,6 +36,28 @@ pub struct ServerConfig {
     pub log_json: bool,
     /// Comma-separated CORS allowed origins (`*` allows all).
     pub cors_origins: String,
+    /// Number of newest automatic backups to keep in `backup_dir` (0 = keep all, default: 7).
+    pub backup_keep: usize,
+    /// Optional shell command run after each automatic backup (e.g. an rclone upload for an
+    /// offsite copy). Receives the backup DB path as `$1` and the manifest path as `$2`.
+    pub backup_command: Option<String>,
+    /// Bearer token protecting `GET /metrics` (Prometheus). Endpoint is disabled when unset.
+    pub metrics_token: Option<String>,
+    /// Upper bound for Tokio blocking threads (SQLite, Argon2, zstd). Default: 16.
+    pub max_blocking_threads: usize,
+    /// Failed sign-ins per (email, client IP) within `login_window_secs` before a lockout.
+    pub login_max_failures: u32,
+    /// Failed sign-ins per client IP (any email) within the window before that IP is locked out.
+    pub login_ip_max_failures: u32,
+    /// Failed sign-ins per email from all IPs within the window before the email is locked
+    /// globally (devices that signed in successfully from the same IP are exempt).
+    pub login_email_max_failures: u32,
+    /// Sliding window for counting failed sign-ins (seconds, default: 900).
+    pub login_window_secs: u64,
+    /// First lockout duration (seconds, default: 300); doubles on each repeated lockout.
+    pub login_lockout_secs: u64,
+    /// Maximum lockout duration (seconds, default: 3600).
+    pub login_max_lockout_secs: u64,
 }
 
 impl Default for ServerConfig {
@@ -57,6 +79,16 @@ impl Default for ServerConfig {
             rate_limit_burst: 120.0,
             log_json: false,
             cors_origins: "*".into(),
+            backup_keep: 7,
+            backup_command: None,
+            metrics_token: None,
+            max_blocking_threads: 16,
+            login_max_failures: 5,
+            login_ip_max_failures: 20,
+            login_email_max_failures: 50,
+            login_window_secs: 15 * 60,
+            login_lockout_secs: 5 * 60,
+            login_max_lockout_secs: 3600,
         }
     }
 }
@@ -116,6 +148,87 @@ impl ServerConfig {
         if let Ok(v) = std::env::var("BAPER_LOG_JSON") {
             cfg.log_json = matches!(v.as_str(), "1" | "true" | "TRUE" | "yes");
         }
+        if let Ok(v) = std::env::var("BAPER_BACKUP_DIR") {
+            if !v.trim().is_empty() {
+                cfg.backup_dir = Some(PathBuf::from(v.trim()));
+            }
+        }
+        if let Ok(v) = std::env::var("BAPER_BACKUP_KEEP") {
+            if let Ok(n) = v.trim().parse() {
+                cfg.backup_keep = n;
+            }
+        }
+        if let Ok(v) = std::env::var("BAPER_BACKUP_COMMAND") {
+            cfg.backup_command = Some(v);
+        }
+        if let Ok(v) = std::env::var("BAPER_METRICS_TOKEN") {
+            cfg.metrics_token = Some(v);
+        }
+        if let Ok(v) = std::env::var("BAPER_MAX_BLOCKING_THREADS") {
+            if let Ok(n) = v.trim().parse() {
+                cfg.max_blocking_threads = n;
+            }
+        }
+        cfg.normalize();
         Ok(cfg)
+    }
+
+    /// Treat blank optional strings as unset and clamp values that must be positive.
+    fn normalize(&mut self) {
+        let blank = |o: &mut Option<String>| {
+            if o.as_deref().is_some_and(|s| s.trim().is_empty()) {
+                *o = None;
+            }
+        };
+        blank(&mut self.backup_command);
+        blank(&mut self.metrics_token);
+        if let Some(t) = self.metrics_token.as_mut() {
+            *t = t.trim().to_string();
+        }
+        self.max_blocking_threads = self.max_blocking_threads.clamp(2, 512);
+        self.login_max_failures = self.login_max_failures.max(1);
+        self.login_ip_max_failures = self.login_ip_max_failures.max(self.login_max_failures);
+        self.login_email_max_failures = self.login_email_max_failures.max(self.login_max_failures);
+        self.login_window_secs = self.login_window_secs.max(1);
+        self.login_lockout_secs = self.login_lockout_secs.max(1);
+        self.login_max_lockout_secs = self.login_max_lockout_secs.max(self.login_lockout_secs);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_blanks_and_clamps() {
+        let mut cfg = ServerConfig {
+            backup_command: Some("  ".into()),
+            metrics_token: Some(" tok ".into()),
+            max_blocking_threads: 0,
+            login_max_failures: 0,
+            login_ip_max_failures: 0,
+            ..Default::default()
+        };
+        cfg.normalize();
+        assert!(cfg.backup_command.is_none());
+        assert_eq!(cfg.metrics_token.as_deref(), Some("tok"));
+        assert_eq!(cfg.max_blocking_threads, 2);
+        assert_eq!(cfg.login_max_failures, 1);
+        assert_eq!(cfg.login_ip_max_failures, 1);
+    }
+
+    #[test]
+    fn example_config_parses() {
+        let cfg: ServerConfig = toml::from_str(include_str!("../../../config.example.toml")).unwrap();
+        assert_eq!(cfg.backup_keep, 7);
+        assert_eq!(cfg.login_max_failures, 5);
+    }
+
+    #[test]
+    fn toml_defaults_fill_new_fields() {
+        let cfg: ServerConfig = toml::from_str("bind = \"0.0.0.0:1\"\nbackup_keep = 3").unwrap();
+        assert_eq!(cfg.backup_keep, 3);
+        assert_eq!(cfg.login_max_failures, 5);
+        assert_eq!(cfg.max_blocking_threads, 16);
     }
 }

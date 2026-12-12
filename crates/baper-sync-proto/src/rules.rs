@@ -50,27 +50,13 @@ impl SyncRules {
         }
 
         let segs: Vec<&str> = path.split('/').collect();
-        let file_name = *segs.last().unwrap_or(&"");
-        let file_lower = file_name.to_ascii_lowercase();
-
-        // Atomic write temp files & OS junk never sync.
-        if file_name.starts_with(".tmp") || file_name.starts_with(".baper-rename-") {
-            return false;
-        }
-        if IGNORED_FILES.contains(&file_lower.as_str()) {
-            return false;
-        }
-        // Any VCS or build directory is excluded.
-        if segs.iter().any(|s| IGNORED_DIRS.contains(s)) {
+        if is_always_excluded_segs(&segs) {
             return false;
         }
 
-        // Baper `.baper/` Layout v2 rules (mirrors `baper-core/src/layout.rs`).
+        // Baper `.baper/` Layout v2 opt-in rules (mirrors `baper-core/src/layout.rs`).
         if segs.first() == Some(&".baper") {
             match segs.get(1).copied() {
-                None => return false,
-                Some("cache") => return false,
-                Some(sub) if sub.starts_with("legacy-") => return false,
                 Some("ai") if !self.include_ai => return false,
                 Some("chats" | "prompts.jsonl" | "landings.jsonl" | "ai-templates.json") if !self.include_ai => {
                     return false;
@@ -88,6 +74,40 @@ impl SyncRules {
         }
         !ignored
     }
+}
+
+/// Whether normalized vault path `path` is in the hard-excluded set that no Baper client
+/// ever syncs, whatever its settings (`include_ai`, size cap, `.baperignore`): VCS/build
+/// directories, OS junk files, atomic-write temp files, a bare `.baper` file, and the
+/// per-machine `.baper/cache/` and `.baper/legacy-*/` folders. Mirrors
+/// `baper-core::sync::SyncFilter::should_sync`. The server rejects writes to these paths
+/// on non-E2EE vaults (E2EE paths are cipher text and cannot be checked).
+pub fn is_always_excluded(path: &str) -> bool {
+    let segs: Vec<&str> = path.split('/').collect();
+    is_always_excluded_segs(&segs)
+}
+
+fn is_always_excluded_segs(segs: &[&str]) -> bool {
+    let file_name = *segs.last().unwrap_or(&"");
+    // Atomic write temp files & OS junk never sync.
+    if file_name.starts_with(".tmp") || file_name.starts_with(".baper-rename-") {
+        return true;
+    }
+    if IGNORED_FILES.contains(&file_name.to_ascii_lowercase().as_str()) {
+        return true;
+    }
+    // Any VCS or build directory is excluded.
+    if segs.iter().any(|s| IGNORED_DIRS.contains(s)) {
+        return true;
+    }
+    if segs.first() == Some(&".baper") {
+        match segs.get(1).copied() {
+            None | Some("cache") => return true,
+            Some(sub) if sub.starts_with("legacy-") => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 fn parse_baperignore(content: &str) -> Vec<IgnoreRule> {
@@ -194,6 +214,37 @@ mod tests {
         let with_ai = SyncRules { include_ai: true, ..Default::default() };
         assert!(with_ai.should_sync(".baper/ai/chats/c1.json", Some(100)));
         assert!(!with_ai.should_sync(".baper/cache/vectors.bin", Some(100)));
+    }
+
+    #[test]
+    fn always_excluded_set_ignores_opt_in_settings() {
+        for p in [
+            ".git/config",
+            "sub/.git/HEAD",
+            ".baper/cache/x.bin",
+            ".baper/legacy-2026-01-01/a.json",
+            ".baper",
+            "node_modules/a/index.js",
+            "target/debug/app",
+            "notes/.tmp123",
+            "notes/.baper-rename-1",
+            "Thumbs.db",
+            ".DS_Store",
+        ] {
+            assert!(is_always_excluded(p), "{p} should be excluded");
+        }
+        for p in [
+            "notes/a.md",
+            ".baper/ai/chats/c1.json",
+            ".baper/chats/c.json",
+            ".baper/prompts.jsonl",
+            ".baper/state/bookmarks.json",
+            ".baper/project.toml",
+            ".gitignore",
+            "my.git/x.md",
+        ] {
+            assert!(!is_always_excluded(p), "{p} should not be hard-excluded");
+        }
     }
 
     #[test]

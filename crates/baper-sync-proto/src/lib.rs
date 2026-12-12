@@ -28,6 +28,64 @@ pub struct HealthResponse {
     pub version: String,
     pub db_ok: bool,
     pub blobs_ok: bool,
+    /// Sync protocol version (0 = pre-protocol-2 server that did not report it).
+    #[serde(default)]
+    pub protocol: u32,
+    /// Largest blob the server accepts (0 = unknown).
+    #[serde(default)]
+    pub max_blob_bytes: u64,
+    /// Optional server features, e.g. `resumable_uploads`, `vault_scoped_blobs`.
+    #[serde(default)]
+    pub features: Vec<String>,
+}
+
+/// Current sync protocol version spoken by this server.
+pub const SYNC_PROTOCOL_VERSION: u32 = 2;
+
+/// Feature flags advertised by `GET /healthz` for protocol 2.
+pub const SERVER_FEATURES: &[&str] = &[
+    "resumable_uploads",
+    "vault_scoped_blobs",
+    "raw_blobs",
+    "restore_tombstone",
+    "recreate_deleted",
+    "server_sync_rules",
+    "retry_after",
+];
+
+/// `POST /v1/vaults/{id}/uploads` body: start a resumable upload of blob `hash`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CreateUploadRequest {
+    pub hash: String,
+    pub size: i64,
+}
+
+/// `POST /v1/vaults/{id}/uploads` response. `upload_id` is `None` (and `complete` true)
+/// when the blob is already visible to the vault.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CreateUploadResponse {
+    pub upload_id: Option<String>,
+    pub offset: i64,
+    #[serde(default)]
+    pub complete: bool,
+}
+
+/// `PATCH /v1/vaults/{id}/uploads/{upload_id}` response.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UploadOffsetResponse {
+    pub offset: i64,
+}
+
+/// `POST /v1/vaults/{id}/uploads/{upload_id}/complete` response.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CompleteUploadResponse {
+    pub hash: String,
+    #[serde(default)]
+    pub raw_size: i64,
+    #[serde(default)]
+    pub stored_size: i64,
+    #[serde(default)]
+    pub deduplicated: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

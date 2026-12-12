@@ -1,4 +1,5 @@
-use axum::http::StatusCode;
+use axum::http::header::RETRY_AFTER;
+use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use baper_sync_proto::{ConflictDetail, ConflictResponse, ErrorBody};
@@ -24,6 +25,9 @@ pub enum AppError {
     QuotaExceeded(String),
     #[error("rate limit exceeded")]
     TooManyRequests,
+    /// 429 with an explicit `Retry-After` (seconds, at least 1).
+    #[error("{message}")]
+    RateLimited { message: String, retry_after_secs: u64 },
     #[error("internal server error: {0}")]
     Internal(String),
 }
@@ -81,11 +85,8 @@ impl IntoResponse for AppError {
                 (StatusCode::INSUFFICIENT_STORAGE, Json(ErrorBody { error: msg, code: "quota_exceeded".into() }))
                     .into_response()
             }
-            Self::TooManyRequests => (
-                StatusCode::TOO_MANY_REQUESTS,
-                Json(ErrorBody { error: "too many requests; retry shortly".into(), code: "rate_limited".into() }),
-            )
-                .into_response(),
+            Self::TooManyRequests => rate_limited_response("too many requests; retry shortly".into(), 1),
+            Self::RateLimited { message, retry_after_secs } => rate_limited_response(message, retry_after_secs),
             Self::Internal(msg) => {
                 tracing::error!(error = %msg, "request failed with internal error");
                 (
@@ -98,4 +99,30 @@ impl IntoResponse for AppError {
     }
 }
 
+/// Every 429 carries `Retry-After: <seconds>` (min 1) so clients can back off precisely.
+fn rate_limited_response(message: String, retry_after_secs: u64) -> Response {
+    let mut resp = (StatusCode::TOO_MANY_REQUESTS, Json(ErrorBody { error: message, code: "rate_limited".into() }))
+        .into_response();
+    resp.headers_mut().insert(RETRY_AFTER, HeaderValue::from(retry_after_secs.max(1)));
+    resp
+}
+
 pub type AppResult<T> = Result<T, AppError>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_429_carries_retry_after() {
+        let r = AppError::TooManyRequests.into_response();
+        assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(r.headers()[RETRY_AFTER], "1");
+
+        let r = AppError::RateLimited { message: "slow down".into(), retry_after_secs: 0 }.into_response();
+        assert_eq!(r.headers()[RETRY_AFTER], "1");
+
+        let r = AppError::RateLimited { message: "slow down".into(), retry_after_secs: 42 }.into_response();
+        assert_eq!(r.headers()[RETRY_AFTER], "42");
+    }
+}

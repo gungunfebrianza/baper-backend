@@ -34,6 +34,12 @@ impl WsHub {
         let map = self.channels.lock().expect("ws hub lock poisoned");
         map.get(user_id).map_or(0, broadcast::Sender::receiver_count)
     }
+
+    /// Open WebSocket subscriptions across all users (metrics gauge).
+    pub fn total_subscribers(&self) -> usize {
+        let map = self.channels.lock().expect("ws hub lock poisoned");
+        map.values().map(broadcast::Sender::receiver_count).sum()
+    }
 }
 
 #[cfg(test)]

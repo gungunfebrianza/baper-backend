@@ -4,6 +4,8 @@ pub mod config;
 pub mod db;
 pub mod error;
 pub mod gc;
+pub mod metrics;
+pub mod ops;
 pub mod rate_limit;
 pub mod routes;
 pub mod state;
@@ -47,10 +49,17 @@ pub fn build_router(state: AppState) -> Router {
     let limiter = RateLimiter::new(state.config.rate_limit_per_sec, state.config.rate_limit_burst);
 
     let blob_routes = Router::new()
-        .route("/v1/vaults/{id}/blobs/{hash}", put(routes::blobs::upload_blob).get(routes::blobs::download_blob));
+        .route("/v1/vaults/{id}/blobs/{hash}", put(routes::blobs::upload_blob).get(routes::blobs::download_blob))
+        .route("/v1/vaults/{id}/uploads", post(routes::uploads::create_upload))
+        .route(
+            "/v1/vaults/{id}/uploads/{upload_id}",
+            head(routes::uploads::head_upload).patch(routes::uploads::patch_upload),
+        )
+        .route("/v1/vaults/{id}/uploads/{upload_id}/complete", post(routes::uploads::complete_upload));
 
     let json_routes = Router::new()
         .route("/healthz", get(healthz))
+        .route("/metrics", get(metrics::metrics_handler))
         .route("/v1/usage", get(routes::usage::get_usage))
         .route("/v1/auth/login", post(routes::auth::login))
         .route("/v1/auth/register", post(routes::auth::register_invite))
@@ -94,6 +103,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(blob_routes)
         .merge(json_routes)
         .layer(middleware::from_fn_with_state(limiter, rate_limit_middleware))
+        .layer(middleware::from_fn_with_state(state.metrics.clone(), metrics::metrics_middleware))
         .layer(TraceLayer::new_for_http())
         .layer(cors)
         .with_state(state)
@@ -107,6 +117,9 @@ async fn healthz(State(state): State<AppState>) -> Json<HealthResponse> {
         version: env!("CARGO_PKG_VERSION").into(),
         db_ok,
         blobs_ok,
+        protocol: baper_sync_proto::SYNC_PROTOCOL_VERSION,
+        max_blob_bytes: state.config.max_blob_bytes,
+        features: baper_sync_proto::SERVER_FEATURES.iter().map(|f| f.to_string()).collect(),
     })
 }
 
@@ -162,6 +175,11 @@ mod tests {
         let health: HealthResponse = serde_json::from_slice(&body).unwrap();
         assert_eq!(health.status, "ok");
         assert!(health.db_ok && health.blobs_ok);
+        assert_eq!(health.protocol, 2);
+        assert_eq!(health.max_blob_bytes, t.state.config.max_blob_bytes);
+        for f in ["resumable_uploads", "vault_scoped_blobs", "raw_blobs", "restore_tombstone", "recreate_deleted"] {
+            assert!(health.features.iter().any(|x| x == f), "missing feature {f}");
+        }
     }
 
     #[tokio::test]

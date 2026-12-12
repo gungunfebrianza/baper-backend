@@ -8,8 +8,15 @@ license.workspace = true
 name = "baper-backend"
 path = "src/main.rs"
 
+[features]
+default = ["mimalloc"]
+# Use mimalloc as the global allocator. glibc malloc keeps freed arena memory
+# after large uploads (RSS plateaus at ~300 MB); mimalloc returns it to the OS.
+mimalloc = ["dep:mimalloc"]
+
 [dependencies]
 baper-sync-proto = { path = "../baper-sync-proto" }
+mimalloc = { workspace = true, optional = true }
 argon2.workspace = true
 axum.workspace = true
 base64.workspace = true

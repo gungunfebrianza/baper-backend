@@ -6,6 +6,10 @@ use unicode_normalization::UnicodeNormalization;
 
 pub const MAX_PATH_BYTES: usize = 1024;
 pub const MAX_SEGMENT_BYTES: usize = 255;
+/// E2EE vaults store encrypted (base64url) path segments, which are much longer than
+/// their plaintext names, so the server accepts longer paths there.
+pub const E2EE_MAX_PATH_BYTES: usize = 4096;
+pub const E2EE_MAX_SEGMENT_BYTES: usize = 1024;
 
 const WINDOWS_RESERVED: &[&str] = &[
     "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9", "lpt1", "lpt2",
@@ -18,8 +22,8 @@ pub enum PathError {
     Empty,
     #[error("path must be relative, not absolute")]
     Absolute,
-    #[error("path exceeds maximum length ({MAX_PATH_BYTES} bytes)")]
-    TooLong,
+    #[error("path exceeds maximum length ({0} bytes)")]
+    TooLong(usize),
     #[error("path segment '{0}' is invalid or traverses outside the vault")]
     Traversal(String),
     #[error("path segment '{0}' contains characters disallowed on Windows/macOS/Linux")]
@@ -28,8 +32,8 @@ pub enum PathError {
     WindowsReserved(String),
     #[error("path segment '{0}' cannot end with a space or dot on Windows")]
     TrailingDotOrSpace(String),
-    #[error("path segment exceeds {MAX_SEGMENT_BYTES} bytes")]
-    SegmentTooLong,
+    #[error("path segment exceeds {0} bytes")]
+    SegmentTooLong(usize),
 }
 
 /// Canonicalize a relative vault path across macOS, Windows, and Linux:
@@ -37,6 +41,20 @@ pub enum PathError {
 /// - applies Unicode NFC normalization (so macOS NFD `Cafe\u{0301}.md` matches Linux/Windows NFC `Café.md`)
 /// - rejects absolute paths, `..`, `.`, control characters, and Windows-unsafe names.
 pub fn normalize_vault_path(raw: &str) -> Result<String, PathError> {
+    normalize_vault_path_with_limits(raw, MAX_PATH_BYTES, MAX_SEGMENT_BYTES)
+}
+
+/// [`normalize_vault_path`] with the limits for an E2EE vault (longer cipher-text paths).
+pub fn normalize_e2ee_vault_path(raw: &str) -> Result<String, PathError> {
+    normalize_vault_path_with_limits(raw, E2EE_MAX_PATH_BYTES, E2EE_MAX_SEGMENT_BYTES)
+}
+
+/// [`normalize_vault_path`] with explicit total-path and per-segment byte limits.
+pub fn normalize_vault_path_with_limits(
+    raw: &str,
+    max_path_bytes: usize,
+    max_segment_bytes: usize,
+) -> Result<String, PathError> {
     let nfc: String = raw.replace('\\', "/").nfc().collect();
     if nfc.is_empty() {
         return Err(PathError::Empty);
@@ -47,8 +65,8 @@ pub fn normalize_vault_path(raw: &str) -> Result<String, PathError> {
     if nfc.ends_with('/') {
         return Err(PathError::Traversal(nfc));
     }
-    if nfc.len() > MAX_PATH_BYTES {
-        return Err(PathError::TooLong);
+    if nfc.len() > max_path_bytes {
+        return Err(PathError::TooLong(max_path_bytes));
     }
 
     let mut clean = Vec::new();
@@ -56,8 +74,8 @@ pub fn normalize_vault_path(raw: &str) -> Result<String, PathError> {
         if seg.is_empty() || seg == "." || seg == ".." {
             return Err(PathError::Traversal(seg.to_string()));
         }
-        if seg.len() > MAX_SEGMENT_BYTES {
-            return Err(PathError::SegmentTooLong);
+        if seg.len() > max_segment_bytes {
+            return Err(PathError::SegmentTooLong(max_segment_bytes));
         }
         if seg.chars().any(|c| c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*')) {
             return Err(PathError::InvalidChars(seg.to_string()));
@@ -102,5 +120,23 @@ mod tests {
         assert!(matches!(normalize_vault_path("dir/CON.md"), Err(PathError::WindowsReserved(_))));
         assert!(matches!(normalize_vault_path("dir/bad:name.md"), Err(PathError::InvalidChars(_))));
         assert!(matches!(normalize_vault_path("dir/trailing."), Err(PathError::TrailingDotOrSpace(_))));
+    }
+
+    #[test]
+    fn e2ee_paths_allow_longer_segments_and_paths() {
+        let seg = "a".repeat(1000);
+        assert_eq!(normalize_vault_path(&seg), Err(PathError::SegmentTooLong(MAX_SEGMENT_BYTES)));
+        assert_eq!(normalize_e2ee_vault_path(&seg).unwrap(), seg);
+        assert_eq!(
+            normalize_e2ee_vault_path(&"b".repeat(1025)),
+            Err(PathError::SegmentTooLong(E2EE_MAX_SEGMENT_BYTES))
+        );
+
+        let long = vec!["c".repeat(1000); 4].join("/");
+        assert!(long.len() > MAX_PATH_BYTES && long.len() <= E2EE_MAX_PATH_BYTES);
+        assert_eq!(normalize_vault_path(&long), Err(PathError::TooLong(MAX_PATH_BYTES)));
+        assert_eq!(normalize_e2ee_vault_path(&long).unwrap(), long);
+        let too_long = vec!["d".repeat(1000); 5].join("/");
+        assert_eq!(normalize_e2ee_vault_path(&too_long), Err(PathError::TooLong(E2EE_MAX_PATH_BYTES)));
     }
 }

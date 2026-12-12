@@ -1,6 +1,7 @@
 use crate::auth::{verify_vault_role, AuthContext};
 use crate::db::now_ms;
 use crate::error::{AppError, AppResult};
+use crate::routes::blobs::blob_available;
 use crate::state::AppState;
 use axum::extract::{Path, State};
 use axum::Json;
@@ -76,9 +77,8 @@ pub async fn put_snapshot(
                     "plaintext index/semantic snapshots are disabled on zero-knowledge E2EE vaults".into(),
                 ));
             }
-            let blob_ok: bool =
-                conn.query_row("SELECT EXISTS(SELECT 1 FROM blobs WHERE hash = ?1)", [&blob_hash], |r| r.get(0))?;
-            if !blob_ok || !blobs_store.exists(&blob_hash) {
+            // The snapshot blob must be visible to this vault (uploaded to it), not merely stored.
+            if !blob_available(conn, &blobs_store, &vault_id, &blob_hash)? {
                 return Err(AppError::BadRequest("snapshot blob must be uploaded before registering snapshot".into()));
             }
             conn.execute(

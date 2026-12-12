@@ -17,6 +17,7 @@ chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive", "env"] }
 futures-util = "0.3"
 hex = "0.4"
+mimalloc = { version = "0.1", default-features = false }
 rand = "0.8"
 rusqlite = { version = "0.34", features = ["bundled", "backup"] }
 serde = { version = "1", features = ["derive"] }

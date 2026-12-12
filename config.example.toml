@@ -18,7 +18,33 @@ db_read_conns = 4
 # Automatic background GC and online backup intervals inside `serve` (hours; 0 = disabled)
 auto_gc_hours = 24
 auto_backup_hours = 24
+# Put backups on a different disk/volume than data_dir if you can (default: <data_dir>/backups).
 # backup_dir = "/var/backups/baper"
+# Keep only the newest N automatic backups (0 = keep all)
+backup_keep = 7
+# Optional command run via /bin/sh after each automatic backup, e.g. an offsite upload.
+# The backup .db path and manifest path are passed as $1/$2 (appended if not referenced) and
+# as $BAPER_BACKUP_FILE / $BAPER_BACKUP_MANIFEST. Failures are logged, never fatal (6 h timeout).
+# backup_command = 'rclone copy "$1" offsite:baper-backups/'
+
+# Prometheus metrics at GET /metrics, only with "Authorization: Bearer <token>" (unset = disabled)
+# metrics_token = "long-random-string"
+
+# Max Tokio blocking threads (SQLite, Argon2, zstd); keeps memory bounded on small VPSes
+max_blocking_threads = 16
+
+# Sign-in brute-force protection (login, invite registration, password change).
+# Failures per (email, client IP) within the window before a lockout (429 + Retry-After):
+login_max_failures = 5
+# Failures per client IP across all emails before that IP is locked:
+login_ip_max_failures = 20
+# Failures per email across all IPs before the email is locked everywhere
+# (clients that previously signed in successfully from the same IP are exempt):
+login_email_max_failures = 50
+login_window_secs = 900
+# First lockout; doubles on each repeated lockout up to the maximum. A success resets the pair.
+login_lockout_secs = 300
+login_max_lockout_secs = 3600
 
 # Comma-separated allowed CORS origins ("*" allows all)
 cors_origins = "*"

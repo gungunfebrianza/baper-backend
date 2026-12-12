@@ -1,4 +1,5 @@
 use crate::auth::{verify_vault_role, AuthContext};
+use crate::blobs::{BlobStore, StoredBlob};
 use crate::db::now_ms;
 use crate::error::{AppError, AppResult};
 use crate::state::AppState;
@@ -9,12 +10,48 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use baper_sync_proto::{is_valid_sha256, BlobUploadResponse, MissingBlobsRequest, MissingBlobsResponse, VaultRole};
-use rusqlite::params;
+use rusqlite::{params, Connection};
 use std::collections::HashSet;
 
 const MAX_MISSING_CHECK_BATCH: usize = 5_000;
 
-/// `POST /v1/vaults/{id}/blobs/missing` — return which SHA-256 blobs are not yet stored.
+/// Whether blob `hash` is visible to `vault_id` (referenced by the vault or uploaded to
+/// it) and its metadata row exists. Storage is shared, visibility is per vault.
+pub(crate) fn blob_visible(conn: &Connection, vault_id: &str, hash: &str) -> AppResult<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM vault_blobs vb JOIN blobs b ON b.hash = vb.hash
+            WHERE vb.vault_id = ?1 AND vb.hash = ?2
+         )",
+        params![vault_id, hash],
+        |r| r.get(0),
+    )?)
+}
+
+/// Record a stored blob's metadata and make it visible to `vault_id`. Re-uploads refresh
+/// `created_at` so garbage collection's grace window restarts.
+pub(crate) fn record_blob(conn: &Connection, vault_id: &str, stored: &StoredBlob, now: i64) -> AppResult<()> {
+    conn.execute(
+        "INSERT INTO blobs (hash, raw_size, stored_size, compressed, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(hash) DO UPDATE SET created_at = MAX(blobs.created_at, excluded.created_at)",
+        params![stored.hash, stored.raw_size, stored.stored_size, stored.compressed as i64, now],
+    )?;
+    conn.execute(
+        "INSERT INTO vault_blobs (vault_id, hash, created_at) VALUES (?1, ?2, ?3)
+         ON CONFLICT(vault_id, hash) DO UPDATE SET created_at = excluded.created_at",
+        params![vault_id, stored.hash, now],
+    )?;
+    Ok(())
+}
+
+/// Visible to the vault and present on disk.
+pub(crate) fn blob_available(conn: &Connection, store: &BlobStore, vault_id: &str, hash: &str) -> AppResult<bool> {
+    Ok(blob_visible(conn, vault_id, hash)? && store.exists(hash))
+}
+
+/// `POST /v1/vaults/{id}/blobs/missing` — return which SHA-256 blobs this vault cannot use yet.
+/// A blob stored for another vault is reported missing until it is uploaded to this one.
 pub async fn check_missing_blobs(
     State(state): State<AppState>,
     auth: AuthContext,
@@ -41,11 +78,14 @@ pub async fn check_missing_blobs(
         .db
         .run_read(move |conn| {
             verify_vault_role(conn, &vault_id, &auth.user_id, VaultRole::Editor)?;
-            let mut stmt = conn.prepare("SELECT 1 FROM blobs WHERE hash = ?1")?;
+            let mut stmt = conn.prepare(
+                "SELECT 1 FROM vault_blobs vb JOIN blobs b ON b.hash = vb.hash
+                 WHERE vb.vault_id = ?1 AND vb.hash = ?2",
+            )?;
             let mut out = Vec::new();
             for h in unique {
-                let in_db = stmt.exists([&h])?;
-                if !in_db || !blobs_store.exists(&h) {
+                let visible = stmt.exists(params![&vault_id, &h])?;
+                if !visible || !blobs_store.exists(&h) {
                     out.push(h);
                 }
             }
@@ -56,7 +96,8 @@ pub async fn check_missing_blobs(
     Ok(Json(MissingBlobsResponse { missing }))
 }
 
-/// `PUT /v1/vaults/{id}/blobs/{hash}` — stream upload into CAS store, verify SHA-256, record metadata.
+/// `PUT /v1/vaults/{id}/blobs/{hash}` — stream upload into CAS store, verify SHA-256,
+/// record metadata and make the blob visible to the vault.
 pub async fn upload_blob(
     State(state): State<AppState>,
     auth: AuthContext,
@@ -67,29 +108,15 @@ pub async fn upload_blob(
     if !is_valid_sha256(&hash) {
         return Err(AppError::BadRequest("invalid sha256 hash".into()));
     }
-    // Verify caller owns the vault before accepting upload bytes.
+    // Verify caller may write to the vault before accepting upload bytes.
     let v_id = vault_id.clone();
     let u_id = auth.user_id.clone();
     state.db.run_read(move |conn| verify_vault_role(conn, &v_id, &u_id, VaultRole::Editor).map(|_| ())).await?;
 
     let stored = state.blobs.put_stream(&hash, body.into_data_stream()).await?;
     let now = now_ms();
-    let h_db = stored.hash.clone();
-    let raw_size = stored.raw_size;
-    let stored_size = stored.stored_size;
-
-    state
-        .db
-        .run(move |conn| {
-            conn.execute(
-                "INSERT INTO blobs (hash, raw_size, stored_size, compressed, created_at)
-                 VALUES (?1, ?2, ?3, 1, ?4)
-                 ON CONFLICT(hash) DO NOTHING",
-                params![h_db, raw_size, stored_size, now],
-            )?;
-            Ok(())
-        })
-        .await?;
+    let rec = stored.clone();
+    state.db.run(move |conn| record_blob(conn, &vault_id, &rec, now)).await?;
 
     Ok(Json(BlobUploadResponse {
         hash: stored.hash,
@@ -99,7 +126,8 @@ pub async fn upload_blob(
     }))
 }
 
-/// `GET /v1/vaults/{id}/blobs/{hash}` — stream decompressed blob bytes with immutable ETag caching.
+/// `GET /v1/vaults/{id}/blobs/{hash}` — stream original blob bytes with immutable ETag caching.
+/// 404 unless the blob is visible to the vault.
 pub async fn download_blob(
     State(state): State<AppState>,
     auth: AuthContext,
@@ -112,7 +140,17 @@ pub async fn download_blob(
     }
     let v_id = vault_id.clone();
     let u_id = auth.user_id.clone();
-    state.db.run_read(move |conn| verify_vault_role(conn, &v_id, &u_id, VaultRole::Viewer).map(|_| ())).await?;
+    let h_check = hash.clone();
+    let visible = state
+        .db
+        .run_read(move |conn| {
+            verify_vault_role(conn, &v_id, &u_id, VaultRole::Viewer)?;
+            blob_visible(conn, &v_id, &h_check)
+        })
+        .await?;
+    if !visible {
+        return Err(AppError::NotFound(format!("blob {hash} not found")));
+    }
 
     let etag = format!("\"{hash}\"");
     if let Some(inm) = headers.get(IF_NONE_MATCH).and_then(|v| v.to_str().ok()) {

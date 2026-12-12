@@ -8,6 +8,7 @@ use std::time::Duration;
 const MIGRATIONS: &[(&str, &str)] = &[
     ("001_initial", include_str!("../migrations/001_initial.sql")),
     ("002_platform", include_str!("../migrations/002_platform.sql")),
+    ("003_vault_blobs_uploads", include_str!("../migrations/003_vault_blobs_uploads.sql")),
 ];
 
 /// SQLite WAL database handle with 1 dedicated writer connection and a pool of
@@ -78,11 +79,14 @@ impl Db {
                     r.get(0)
                 })?;
             if !applied {
-                conn.execute_batch(sql)?;
-                conn.execute(
+                // Apply each migration atomically together with its bookkeeping row.
+                let tx = conn.unchecked_transaction()?;
+                tx.execute_batch(sql)?;
+                tx.execute(
                     "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
                     rusqlite::params![version, now],
                 )?;
+                tx.commit()?;
             }
         }
         Ok(())
@@ -189,5 +193,59 @@ mod tests {
         let bak = dir.path().join("backup.db");
         db.backup_to(&bak).unwrap();
         assert!(bak.is_file());
+    }
+
+    #[test]
+    fn migration_003_backfills_vault_blob_visibility_from_existing_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("baper.db");
+        // Simulate a production DB created before protocol 2 (only 001 + 002 applied).
+        {
+            let c = Connection::open(&db_path).unwrap();
+            c.execute_batch("CREATE TABLE schema_migrations (version TEXT PRIMARY KEY, applied_at INTEGER NOT NULL);")
+                .unwrap();
+            for &(version, sql) in &MIGRATIONS[..2] {
+                c.execute_batch(sql).unwrap();
+                c.execute("INSERT INTO schema_migrations VALUES (?1, 0)", [version]).unwrap();
+            }
+            let h = |ch: char| ch.to_string().repeat(64);
+            c.execute_batch(&format!(
+                "INSERT INTO users VALUES ('u1', 'a@b.c', 'x', NULL, 0, 0);
+                 INSERT INTO vaults (id, user_id, name, created_at, updated_at) VALUES ('v1', 'u1', 'V', 0, 0);
+                 INSERT INTO vaults (id, user_id, name, created_at, updated_at) VALUES ('v2', 'u1', 'W', 0, 0);
+                 INSERT INTO files VALUES ('v1', 'a.md', 'a.md', 1, '{a}', 1, 0, 0, NULL, NULL, 0);
+                 INSERT INTO files VALUES ('v1', 'gone.md', 'gone.md', 2, '', 0, 0, 1, 0, NULL, 0);
+                 INSERT INTO revisions (vault_id, path, rev, hash, size, mtime_ms, deleted, created_at)
+                   VALUES ('v1', 'gone.md', 1, '{b}', 1, 0, 0, 0);
+                 INSERT INTO vault_snapshots VALUES ('v2', 'index', 0, '', '{c}', 1, NULL, 0);",
+                a = h('a'),
+                b = h('b'),
+                c = h('c')
+            ))
+            .unwrap();
+        }
+
+        let db = Db::open(&db_path).unwrap();
+        let rows: Vec<(String, String)> = db
+            .with_conn(|c| {
+                let mut s = c.prepare("SELECT vault_id, substr(hash, 1, 1) FROM vault_blobs ORDER BY 1, 2")?;
+                let rows = s.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<Vec<_>, _>>()?;
+                Ok(rows)
+            })
+            .unwrap();
+        assert_eq!(rows, vec![("v1".into(), "a".into()), ("v1".into(), "b".into()), ("v2".into(), "c".into())]);
+
+        // Deleting a vault drops its visibility rows (FK cascade).
+        db.with_conn(|c| {
+            c.execute("DELETE FROM vaults WHERE id = 'v1'", [])?;
+            Ok(())
+        })
+        .unwrap();
+        let n: i64 = db.with_conn(|c| Ok(c.query_row("SELECT COUNT(*) FROM vault_blobs", [], |r| r.get(0))?)).unwrap();
+        assert_eq!(n, 1);
+
+        // Re-opening is idempotent.
+        drop(db);
+        Db::open(&db_path).unwrap();
     }
 }

@@ -1,10 +1,12 @@
 use crate::auth::{vault_member_user_ids, verify_vault_role, AuthContext};
 use crate::db::now_ms;
 use crate::error::{AppError, AppResult};
+use crate::routes::blobs::blob_available;
+use crate::routes::sync::{normalize_path_for, vault_is_e2ee};
 use crate::state::AppState;
 use axum::extract::{Path, Query, State};
 use axum::Json;
-use baper_sync_proto::paths::{case_fold_key, normalize_vault_path};
+use baper_sync_proto::paths::case_fold_key;
 use baper_sync_proto::{
     CommittedFile, FileEntry, HistoryResponse, RestoreRevisionRequest, RevisionInfo, VaultRole, WsEvent,
 };
@@ -30,17 +32,17 @@ pub async fn list_history(
     Query(q): Query<HistoryQuery>,
 ) -> AppResult<Json<HistoryResponse>> {
     let limit = q.limit.clamp(1, 500);
-    let path_norm = match q.path {
-        Some(ref raw) if !raw.trim().is_empty() => {
-            Some(normalize_vault_path(raw).map_err(|e| AppError::BadRequest(e.to_string()))?)
-        }
-        _ => None,
-    };
 
     let resp = state
         .db
         .run_read(move |conn| {
             verify_vault_role(conn, &vault_id, &auth.user_id, VaultRole::Viewer)?;
+            let path_norm = match q.path {
+                Some(ref raw) if !raw.trim().is_empty() => {
+                    Some(normalize_path_for(raw, vault_is_e2ee(conn, &vault_id)?)?)
+                }
+                _ => None,
+            };
             let revisions = if let Some(ref p) = path_norm {
                 let mut stmt = conn.prepare(
                     "SELECT id, path, rev, hash, size, mtime_ms, deleted, device_id, created_at
@@ -126,7 +128,6 @@ pub async fn restore_revision(
     Path(vault_id): Path<String>,
     Json(req): Json<RestoreRevisionRequest>,
 ) -> AppResult<Json<CommittedFile>> {
-    let path = normalize_vault_path(&req.path).map_err(|e| AppError::BadRequest(e.to_string()))?;
     let now = now_ms();
     let blobs_store = state.blobs.clone();
     let device_id_ws = auth.device_id.clone();
@@ -137,6 +138,7 @@ pub async fn restore_revision(
         .run(move |conn| {
             let tx = conn.transaction()?;
             verify_vault_role(&tx, &vault_id, &auth.user_id, VaultRole::Editor)?;
+            let path = normalize_path_for(&req.path, vault_is_e2ee(&tx, &vault_id)?)?;
 
             let target: Option<(String, i64, bool)> = tx
                 .query_row(
@@ -148,15 +150,31 @@ pub async fn restore_revision(
                 )
                 .optional()?;
 
-            let Some((hash, size, was_deleted)) = target else {
+            let Some((mut hash, mut size, was_deleted)) = target else {
                 return Err(AppError::NotFound(format!("revision {} of {} not found", req.rev, path)));
             };
             if was_deleted || hash.is_empty() {
-                return Err(AppError::BadRequest(
-                    "cannot restore a tombstone revision; choose a non-deleted revision".into(),
-                ));
+                // Restoring a tombstone means "undelete": bring back the newest live
+                // revision recorded before it.
+                let before: Option<(String, i64)> = tx
+                    .query_row(
+                        "SELECT hash, size FROM revisions
+                         WHERE vault_id = ?1 AND path = ?2 AND rev < ?3 AND deleted = 0 AND hash != ''
+                         ORDER BY rev DESC, id DESC LIMIT 1",
+                        params![&vault_id, &path, req.rev],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                let Some((h, s)) = before else {
+                    return Err(AppError::BadRequest(format!(
+                        "revision {} of {path} is a deletion with no earlier content to restore",
+                        req.rev
+                    )));
+                };
+                hash = h;
+                size = s;
             }
-            if !blobs_store.exists(&hash) {
+            if !blob_available(&tx, &blobs_store, &vault_id, &hash)? {
                 return Err(AppError::NotFound(format!("blob {hash} for revision {} was already pruned", req.rev)));
             }
 

@@ -16,7 +16,10 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
+# Add your backup_dir here if it is outside /var/lib/baper-backend (e.g. /var/backups/baper)
 ReadWritePaths=/var/lib/baper-backend
+# mimalloc is the default allocator; this only matters for builds without it
+Environment=MALLOC_ARENA_MAX=2
 CapabilityBoundingSet=
 AmbientCapabilities=
 LimitNOFILE=65535

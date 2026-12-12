@@ -1,10 +1,13 @@
 use crate::auth::{vault_member_user_ids, verify_vault_role, AuthContext};
 use crate::db::now_ms;
 use crate::error::{AppError, AppResult};
+use crate::routes::blobs::blob_available;
+use crate::routes::coded::{ApiResult, CodedError};
 use crate::state::AppState;
 use axum::extract::{Path, Query, State};
 use axum::Json;
-use baper_sync_proto::paths::{case_fold_key, normalize_vault_path};
+use baper_sync_proto::paths::{case_fold_key, normalize_e2ee_vault_path, normalize_vault_path};
+use baper_sync_proto::rules::is_always_excluded;
 use baper_sync_proto::{
     is_valid_sha256, CommitOp, CommitRequest, CommitResponse, CommittedFile, ConflictDetail, FileEntry,
     ManifestResponse, VaultRole, WsEvent,
@@ -60,8 +63,44 @@ pub async fn get_manifest(
     Ok(Json(resp))
 }
 
-fn validate_basic_path(raw: &str) -> AppResult<String> {
-    normalize_vault_path(raw).map_err(|e| AppError::BadRequest(e.to_string()))
+/// Whether `vault_id` is an E2EE vault (its paths are cipher text).
+pub(crate) fn vault_is_e2ee(conn: &Connection, vault_id: &str) -> AppResult<bool> {
+    conn.query_row("SELECT e2ee != 0 FROM vaults WHERE id = ?1", [vault_id], |r| r.get(0))
+        .optional()?
+        .ok_or_else(|| AppError::NotFound(format!("vault {vault_id} not found")))
+}
+
+/// Normalize a vault path with the limits for the vault kind: E2EE vaults accept
+/// 1024-byte segments and 4096-byte paths (encrypted names are long).
+pub(crate) fn normalize_path_for(raw: &str, e2ee: bool) -> AppResult<String> {
+    let res = if e2ee { normalize_e2ee_vault_path(raw) } else { normalize_vault_path(raw) };
+    res.map_err(|e| AppError::BadRequest(e.to_string()))
+}
+
+/// Normalize a path that a commit writes to; on plaintext vaults also refuse the
+/// hard-excluded set (`.git/`, `.baper/cache/`, ...) that no client ever syncs.
+fn validate_write_path(raw: &str, e2ee: bool) -> ApiResult<String> {
+    let path = normalize_path_for(raw, e2ee)?;
+    if !e2ee && is_always_excluded(&path) {
+        return Err(CodedError::path_excluded(&path).into());
+    }
+    Ok(path)
+}
+
+/// Whether a commit's `base_rev` matches the current row. A tombstone may be recreated
+/// from `base_rev` 0 (the client never saw the file) or the tombstone's own rev.
+fn base_rev_matches(cur: Option<&CurrentRow>, base_rev: i64, recreate_ok: bool) -> bool {
+    match cur {
+        None => base_rev == 0,
+        Some(c) if c.deleted && recreate_ok => base_rev == 0 || base_rev == c.rev,
+        Some(c) => base_rev == c.rev,
+    }
+}
+
+/// A validated commit op; renames are flattened into Delete(from) + Put(to).
+enum FlatOp {
+    Put { path: String, base_rev: i64, hash: String, size: i64, mtime_ms: i64 },
+    Delete { path: String, base_rev: i64 },
 }
 
 #[derive(Debug)]
@@ -98,16 +137,63 @@ pub async fn commit_changes(
     auth: AuthContext,
     Path(vault_id): Path<String>,
     Json(req): Json<CommitRequest>,
-) -> AppResult<Json<CommitResponse>> {
+) -> ApiResult<Json<CommitResponse>> {
     if req.ops.is_empty() {
-        return Err(AppError::BadRequest("commit ops cannot be empty".into()));
+        return Err(AppError::BadRequest("commit ops cannot be empty".into()).into());
     }
     if req.ops.len() > MAX_COMMIT_OPS {
-        return Err(AppError::BadRequest(format!("too many ops in one commit (max {MAX_COMMIT_OPS})")));
+        return Err(AppError::BadRequest(format!("too many ops in one commit (max {MAX_COMMIT_OPS})")).into());
+    }
+
+    // The vault kind decides path limits and whether sync rules apply (it never changes).
+    let v_id = vault_id.clone();
+    let u_id = auth.user_id.clone();
+    let e2ee = state
+        .db
+        .run_read(move |conn| {
+            verify_vault_role(conn, &v_id, &u_id, VaultRole::Editor)?;
+            vault_is_e2ee(conn, &v_id)
+        })
+        .await?;
+
+    // Flatten Rename ops into Delete(from) + Put(to) and validate every path up front.
+    // Deletes of hard-excluded paths stay allowed so clients can clean them up.
+    let max_blob = state.config.max_blob_bytes as i64;
+    let mut flat = Vec::with_capacity(req.ops.len());
+    for op in req.ops {
+        match op {
+            CommitOp::Put { path, base_rev, hash, size, mtime_ms } => {
+                let path = validate_write_path(&path, e2ee)?;
+                let hash = hash.trim().to_lowercase();
+                if !is_valid_sha256(&hash) {
+                    return Err(AppError::BadRequest(format!("invalid sha256 for {path}")).into());
+                }
+                if size < 0 || size > max_blob {
+                    return Err(AppError::PayloadTooLarge(format!("invalid size for {path}")).into());
+                }
+                flat.push(FlatOp::Put { path, base_rev, hash, size, mtime_ms });
+            }
+            CommitOp::Delete { path, base_rev } => {
+                let path = normalize_path_for(&path, e2ee)?;
+                flat.push(FlatOp::Delete { path, base_rev });
+            }
+            CommitOp::Rename { from_path, from_base_rev, to_path, to_base_rev, hash, size, mtime_ms } => {
+                let from_path = normalize_path_for(&from_path, e2ee)?;
+                let to_path = validate_write_path(&to_path, e2ee)?;
+                let hash = hash.trim().to_lowercase();
+                if !is_valid_sha256(&hash) {
+                    return Err(AppError::BadRequest(format!("invalid sha256 for {to_path}")).into());
+                }
+                if size < 0 || size > max_blob {
+                    return Err(AppError::PayloadTooLarge(format!("invalid size for {to_path}")).into());
+                }
+                flat.push(FlatOp::Delete { path: from_path, base_rev: from_base_rev });
+                flat.push(FlatOp::Put { path: to_path, base_rev: to_base_rev, hash, size, mtime_ms });
+            }
+        }
     }
 
     let now = now_ms();
-    let max_blob = state.config.max_blob_bytes as i64;
     let blobs_store = state.blobs.clone();
     let device_id_ws = auth.device_id.clone();
     let (resp, notify_users) = state
@@ -137,56 +223,14 @@ pub async fn commit_changes(
                 |r| r.get(0),
             )?;
 
-            // Flatten Rename ops into Delete(from) + Put(to) while checking all conflicts first.
-            enum FlatOp {
-                Put { path: String, base_rev: i64, hash: String, size: i64, mtime_ms: i64 },
-                Delete { path: String, base_rev: i64 },
-            }
-
-            let mut flat = Vec::with_capacity(req.ops.len());
-            for op in req.ops {
-                match op {
-                    CommitOp::Put { path, base_rev, hash, size, mtime_ms } => {
-                        let path = validate_basic_path(&path)?;
-                        let hash = hash.trim().to_lowercase();
-                        if !is_valid_sha256(&hash) {
-                            return Err(AppError::BadRequest(format!("invalid sha256 for {path}")));
-                        }
-                        if size < 0 || size > max_blob {
-                            return Err(AppError::PayloadTooLarge(format!("invalid size for {path}")));
-                        }
-                        flat.push(FlatOp::Put { path, base_rev, hash, size, mtime_ms });
-                    }
-                    CommitOp::Delete { path, base_rev } => {
-                        let path = validate_basic_path(&path)?;
-                        flat.push(FlatOp::Delete { path, base_rev });
-                    }
-                    CommitOp::Rename { from_path, from_base_rev, to_path, to_base_rev, hash, size, mtime_ms } => {
-                        let from_path = validate_basic_path(&from_path)?;
-                        let to_path = validate_basic_path(&to_path)?;
-                        let hash = hash.trim().to_lowercase();
-                        if !is_valid_sha256(&hash) {
-                            return Err(AppError::BadRequest(format!("invalid sha256 for {to_path}")));
-                        }
-                        if size < 0 || size > max_blob {
-                            return Err(AppError::PayloadTooLarge(format!("invalid size for {to_path}")));
-                        }
-                        flat.push(FlatOp::Delete { path: from_path, base_rev: from_base_rev });
-                        flat.push(FlatOp::Put { path: to_path, base_rev: to_base_rev, hash, size, mtime_ms });
-                    }
-                }
-            }
-
             let mut conflicts = Vec::new();
             let mut committed = Vec::with_capacity(flat.len());
 
             for op in flat {
                 match op {
                     FlatOp::Put { path, base_rev, hash, size, mtime_ms } => {
-                        // Blob must be uploaded before commit references it.
-                        let blob_exists: bool =
-                            tx.query_row("SELECT EXISTS(SELECT 1 FROM blobs WHERE hash = ?1)", [&hash], |r| r.get(0))?;
-                        if !blob_exists || !blobs_store.exists(&hash) {
+                        // Blob must be uploaded to (or already referenced by) this vault.
+                        if !blob_available(&tx, &blobs_store, &vault_id, &hash)? {
                             return Err(AppError::BadRequest(format!(
                                 "blob {hash} for {path} must be uploaded before commit"
                             )));
@@ -194,7 +238,7 @@ pub async fn commit_changes(
 
                         let cur = fetch_file(&tx, &vault_id, &path)?;
                         let cur_rev = cur.as_ref().map_or(0, |c| c.rev);
-                        if cur_rev != base_rev {
+                        if !base_rev_matches(cur.as_ref(), base_rev, true) {
                             conflicts.push(ConflictDetail {
                                 path,
                                 expected_rev: base_rev,
@@ -274,7 +318,7 @@ pub async fn commit_changes(
                     FlatOp::Delete { path, base_rev } => {
                         let cur = fetch_file(&tx, &vault_id, &path)?;
                         let cur_rev = cur.as_ref().map_or(0, |c| c.rev);
-                        if cur_rev != base_rev {
+                        if !base_rev_matches(cur.as_ref(), base_rev, false) {
                             conflicts.push(ConflictDetail {
                                 path,
                                 expected_rev: base_rev,
