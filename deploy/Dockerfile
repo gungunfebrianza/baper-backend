@@ -1,5 +1,5 @@
 # Multi-stage Dockerfile for baper-backend (VPS deployment)
-FROM rust:1.85-slim-bookworm AS builder
+FROM rust:1-slim-bookworm AS builder
 
 WORKDIR /src
 RUN apt-get update && apt-get install -y --no-install-recommends pkg-config build-essential && rm -rf /var/lib/apt/lists/*
