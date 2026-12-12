@@ -1,0 +1,217 @@
+use crate::auth::{verify_vault_owner, AuthContext};
+use crate::db::now_ms;
+use crate::error::{AppError, AppResult};
+use crate::state::AppState;
+use axum::extract::{Path, Query, State};
+use axum::Json;
+use baper_sync_proto::paths::{case_fold_key, normalize_vault_path};
+use baper_sync_proto::{CommittedFile, FileEntry, HistoryResponse, RestoreRevisionRequest, RevisionInfo, WsEvent};
+use rusqlite::{params, OptionalExtension};
+use serde::Deserialize;
+
+#[derive(Debug, Deserialize)]
+pub struct HistoryQuery {
+    pub path: Option<String>,
+    #[serde(default = "default_limit")]
+    pub limit: i64,
+}
+
+fn default_limit() -> i64 {
+    100
+}
+
+/// `GET /v1/vaults/{id}/history?path=...&limit=...` — server-side file revision timeline.
+pub async fn list_history(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(vault_id): Path<String>,
+    Query(q): Query<HistoryQuery>,
+) -> AppResult<Json<HistoryResponse>> {
+    let limit = q.limit.clamp(1, 500);
+    let path_norm = match q.path {
+        Some(ref raw) if !raw.trim().is_empty() => {
+            Some(normalize_vault_path(raw).map_err(|e| AppError::BadRequest(e.to_string()))?)
+        }
+        _ => None,
+    };
+
+    let resp = state
+        .db
+        .run(move |conn| {
+            verify_vault_owner(conn, &vault_id, &auth.user_id)?;
+            let revisions = if let Some(ref p) = path_norm {
+                let mut stmt = conn.prepare(
+                    "SELECT id, path, rev, hash, size, mtime_ms, deleted, device_id, created_at
+                     FROM revisions
+                     WHERE vault_id = ?1 AND path = ?2
+                     ORDER BY rev DESC, id DESC
+                     LIMIT ?3",
+                )?;
+                let rows = stmt.query_map(params![&vault_id, p, limit], map_rev)?.collect::<Result<Vec<_>, _>>()?;
+                rows
+            } else {
+                let mut stmt = conn.prepare(
+                    "SELECT id, path, rev, hash, size, mtime_ms, deleted, device_id, created_at
+                     FROM revisions
+                     WHERE vault_id = ?1
+                     ORDER BY id DESC
+                     LIMIT ?2",
+                )?;
+                let rows = stmt.query_map(params![&vault_id, limit], map_rev)?.collect::<Result<Vec<_>, _>>()?;
+                rows
+            };
+            Ok(HistoryResponse { vault_id, path: path_norm, revisions })
+        })
+        .await?;
+
+    Ok(Json(resp))
+}
+
+fn map_rev(r: &rusqlite::Row<'_>) -> rusqlite::Result<RevisionInfo> {
+    Ok(RevisionInfo {
+        id: r.get(0)?,
+        path: r.get(1)?,
+        rev: r.get(2)?,
+        hash: r.get(3)?,
+        size: r.get(4)?,
+        mtime_ms: r.get(5)?,
+        deleted: r.get::<_, i64>(6)? != 0,
+        device_id: r.get(7)?,
+        created_at: r.get(8)?,
+    })
+}
+
+/// `GET /v1/vaults/{id}/trash` — list soft-deleted files still recoverable from retention history.
+pub async fn list_trash(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(vault_id): Path<String>,
+) -> AppResult<Json<Vec<FileEntry>>> {
+    let items = state
+        .db
+        .run(move |conn| {
+            verify_vault_owner(conn, &vault_id, &auth.user_id)?;
+            let mut stmt = conn.prepare(
+                "SELECT path, rev, hash, size, mtime_ms, deleted, updated_by, updated_at
+                 FROM files
+                 WHERE vault_id = ?1 AND deleted = 1
+                 ORDER BY deleted_at DESC",
+            )?;
+            let rows = stmt
+                .query_map([&vault_id], |r| {
+                    Ok(FileEntry {
+                        path: r.get(0)?,
+                        rev: r.get(1)?,
+                        hash: r.get(2)?,
+                        size: r.get(3)?,
+                        mtime_ms: r.get(4)?,
+                        deleted: r.get::<_, i64>(5)? != 0,
+                        updated_by: r.get(6)?,
+                        updated_at: r.get(7)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .await?;
+    Ok(Json(items))
+}
+
+/// `POST /v1/vaults/{id}/restore` — restore a file (or soft-deleted file) to historical revision `rev`.
+pub async fn restore_revision(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(vault_id): Path<String>,
+    Json(req): Json<RestoreRevisionRequest>,
+) -> AppResult<Json<CommittedFile>> {
+    let path = normalize_vault_path(&req.path).map_err(|e| AppError::BadRequest(e.to_string()))?;
+    let now = now_ms();
+    let blobs_store = state.blobs.clone();
+    let user_id_ws = auth.user_id.clone();
+    let device_id_ws = auth.device_id.clone();
+    let v_id_ws = vault_id.clone();
+
+    let committed = state
+        .db
+        .run(move |conn| {
+            let tx = conn.transaction()?;
+            verify_vault_owner(&tx, &vault_id, &auth.user_id)?;
+
+            let target: Option<(String, i64, bool)> = tx
+                .query_row(
+                    "SELECT hash, size, deleted FROM revisions
+                     WHERE vault_id = ?1 AND path = ?2 AND rev = ?3
+                     ORDER BY id DESC LIMIT 1",
+                    params![&vault_id, &path, req.rev],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0)),
+                )
+                .optional()?;
+
+            let Some((hash, size, was_deleted)) = target else {
+                return Err(AppError::NotFound(format!("revision {} of {} not found", req.rev, path)));
+            };
+            if was_deleted || hash.is_empty() {
+                return Err(AppError::BadRequest(
+                    "cannot restore a tombstone revision; choose a non-deleted revision".into(),
+                ));
+            }
+            if !blobs_store.exists(&hash) {
+                return Err(AppError::NotFound(format!("blob {hash} for revision {} was already pruned", req.rev)));
+            }
+
+            let cur_rev: i64 = tx
+                .query_row("SELECT rev FROM files WHERE vault_id = ?1 AND path = ?2", params![&vault_id, &path], |r| {
+                    r.get(0)
+                })
+                .optional()?
+                .unwrap_or(0);
+            let latest_seq: i64 =
+                tx.query_row("SELECT latest_seq FROM vaults WHERE id = ?1", [&vault_id], |r| r.get(0))?;
+
+            let next_rev = cur_rev + 1;
+            let next_seq = latest_seq + 1;
+            let path_lower = case_fold_key(&path);
+
+            tx.execute(
+                "INSERT INTO files (
+                    vault_id, path, path_lower, rev, hash, size, mtime_ms,
+                    deleted, deleted_at, updated_by, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, NULL, ?8, ?7)
+                 ON CONFLICT(vault_id, path) DO UPDATE SET
+                    rev = excluded.rev,
+                    hash = excluded.hash,
+                    size = excluded.size,
+                    mtime_ms = excluded.mtime_ms,
+                    deleted = 0,
+                    deleted_at = NULL,
+                    updated_by = excluded.updated_by,
+                    updated_at = excluded.updated_at",
+                params![&vault_id, &path, &path_lower, next_rev, &hash, size, now, &auth.device_id],
+            )?;
+            tx.execute(
+                "INSERT INTO changes (vault_id, seq, path, rev, hash, size, mtime_ms, deleted, device_id, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?7)",
+                params![&vault_id, next_seq, &path, next_rev, &hash, size, now, &auth.device_id],
+            )?;
+            tx.execute(
+                "INSERT INTO revisions (vault_id, path, rev, hash, size, mtime_ms, deleted, device_id, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?6)",
+                params![&vault_id, &path, next_rev, &hash, size, now, &auth.device_id],
+            )?;
+            tx.execute(
+                "UPDATE vaults SET latest_seq = ?1, updated_at = ?2 WHERE id = ?3",
+                params![next_seq, now, &vault_id],
+            )?;
+            tx.commit()?;
+
+            Ok(CommittedFile { path, rev: next_rev, seq: next_seq, deleted: false })
+        })
+        .await?;
+
+    state.ws.publish(
+        &user_id_ws,
+        WsEvent::VaultChanged { vault_id: v_id_ws, seq: committed.seq, origin_device_id: Some(device_id_ws) },
+    );
+
+    Ok(Json(committed))
+}

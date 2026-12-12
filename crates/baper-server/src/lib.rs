@@ -19,6 +19,8 @@ pub fn build_router(state: AppState) -> Router {
     let cors = CorsLayer::new().allow_origin(Any).allow_methods(Any).allow_headers(Any);
     Router::new()
         .route("/healthz", get(healthz))
+        .route("/v1/auth/login", post(routes::auth::login))
+        .route("/v1/auth/refresh", post(routes::auth::refresh))
         .route("/v1/ws", get(routes::ws::ws_handler))
         .route("/v1/vaults", get(routes::vaults::list_vaults).post(routes::vaults::create_vault))
         .route(
@@ -30,6 +32,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/vaults/{id}/blobs/missing", post(routes::blobs::check_missing_blobs))
         .route("/v1/vaults/{id}/blobs/{hash}", put(routes::blobs::upload_blob).get(routes::blobs::download_blob))
         .route("/v1/vaults/{id}/commit", post(routes::sync::commit_changes))
+        .route("/v1/vaults/{id}/history", get(routes::history::list_history))
+        .route("/v1/vaults/{id}/trash", get(routes::history::list_trash))
+        .route("/v1/vaults/{id}/restore", post(routes::history::restore_revision))
         .route(
             "/v1/profile/settings",
             get(routes::profile::get_profile_settings).put(routes::profile::put_profile_settings),
@@ -427,5 +432,236 @@ mod tests {
         assert_eq!(man.seq, 1);
         assert_eq!(man.files.len(), 1);
         assert_eq!(man.files[0].path, "inbox/note.md");
+    }
+
+    #[tokio::test]
+    async fn auth_login_refresh_and_history_restore_work() {
+        use baper_sync_proto::{
+            sha256_hex, AuthTokensResponse, CommitOp, CommitRequest, CommittedFile, FileEntry, HistoryResponse,
+            LoginRequest, RefreshRequest, RestoreRevisionRequest,
+        };
+
+        let t = TestApp::new();
+
+        // Login with valid credentials
+        let resp = t
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/auth/login")
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&LoginRequest {
+                            email: "tester@baper.app".into(),
+                            password: "correct horse battery".into(),
+                            device_name: "MacBook-Pro".into(),
+                            platform: "macos".into(),
+                        })
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let tokens: AuthTokensResponse =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(tokens.device_name, "MacBook-Pro");
+
+        // Refresh rotates both tokens
+        let resp = t
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/auth/refresh")
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&RefreshRequest { refresh_token: tokens.refresh_token.clone() }).unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let refreshed: AuthTokensResponse =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_ne!(refreshed.access_token, tokens.access_token);
+
+        let auth_hdr = format!("Bearer {}", refreshed.access_token);
+
+        // Old access token is rejected
+        let old_req = Request::builder()
+            .uri("/v1/vaults")
+            .header(AUTHORIZATION, format!("Bearer {}", tokens.access_token))
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(t.router.clone().oneshot(old_req).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+
+        // Create vault, upload & commit v1, delete v2, check trash, restore v1 -> v3
+        let vault: VaultInfo = serde_json::from_slice(
+            &t.router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/v1/vaults")
+                        .header(AUTHORIZATION, &auth_hdr)
+                        .header(CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            serde_json::to_vec(&CreateVaultRequest {
+                                name: "Hist".into(),
+                                e2ee: false,
+                                e2ee_salt: None,
+                                e2ee_check: None,
+                            })
+                            .unwrap(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes(),
+        )
+        .unwrap();
+
+        let bytes = b"version one".to_vec();
+        let h = sha256_hex(&bytes);
+        t.router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri(format!("/v1/vaults/{}/blobs/{h}", vault.id))
+                    .header(AUTHORIZATION, &auth_hdr)
+                    .body(Body::from(bytes.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        t.router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/v1/vaults/{}/commit", vault.id))
+                    .header(AUTHORIZATION, &auth_hdr)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&CommitRequest {
+                            ops: vec![CommitOp::Put {
+                                path: "doc.md".into(),
+                                base_rev: 0,
+                                hash: h.clone(),
+                                size: bytes.len() as i64,
+                                mtime_ms: 1000,
+                            }],
+                        })
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        // Delete doc.md -> rev 2 tombstone
+        t.router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/v1/vaults/{}/commit", vault.id))
+                    .header(AUTHORIZATION, &auth_hdr)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&CommitRequest {
+                            ops: vec![CommitOp::Delete { path: "doc.md".into(), base_rev: 1 }],
+                        })
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        // Trash lists doc.md
+        let trash: Vec<FileEntry> = serde_json::from_slice(
+            &t.router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/v1/vaults/{}/trash", vault.id))
+                        .header(AUTHORIZATION, &auth_hdr)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(trash.len(), 1);
+        assert_eq!(trash[0].path, "doc.md");
+
+        // Restore rev 1 -> creates rev 3
+        let restored: CommittedFile = serde_json::from_slice(
+            &t.router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(format!("/v1/vaults/{}/restore", vault.id))
+                        .header(AUTHORIZATION, &auth_hdr)
+                        .header(CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            serde_json::to_vec(&RestoreRevisionRequest { path: "doc.md".into(), rev: 1 }).unwrap(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(restored.rev, 3);
+        assert!(!restored.deleted);
+
+        // History shows 3 revisions
+        let hist: HistoryResponse = serde_json::from_slice(
+            &t.router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/v1/vaults/{}/history?path=doc.md", vault.id))
+                        .header(AUTHORIZATION, &auth_hdr)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(hist.revisions.len(), 3);
     }
 }
