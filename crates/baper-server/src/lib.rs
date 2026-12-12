@@ -3,6 +3,7 @@ pub mod blobs;
 pub mod config;
 pub mod db;
 pub mod error;
+pub mod gc;
 pub mod rate_limit;
 pub mod routes;
 pub mod state;
@@ -30,6 +31,7 @@ pub fn build_router(state: AppState) -> Router {
 
     let json_routes = Router::new()
         .route("/healthz", get(healthz))
+        .route("/v1/usage", get(routes::usage::get_usage))
         .route("/v1/auth/login", post(routes::auth::login))
         .route("/v1/auth/refresh", post(routes::auth::refresh))
         .route("/v1/auth/logout", post(routes::auth::logout))

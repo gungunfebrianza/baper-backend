@@ -1,0 +1,27 @@
+# Baper Cloud Sync Backend — example configuration
+
+bind = "127.0.0.1:8787"
+data_dir = "/var/lib/baper-backend"
+
+# Maximum size of one uploaded file/blob in bytes (100 MiB)
+max_blob_bytes = 104857600
+
+# Optional per-vault quota in bytes (omit for unlimited)
+# default_vault_quota_bytes = 5368709120
+
+# Keep file revision history & soft-deleted trash for 30 days before GC
+retention_days = 30
+
+# zstd compression level for stored blobs (1..=19)
+zstd_level = 3
+
+# Token lifetimes (seconds)
+access_ttl_secs = 604800     # 7 days
+refresh_ttl_secs = 7776000   # 90 days
+
+# Token-bucket rate limit per client
+rate_limit_per_sec = 30.0
+rate_limit_burst = 120.0
+
+# Structured JSON logs (great for systemd/Docker log collectors)
+log_json = true

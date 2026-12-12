@@ -1,0 +1,13 @@
+# Replace sync.example.com with your VPS domain (A/AAAA record pointing to the VPS).
+# Caddy automatically provisions and renews Let's Encrypt HTTPS certificates.
+sync.example.com {
+    encode zstd gzip
+
+    request_body {
+        max_size 110MB
+    }
+
+    reverse_proxy baper-backend:8787 {
+        flush_interval -1
+    }
+}

@@ -1,0 +1,25 @@
+[Unit]
+Description=Baper Cloud Sync Backend
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=baper
+Group=baper
+ExecStart=/usr/local/bin/baper-backend --config /etc/baper-backend/config.toml serve
+Restart=on-failure
+RestartSec=3
+
+# Hardened sandboxing
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/baper-backend
+CapabilityBoundingSet=
+AmbientCapabilities=
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target

@@ -4,5 +4,6 @@ pub mod changes;
 pub mod history;
 pub mod profile;
 pub mod sync;
+pub mod usage;
 pub mod vaults;
 pub mod ws;

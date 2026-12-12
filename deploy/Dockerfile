@@ -1,0 +1,32 @@
+# Multi-stage Dockerfile for baper-backend (VPS deployment)
+FROM rust:1.85-slim-bookworm AS builder
+
+WORKDIR /src
+RUN apt-get update && apt-get install -y --no-install-recommends pkg-config build-essential && rm -rf /var/lib/apt/lists/*
+
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+
+RUN cargo build --release --bin baper-backend
+
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && rm -rf /var/lib/apt/lists/*
+RUN useradd --system --create-home --home-dir /var/lib/baper-backend --shell /usr/sbin/nologin baper
+
+COPY --from=builder /src/target/release/baper-backend /usr/local/bin/baper-backend
+RUN mkdir -p /var/lib/baper-backend && chown -R baper:baper /var/lib/baper-backend
+
+USER baper
+WORKDIR /var/lib/baper-backend
+VOLUME ["/var/lib/baper-backend"]
+
+ENV BAPER_BIND=0.0.0.0:8787
+ENV BAPER_DATA_DIR=/var/lib/baper-backend
+ENV BAPER_LOG_JSON=true
+
+EXPOSE 8787
+HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
+  CMD curl -fsS http://127.0.0.1:8787/healthz || exit 1
+
+ENTRYPOINT ["/usr/local/bin/baper-backend"]
+CMD ["serve"]
