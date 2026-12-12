@@ -1,10 +1,11 @@
-use crate::auth::{generate_token, hash_token, issue_device_sync, verify_password};
+use crate::auth::{generate_token, hash_token, issue_device_sync, verify_password, AuthContext};
 use crate::db::{now_ms, now_secs};
 use crate::error::{AppError, AppResult};
 use crate::state::AppState;
-use axum::extract::State;
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
 use axum::Json;
-use baper_sync_proto::{AuthTokensResponse, LoginRequest, RefreshRequest};
+use baper_sync_proto::{AuthTokensResponse, DeviceInfo, LoginRequest, RefreshRequest};
 use rusqlite::{params, OptionalExtension};
 
 /// `POST /v1/auth/login` — verify email + Argon2id password and issue per-device tokens.
@@ -140,4 +141,75 @@ pub async fn refresh(
         .await?;
 
     Ok(Json(resp))
+}
+
+/// `GET /v1/auth/devices` — list active non-revoked devices connected to the user's account.
+pub async fn list_devices(State(state): State<AppState>, auth: AuthContext) -> AppResult<Json<Vec<DeviceInfo>>> {
+    let cur_id = auth.device_id.clone();
+    let devices = state
+        .db
+        .run(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, name, platform, created_at, last_seen_at
+                 FROM devices
+                 WHERE user_id = ?1 AND revoked_at IS NULL
+                 ORDER BY last_seen_at DESC",
+            )?;
+            let rows = stmt
+                .query_map([&auth.user_id], |r| {
+                    let id: String = r.get(0)?;
+                    let current = id == cur_id;
+                    Ok(DeviceInfo {
+                        id,
+                        name: r.get(1)?,
+                        platform: r.get(2)?,
+                        created_at: r.get(3)?,
+                        last_seen_at: r.get(4)?,
+                        current,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .await?;
+    Ok(Json(devices))
+}
+
+/// `DELETE /v1/auth/devices/{id}` — remotely revoke a device (invalidates both access & refresh tokens).
+pub async fn revoke_device(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(device_id): Path<String>,
+) -> AppResult<StatusCode> {
+    let now = now_ms();
+    state
+        .db
+        .run(move |conn| {
+            let updated = conn.execute(
+                "UPDATE devices SET revoked_at = ?1 WHERE id = ?2 AND user_id = ?3 AND revoked_at IS NULL",
+                params![now, device_id, auth.user_id],
+            )?;
+            if updated == 0 {
+                return Err(AppError::NotFound("device not found or already revoked".into()));
+            }
+            Ok(())
+        })
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `POST /v1/auth/logout` — revoke the current device session.
+pub async fn logout(State(state): State<AppState>, auth: AuthContext) -> AppResult<StatusCode> {
+    let now = now_ms();
+    state
+        .db
+        .run(move |conn| {
+            conn.execute(
+                "UPDATE devices SET revoked_at = ?1 WHERE id = ?2 AND user_id = ?3",
+                params![now, auth.device_id, auth.user_id],
+            )?;
+            Ok(())
+        })
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
 }

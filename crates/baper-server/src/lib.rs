@@ -3,24 +3,38 @@ pub mod blobs;
 pub mod config;
 pub mod db;
 pub mod error;
+pub mod rate_limit;
 pub mod routes;
 pub mod state;
 pub mod ws_hub;
 
+use crate::rate_limit::{rate_limit_middleware, RateLimiter};
 use crate::state::AppState;
 use axum::extract::State;
-use axum::routing::{get, post, put};
+use axum::middleware;
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use baper_sync_proto::HealthResponse;
 use tower_http::cors::{Any, CorsLayer};
+use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::trace::TraceLayer;
+
+const JSON_BODY_LIMIT: usize = 4 * 1024 * 1024;
 
 pub fn build_router(state: AppState) -> Router {
     let cors = CorsLayer::new().allow_origin(Any).allow_methods(Any).allow_headers(Any);
-    Router::new()
+    let limiter = RateLimiter::new(state.config.rate_limit_per_sec, state.config.rate_limit_burst);
+
+    let blob_routes = Router::new()
+        .route("/v1/vaults/{id}/blobs/{hash}", put(routes::blobs::upload_blob).get(routes::blobs::download_blob));
+
+    let json_routes = Router::new()
         .route("/healthz", get(healthz))
         .route("/v1/auth/login", post(routes::auth::login))
         .route("/v1/auth/refresh", post(routes::auth::refresh))
+        .route("/v1/auth/logout", post(routes::auth::logout))
+        .route("/v1/auth/devices", get(routes::auth::list_devices))
+        .route("/v1/auth/devices/{id}", delete(routes::auth::revoke_device))
         .route("/v1/ws", get(routes::ws::ws_handler))
         .route("/v1/vaults", get(routes::vaults::list_vaults).post(routes::vaults::create_vault))
         .route(
@@ -30,7 +44,6 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/vaults/{id}/manifest", get(routes::sync::get_manifest))
         .route("/v1/vaults/{id}/changes", get(routes::changes::list_changes))
         .route("/v1/vaults/{id}/blobs/missing", post(routes::blobs::check_missing_blobs))
-        .route("/v1/vaults/{id}/blobs/{hash}", put(routes::blobs::upload_blob).get(routes::blobs::download_blob))
         .route("/v1/vaults/{id}/commit", post(routes::sync::commit_changes))
         .route("/v1/vaults/{id}/history", get(routes::history::list_history))
         .route("/v1/vaults/{id}/trash", get(routes::history::list_trash))
@@ -39,6 +52,12 @@ pub fn build_router(state: AppState) -> Router {
             "/v1/profile/settings",
             get(routes::profile::get_profile_settings).put(routes::profile::put_profile_settings),
         )
+        .layer(RequestBodyLimitLayer::new(JSON_BODY_LIMIT));
+
+    Router::new()
+        .merge(blob_routes)
+        .merge(json_routes)
+        .layer(middleware::from_fn_with_state(limiter, rate_limit_middleware))
         .layer(TraceLayer::new_for_http())
         .layer(cors)
         .with_state(state)
@@ -663,5 +682,87 @@ mod tests {
         )
         .unwrap();
         assert_eq!(hist.revisions.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn devices_list_and_remote_revoke_invalidate_tokens() {
+        use baper_sync_proto::{AuthTokensResponse, DeviceInfo, LoginRequest};
+
+        let t = TestApp::new();
+        let auth_a = format!("Bearer {}", t.token);
+
+        let resp = t
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/auth/login")
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&LoginRequest {
+                            email: "tester@baper.app".into(),
+                            password: "correct horse battery".into(),
+                            device_name: "Linux-Laptop".into(),
+                            platform: "linux".into(),
+                        })
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let dev_b: AuthTokensResponse =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+
+        let devices: Vec<DeviceInfo> = serde_json::from_slice(
+            &t.router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/v1/auth/devices")
+                        .header(AUTHORIZATION, &auth_a)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(devices.len(), 2);
+
+        let rev = t
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri(format!("/v1/auth/devices/{}", dev_b.device_id))
+                    .header(AUTHORIZATION, &auth_a)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rev.status(), StatusCode::NO_CONTENT);
+
+        let rejected = t
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/vaults")
+                    .header(AUTHORIZATION, format!("Bearer {}", dev_b.access_token))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rejected.status(), StatusCode::UNAUTHORIZED);
     }
 }
