@@ -12,6 +12,17 @@ max_blob_bytes = 104857600
 # Keep file revision history & soft-deleted trash for 30 days before GC
 retention_days = 30
 
+# SQLite WAL read pool connections (concurrent with 1 writer)
+db_read_conns = 4
+
+# Automatic background GC and online backup intervals inside `serve` (hours; 0 = disabled)
+auto_gc_hours = 24
+auto_backup_hours = 24
+# backup_dir = "/var/backups/baper"
+
+# Comma-separated allowed CORS origins ("*" allows all)
+cors_origins = "*"
+
 # zstd compression level for stored blobs (1..=19)
 zstd_level = 3
 

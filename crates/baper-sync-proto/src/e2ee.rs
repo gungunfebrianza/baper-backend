@@ -14,7 +14,10 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use zeroize::Zeroizing;
 
-const BLOB_MAGIC: &[u8; 8] = b"BPRE2EE1";
+const BLOB_MAGIC_V1: &[u8; 8] = b"BPRE2EE1";
+const BLOB_MAGIC_V2: &[u8; 8] = b"BPRE2EE2";
+const CHUNK_SIZE: usize = 64 * 1024;
+const RECOVERY_PREFIX: &str = "BAPER-RECOVERY-1-";
 const CHECK_PLAINTEXT: &[u8] = b"baper-vault-key-check-v1";
 const NONCE_LEN: usize = 24;
 const SALT_LEN: usize = 16;
@@ -85,34 +88,114 @@ impl VaultKey {
         }
     }
 
-    /// Encrypt raw file bytes with a fresh random 24-byte nonce and optional AAD.
-    /// Format: `BPRE2EE1` (8 bytes) || nonce (24 bytes) || XChaCha20-Poly1305 ciphertext + 16-byte tag.
+    /// Export an offline recovery key (`BAPER-RECOVERY-1-...`) so a user can recover
+    /// an E2EE vault even if they forget their passphrase.
+    pub fn export_recovery_key(&self) -> String {
+        format!("{RECOVERY_PREFIX}{}", URL_SAFE_NO_PAD.encode(self.key.as_ref()))
+    }
+
+    /// Import a previously exported `BAPER-RECOVERY-1-...` recovery key.
+    pub fn from_recovery_key(encoded: &str) -> Result<Self, E2eeError> {
+        let body = encoded.trim().strip_prefix(RECOVERY_PREFIX).ok_or(E2eeError::InvalidEnvelope)?;
+        let raw = URL_SAFE_NO_PAD.decode(body).map_err(|_| E2eeError::InvalidEnvelope)?;
+        if raw.len() != 32 {
+            return Err(E2eeError::InvalidEnvelope);
+        }
+        let mut key = Zeroizing::new([0u8; 32]);
+        key.copy_from_slice(&raw);
+        Ok(Self { key })
+    }
+
+    /// Encrypt raw file bytes in 64 KiB AEAD chunks (`BPRE2EE2` format) so large
+    /// PDFs stream cleanly without duplicating huge plaintext/ciphertext buffers.
     pub fn encrypt_blob(&self, plaintext: &[u8], aad: &[u8]) -> Result<Vec<u8>, E2eeError> {
         let cipher = XChaCha20Poly1305::new(self.key.as_ref().into());
-        let mut nonce_bytes = [0u8; NONCE_LEN];
-        rand::rngs::OsRng.fill_bytes(&mut nonce_bytes);
-        let ct = cipher
-            .encrypt(XNonce::from_slice(&nonce_bytes), Payload { msg: plaintext, aad })
-            .map_err(|_| E2eeError::AuthFailed)?;
+        let mut base_nonce = [0u8; NONCE_LEN];
+        rand::rngs::OsRng.fill_bytes(&mut base_nonce);
 
-        let mut out = Vec::with_capacity(BLOB_MAGIC.len() + NONCE_LEN + ct.len());
-        out.extend_from_slice(BLOB_MAGIC);
-        out.extend_from_slice(&nonce_bytes);
-        out.extend_from_slice(&ct);
+        let chunk_count = plaintext.len().div_ceil(CHUNK_SIZE).max(1);
+        let mut out =
+            Vec::with_capacity(BLOB_MAGIC_V2.len() + NONCE_LEN + 4 + plaintext.len() + chunk_count * (4 + 16));
+        out.extend_from_slice(BLOB_MAGIC_V2);
+        out.extend_from_slice(&base_nonce);
+        out.extend_from_slice(&(CHUNK_SIZE as u32).to_le_bytes());
+
+        let mut idx: u64 = 0;
+        if plaintext.is_empty() {
+            let chunk_nonce = derive_chunk_nonce(&base_nonce, 0);
+            let chunk_aad = build_chunk_aad(aad, 0, true);
+            let ct = cipher
+                .encrypt(XNonce::from_slice(&chunk_nonce), Payload { msg: &[], aad: &chunk_aad })
+                .map_err(|_| E2eeError::AuthFailed)?;
+            out.extend_from_slice(&(ct.len() as u32).to_le_bytes());
+            out.extend_from_slice(&ct);
+        } else {
+            let total_chunks = plaintext.len().div_ceil(CHUNK_SIZE);
+            for chunk in plaintext.chunks(CHUNK_SIZE) {
+                let is_final = (idx as usize) + 1 == total_chunks;
+                let chunk_nonce = derive_chunk_nonce(&base_nonce, idx);
+                let chunk_aad = build_chunk_aad(aad, idx, is_final);
+                let ct = cipher
+                    .encrypt(XNonce::from_slice(&chunk_nonce), Payload { msg: chunk, aad: &chunk_aad })
+                    .map_err(|_| E2eeError::AuthFailed)?;
+                out.extend_from_slice(&(ct.len() as u32).to_le_bytes());
+                out.extend_from_slice(&ct);
+                idx += 1;
+            }
+        }
         Ok(out)
     }
 
-    /// Decrypt an `encrypt_blob` envelope, verifying magic header and Poly1305 tag.
+    /// Decrypt either a `BPRE2EE2` chunked envelope or legacy `BPRE2EE1` single-shot envelope.
     pub fn decrypt_blob(&self, envelope: &[u8], aad: &[u8]) -> Result<Vec<u8>, E2eeError> {
-        if envelope.len() < BLOB_MAGIC.len() + NONCE_LEN + 16 || &envelope[..BLOB_MAGIC.len()] != BLOB_MAGIC {
+        if envelope.len() < 8 {
             return Err(E2eeError::InvalidEnvelope);
         }
-        let nonce_start = BLOB_MAGIC.len();
-        let ct_start = nonce_start + NONCE_LEN;
+        if &envelope[..8] == BLOB_MAGIC_V1 {
+            if envelope.len() < 8 + NONCE_LEN + 16 {
+                return Err(E2eeError::InvalidEnvelope);
+            }
+            let cipher = XChaCha20Poly1305::new(self.key.as_ref().into());
+            return cipher
+                .decrypt(
+                    XNonce::from_slice(&envelope[8..8 + NONCE_LEN]),
+                    Payload { msg: &envelope[8 + NONCE_LEN..], aad },
+                )
+                .map_err(|_| E2eeError::AuthFailed);
+        }
+        if &envelope[..8] != BLOB_MAGIC_V2 || envelope.len() < 8 + NONCE_LEN + 4 {
+            return Err(E2eeError::InvalidEnvelope);
+        }
+        let mut base_nonce = [0u8; NONCE_LEN];
+        base_nonce.copy_from_slice(&envelope[8..8 + NONCE_LEN]);
+        let mut pos = 8 + NONCE_LEN + 4;
         let cipher = XChaCha20Poly1305::new(self.key.as_ref().into());
-        cipher
-            .decrypt(XNonce::from_slice(&envelope[nonce_start..ct_start]), Payload { msg: &envelope[ct_start..], aad })
-            .map_err(|_| E2eeError::AuthFailed)
+        let mut out = Vec::new();
+        let mut idx: u64 = 0;
+
+        while pos < envelope.len() {
+            if pos + 4 > envelope.len() {
+                return Err(E2eeError::InvalidEnvelope);
+            }
+            let len = u32::from_le_bytes(envelope[pos..pos + 4].try_into().unwrap()) as usize;
+            pos += 4;
+            if pos + len > envelope.len() || len < 16 {
+                return Err(E2eeError::InvalidEnvelope);
+            }
+            let is_final = pos + len == envelope.len();
+            let chunk_nonce = derive_chunk_nonce(&base_nonce, idx);
+            let chunk_aad = build_chunk_aad(aad, idx, is_final);
+            let pt = cipher
+                .decrypt(XNonce::from_slice(&chunk_nonce), Payload { msg: &envelope[pos..pos + len], aad: &chunk_aad })
+                .map_err(|_| E2eeError::AuthFailed)?;
+            out.extend_from_slice(&pt);
+            pos += len;
+            idx += 1;
+        }
+        if idx == 0 {
+            return Err(E2eeError::InvalidEnvelope);
+        }
+        Ok(out)
     }
 
     /// Deterministically encrypt a normalized relative vault path (`notes/foo.md` -> `e2ee/<base64url>`).
@@ -162,9 +245,40 @@ impl VaultKey {
     }
 }
 
+fn derive_chunk_nonce(base: &[u8; NONCE_LEN], index: u64) -> [u8; NONCE_LEN] {
+    let mut out = *base;
+    let ctr = index.to_le_bytes();
+    for i in 0..8 {
+        out[NONCE_LEN - 8 + i] ^= ctr[i];
+    }
+    out
+}
+
+fn build_chunk_aad(aad: &[u8], index: u64, is_final: bool) -> Vec<u8> {
+    let mut v = Vec::with_capacity(aad.len() + 9);
+    v.extend_from_slice(aad);
+    v.extend_from_slice(&index.to_le_bytes());
+    v.push(u8::from(is_final));
+    v
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn roundtrips_chunked_large_blob_and_recovery_key() {
+        let salt = VaultKey::generate_salt_b64();
+        let key = VaultKey::derive_with_params("my secret vault passphrase", &salt, 1024, 1, 1).unwrap();
+        let rec = key.export_recovery_key();
+        let recovered = VaultKey::from_recovery_key(&rec).unwrap();
+
+        let big = vec![0x5Au8; 150_000]; // spans 3 chunks
+        let ct = key.encrypt_blob(&big, b"big.pdf").unwrap();
+        assert_eq!(&ct[..8], BLOB_MAGIC_V2);
+        assert_eq!(recovered.decrypt_blob(&ct, b"big.pdf").unwrap(), big);
+        assert!(recovered.decrypt_blob(&ct, b"tampered").is_err());
+    }
 
     #[test]
     fn roundtrips_blobs_paths_and_check_token() {

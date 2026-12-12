@@ -12,18 +12,38 @@ pub mod ws_hub;
 use crate::rate_limit::{rate_limit_middleware, RateLimiter};
 use crate::state::AppState;
 use axum::extract::State;
+use axum::http::HeaderValue;
 use axum::middleware;
-use axum::routing::{delete, get, post, put};
+use axum::routing::{delete, get, head, patch, post, put};
 use axum::{Json, Router};
 use baper_sync_proto::HealthResponse;
-use tower_http::cors::{Any, CorsLayer};
+use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::trace::TraceLayer;
 
 const JSON_BODY_LIMIT: usize = 4 * 1024 * 1024;
 
+fn build_cors(origins: &str) -> CorsLayer {
+    let trimmed = origins.trim();
+    let base = CorsLayer::new().allow_methods(Any).allow_headers(Any);
+    if trimmed.is_empty() || trimmed == "*" {
+        return base.allow_origin(Any);
+    }
+    let parsed: Vec<HeaderValue> = trimmed
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| HeaderValue::from_str(s).ok())
+        .collect();
+    if parsed.is_empty() {
+        base.allow_origin(Any)
+    } else {
+        base.allow_origin(AllowOrigin::list(parsed))
+    }
+}
+
 pub fn build_router(state: AppState) -> Router {
-    let cors = CorsLayer::new().allow_origin(Any).allow_methods(Any).allow_headers(Any);
+    let cors = build_cors(&state.config.cors_origins);
     let limiter = RateLimiter::new(state.config.rate_limit_per_sec, state.config.rate_limit_burst);
 
     let blob_routes = Router::new()
@@ -33,6 +53,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/healthz", get(healthz))
         .route("/v1/usage", get(routes::usage::get_usage))
         .route("/v1/auth/login", post(routes::auth::login))
+        .route("/v1/auth/register", post(routes::auth::register_invite))
+        .route("/v1/auth/password", post(routes::auth::change_password))
         .route("/v1/auth/refresh", post(routes::auth::refresh))
         .route("/v1/auth/logout", post(routes::auth::logout))
         .route("/v1/auth/devices", get(routes::auth::list_devices))
@@ -43,6 +65,7 @@ pub fn build_router(state: AppState) -> Router {
             "/v1/vaults/{id}",
             get(routes::vaults::get_vault).patch(routes::vaults::update_vault).delete(routes::vaults::delete_vault),
         )
+        .route("/v1/vaults/{id}/seq", head(routes::changes::head_seq))
         .route("/v1/vaults/{id}/manifest", get(routes::sync::get_manifest))
         .route("/v1/vaults/{id}/changes", get(routes::changes::list_changes))
         .route("/v1/vaults/{id}/blobs/missing", post(routes::blobs::check_missing_blobs))
@@ -50,6 +73,17 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/vaults/{id}/history", get(routes::history::list_history))
         .route("/v1/vaults/{id}/trash", get(routes::history::list_trash))
         .route("/v1/vaults/{id}/restore", post(routes::history::restore_revision))
+        .route("/v1/vaults/{id}/members", get(routes::members::list_members).post(routes::members::add_member))
+        .route(
+            "/v1/vaults/{id}/members/{uid}",
+            patch(routes::members::update_member).delete(routes::members::remove_member),
+        )
+        .route("/v1/vaults/{id}/activity", get(routes::members::vault_activity))
+        .route("/v1/vaults/{id}/handoff", get(routes::handoff::get_handoff).put(routes::handoff::put_handoff))
+        .route(
+            "/v1/vaults/{id}/snapshots/{kind}",
+            get(routes::snapshots::get_snapshot).put(routes::snapshots::put_snapshot),
+        )
         .route(
             "/v1/profile/settings",
             get(routes::profile::get_profile_settings).put(routes::profile::put_profile_settings),

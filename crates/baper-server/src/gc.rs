@@ -11,6 +11,7 @@ pub struct GcReport {
     pub dry_run: bool,
     pub pruned_revisions: usize,
     pub pruned_tombstones: usize,
+    pub compacted_changes: usize,
     pub pruned_blobs: usize,
     pub freed_bytes: i64,
 }
@@ -64,7 +65,33 @@ pub fn run_gc(db: &Db, blobs: &BlobStore, retention_days: u64, dry_run: bool) ->
         };
         report.pruned_tombstones = pruned_tombs;
 
-        // 3. Collect all hashes still referenced by any live file or kept revision.
+        // 2b. Compact redundant superseded change-log rows older than cutoff
+        // (keeps the latest seq per (vault_id, path) so lagging devices still catch up).
+        let compacted = if dry_run {
+            tx.query_row(
+                "SELECT COUNT(*) FROM changes c
+                 WHERE c.created_at < ?1
+                   AND EXISTS (
+                     SELECT 1 FROM changes c2
+                     WHERE c2.vault_id = c.vault_id AND c2.path = c.path AND c2.seq > c.seq
+                   )",
+                [cutoff],
+                |r| r.get::<_, i64>(0),
+            )? as usize
+        } else {
+            tx.execute(
+                "DELETE FROM changes
+                 WHERE created_at < ?1
+                   AND EXISTS (
+                     SELECT 1 FROM changes c2
+                     WHERE c2.vault_id = changes.vault_id AND c2.path = changes.path AND c2.seq > changes.seq
+                   )",
+                [cutoff],
+            )?
+        };
+        report.compacted_changes = compacted;
+
+        // 3. Collect all hashes still referenced by any live file, kept revision, or snapshot.
         let mut referenced = HashSet::new();
         {
             let mut s1 = tx.prepare("SELECT DISTINCT hash FROM files WHERE hash != ''")?;
@@ -73,6 +100,10 @@ pub fn run_gc(db: &Db, blobs: &BlobStore, retention_days: u64, dry_run: bool) ->
             }
             let mut s2 = tx.prepare("SELECT DISTINCT hash FROM revisions WHERE hash != ''")?;
             for h in s2.query_map([], |r| r.get::<_, String>(0))? {
+                referenced.insert(h?);
+            }
+            let mut s3 = tx.prepare("SELECT DISTINCT blob_hash FROM vault_snapshots WHERE blob_hash != ''")?;
+            for h in s3.query_map([], |r| r.get::<_, String>(0))? {
                 referenced.insert(h?);
             }
         }

@@ -1,11 +1,13 @@
-use crate::auth::{generate_token, hash_token, issue_device_sync, verify_password, AuthContext};
+use crate::auth::{generate_token, hash_password, hash_token, issue_device_sync, verify_password, AuthContext};
 use crate::db::{now_ms, now_secs};
 use crate::error::{AppError, AppResult};
 use crate::state::AppState;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::Json;
-use baper_sync_proto::{AuthTokensResponse, DeviceInfo, LoginRequest, RefreshRequest};
+use baper_sync_proto::{
+    AuthTokensResponse, ChangePasswordRequest, DeviceInfo, LoginRequest, RefreshRequest, RegisterInviteRequest,
+};
 use rusqlite::{params, OptionalExtension};
 
 /// `POST /v1/auth/login` — verify email + Argon2id password and issue per-device tokens.
@@ -211,5 +213,139 @@ pub async fn logout(State(state): State<AppState>, auth: AuthContext) -> AppResu
             Ok(())
         })
         .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `POST /v1/auth/register` — redeem a one-time invite token to create an account & sign in.
+pub async fn register_invite(
+    State(state): State<AppState>,
+    Json(req): Json<RegisterInviteRequest>,
+) -> AppResult<(StatusCode, Json<AuthTokensResponse>)> {
+    let email = req.email.trim().to_lowercase();
+    if email.is_empty() || !email.contains('@') {
+        return Err(AppError::BadRequest("valid email address is required".into()));
+    }
+    let invite_hash = hash_token(req.invite_token.trim());
+    let device_name = if req.device_name.trim().is_empty() {
+        "Baper Desktop".to_string()
+    } else {
+        req.device_name.trim().chars().take(120).collect()
+    };
+    let platform: String = req.platform.trim().chars().take(40).collect();
+    let access_ttl = state.config.access_ttl_secs;
+    let refresh_ttl = state.config.refresh_ttl_secs;
+    let db = state.db.clone();
+    let password = req.password;
+
+    let resp = tokio::task::spawn_blocking(move || -> AppResult<AuthTokensResponse> {
+        let pw_hash = hash_password(&password)?;
+        let now_s = now_secs();
+        let now_m = now_ms();
+        let user_id = uuid::Uuid::new_v4().to_string();
+
+        db.with_conn(|conn| {
+            let tx = conn.transaction()?;
+            struct InviteRow {
+                email: Option<String>,
+                quota_bytes: Option<i64>,
+                expires_at: i64,
+                used_at: Option<i64>,
+            }
+            let invite = tx
+                .query_row(
+                    "SELECT email, quota_bytes, expires_at, used_at FROM invites WHERE token_hash = ?1",
+                    [&invite_hash],
+                    |r| {
+                        Ok(InviteRow {
+                            email: r.get(0)?,
+                            quota_bytes: r.get(1)?,
+                            expires_at: r.get(2)?,
+                            used_at: r.get(3)?,
+                        })
+                    },
+                )
+                .optional()?;
+            let Some(InviteRow { email: bound_email, quota_bytes, expires_at, used_at }) = invite else {
+                return Err(AppError::Unauthorized("invalid invite token".into()));
+            };
+            if used_at.is_some() {
+                return Err(AppError::Unauthorized("invite token was already used".into()));
+            }
+            if expires_at <= now_s {
+                return Err(AppError::Unauthorized("invite token has expired".into()));
+            }
+            if let Some(ref want) = bound_email {
+                if want != &email {
+                    return Err(AppError::Forbidden("invite token is bound to a different email address".into()));
+                }
+            }
+            tx.execute(
+                "INSERT INTO users (id, email, password_hash, quota_bytes, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+                params![&user_id, &email, &pw_hash, quota_bytes, now_m],
+            )
+            .map_err(|e| match e {
+                rusqlite::Error::SqliteFailure(err, _)
+                    if err.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE =>
+                {
+                    AppError::SimpleConflict(format!("user {email} already exists"))
+                }
+                other => AppError::from(other),
+            })?;
+            tx.execute(
+                "UPDATE invites SET used_at = ?1, used_by = ?2 WHERE token_hash = ?3",
+                params![now_m, &user_id, &invite_hash],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })?;
+
+        let issued = issue_device_sync(&db, &user_id, &device_name, &platform, access_ttl, refresh_ttl)?;
+        Ok(AuthTokensResponse {
+            user_id,
+            email,
+            device_id: issued.device_id,
+            device_name,
+            access_token: issued.access_token,
+            refresh_token: issued.refresh_token,
+            access_expires_at: issued.access_expires_at,
+            refresh_expires_at: issued.refresh_expires_at,
+        })
+    })
+    .await
+    .map_err(AppError::internal)??;
+
+    Ok((StatusCode::CREATED, Json(resp)))
+}
+
+/// `POST /v1/auth/password` — rotate the authenticated user's password after verifying current password.
+pub async fn change_password(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Json(req): Json<ChangePasswordRequest>,
+) -> AppResult<StatusCode> {
+    let db = state.db.clone();
+    tokio::task::spawn_blocking(move || -> AppResult<()> {
+        let cur_hash: String = db.with_conn(|conn| {
+            conn.query_row("SELECT password_hash FROM users WHERE id = ?1", [&auth.user_id], |r| r.get(0))
+                .map_err(AppError::from)
+        })?;
+        if !verify_password(&req.current_password, &cur_hash) {
+            return Err(AppError::Unauthorized("current password is incorrect".into()));
+        }
+        let next_hash = hash_password(&req.new_password)?;
+        let now = now_ms();
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE users SET password_hash = ?1, updated_at = ?2 WHERE id = ?3",
+                params![next_hash, now, &auth.user_id],
+            )?;
+            Ok(())
+        })?;
+        Ok(())
+    })
+    .await
+    .map_err(AppError::internal)??;
+
     Ok(StatusCode::NO_CONTENT)
 }

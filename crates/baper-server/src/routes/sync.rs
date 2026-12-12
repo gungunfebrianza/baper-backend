@@ -1,4 +1,4 @@
-use crate::auth::{verify_vault_owner, AuthContext};
+use crate::auth::{vault_member_user_ids, verify_vault_role, AuthContext};
 use crate::db::now_ms;
 use crate::error::{AppError, AppResult};
 use crate::state::AppState;
@@ -7,7 +7,7 @@ use axum::Json;
 use baper_sync_proto::paths::{case_fold_key, normalize_vault_path};
 use baper_sync_proto::{
     is_valid_sha256, CommitOp, CommitRequest, CommitResponse, CommittedFile, ConflictDetail, FileEntry,
-    ManifestResponse, WsEvent,
+    ManifestResponse, VaultRole, WsEvent,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Deserialize;
@@ -29,8 +29,8 @@ pub async fn get_manifest(
 ) -> AppResult<Json<ManifestResponse>> {
     let resp = state
         .db
-        .run(move |conn| {
-            verify_vault_owner(conn, &vault_id, &auth.user_id)?;
+        .run_read(move |conn| {
+            verify_vault_role(conn, &vault_id, &auth.user_id, VaultRole::Viewer)?;
             let seq: i64 = conn.query_row("SELECT latest_seq FROM vaults WHERE id = ?1", [&vault_id], |r| r.get(0))?;
             let sql = if q.include_deleted {
                 "SELECT path, rev, hash, size, mtime_ms, deleted, updated_by, updated_at
@@ -109,22 +109,31 @@ pub async fn commit_changes(
     let now = now_ms();
     let max_blob = state.config.max_blob_bytes as i64;
     let blobs_store = state.blobs.clone();
-    let user_id_ws = auth.user_id.clone();
     let device_id_ws = auth.device_id.clone();
-    let resp = state
+    let (resp, notify_users) = state
         .db
         .run(move |conn| {
             let tx = conn.transaction()?;
-            verify_vault_owner(&tx, &vault_id, &auth.user_id)?;
+            verify_vault_role(&tx, &vault_id, &auth.user_id, VaultRole::Editor)?;
 
-            let (mut latest_seq, quota_bytes): (i64, Option<i64>) = tx.query_row(
-                "SELECT latest_seq, quota_bytes FROM vaults WHERE id = ?1",
+            let (owner_id, mut latest_seq, quota_bytes): (String, i64, Option<i64>) = tx.query_row(
+                "SELECT user_id, latest_seq, quota_bytes FROM vaults WHERE id = ?1",
                 [&vault_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )?;
+            let user_quota_bytes: Option<i64> =
+                tx.query_row("SELECT quota_bytes FROM users WHERE id = ?1", [&owner_id], |r| r.get(0))?;
             let mut total_bytes: i64 = tx.query_row(
                 "SELECT COALESCE(SUM(size), 0) FROM files WHERE vault_id = ?1 AND deleted = 0",
                 [&vault_id],
+                |r| r.get(0),
+            )?;
+            let mut account_total_bytes: i64 = tx.query_row(
+                "SELECT COALESCE(SUM(f.size), 0)
+                 FROM files f
+                 JOIN vaults v ON v.id = f.vault_id
+                 WHERE v.user_id = ?1 AND f.deleted = 0",
+                [&owner_id],
                 |r| r.get(0),
             )?;
 
@@ -211,7 +220,9 @@ pub async fn commit_changes(
                         }
 
                         let old_live_size = cur.as_ref().filter(|c| !c.deleted).map_or(0, |c| c.size);
-                        let next_total = total_bytes - old_live_size + size;
+                        let delta = size - old_live_size;
+                        let next_total = total_bytes + delta;
+                        let next_account_total = account_total_bytes + delta;
                         if let Some(quota) = quota_bytes {
                             if next_total > quota {
                                 return Err(AppError::QuotaExceeded(format!(
@@ -219,7 +230,15 @@ pub async fn commit_changes(
                                 )));
                             }
                         }
+                        if let Some(uquota) = user_quota_bytes {
+                            if next_account_total > uquota {
+                                return Err(AppError::QuotaExceeded(format!(
+                                    "account storage quota of {uquota} bytes exceeded"
+                                )));
+                            }
+                        }
                         total_bytes = next_total;
+                        account_total_bytes = next_account_total;
 
                         let next_rev = cur_rev + 1;
                         latest_seq += 1;
@@ -269,6 +288,7 @@ pub async fn commit_changes(
                         if let Some(c) = cur.as_ref() {
                             if !c.deleted {
                                 total_bytes = (total_bytes - c.size).max(0);
+                                account_total_bytes = (account_total_bytes - c.size).max(0);
                             }
                         }
                         let next_rev = cur_rev + 1;
@@ -315,19 +335,20 @@ pub async fn commit_changes(
                 "UPDATE vaults SET latest_seq = ?1, updated_at = ?2 WHERE id = ?3",
                 params![latest_seq, now, vault_id],
             )?;
+            let members = vault_member_user_ids(&tx, &vault_id)?;
             tx.commit()?;
-            Ok(CommitResponse { vault_id, latest_seq, committed })
+            Ok((CommitResponse { vault_id, latest_seq, committed }, members))
         })
         .await?;
 
-    state.ws.publish(
-        &user_id_ws,
-        WsEvent::VaultChanged {
-            vault_id: resp.vault_id.clone(),
-            seq: resp.latest_seq,
-            origin_device_id: Some(device_id_ws),
-        },
-    );
+    let ev = WsEvent::VaultChanged {
+        vault_id: resp.vault_id.clone(),
+        seq: resp.latest_seq,
+        origin_device_id: Some(device_id_ws),
+    };
+    for uid in notify_users {
+        state.ws.publish(&uid, ev.clone());
+    }
 
     Ok(Json(resp))
 }

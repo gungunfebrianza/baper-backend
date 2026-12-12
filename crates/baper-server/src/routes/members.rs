@@ -1,0 +1,198 @@
+use crate::auth::{verify_vault_owner, verify_vault_role, AuthContext};
+use crate::db::now_ms;
+use crate::error::{AppError, AppResult};
+use crate::state::AppState;
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::Json;
+use baper_sync_proto::{ActivityEntry, AddMemberRequest, UpdateMemberRequest, VaultMemberInfo, VaultRole};
+use rusqlite::{params, OptionalExtension};
+use serde::Deserialize;
+
+/// `GET /v1/vaults/{id}/members` — list owner and shared collaborators of a vault.
+pub async fn list_members(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(vault_id): Path<String>,
+) -> AppResult<Json<Vec<VaultMemberInfo>>> {
+    let members = state
+        .db
+        .run_read(move |conn| {
+            verify_vault_role(conn, &vault_id, &auth.user_id, VaultRole::Viewer)?;
+            let mut stmt = conn.prepare(
+                "SELECT m.user_id, u.email, m.role, m.added_at
+                 FROM vault_members m
+                 JOIN users u ON u.id = m.user_id
+                 WHERE m.vault_id = ?1
+                 ORDER BY CASE m.role WHEN 'owner' THEN 0 WHEN 'editor' THEN 1 ELSE 2 END, u.email ASC",
+            )?;
+            let rows = stmt
+                .query_map([&vault_id], |r| {
+                    let role_s: String = r.get(2)?;
+                    Ok(VaultMemberInfo {
+                        user_id: r.get(0)?,
+                        email: r.get(1)?,
+                        role: VaultRole::parse(&role_s).unwrap_or(VaultRole::Viewer),
+                        added_at: r.get(3)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .await?;
+    Ok(Json(members))
+}
+
+/// `POST /v1/vaults/{id}/members` — invite an existing user on this server to a vault (`editor` or `viewer`).
+pub async fn add_member(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(vault_id): Path<String>,
+    Json(req): Json<AddMemberRequest>,
+) -> AppResult<(StatusCode, Json<VaultMemberInfo>)> {
+    if req.role == VaultRole::Owner {
+        return Err(AppError::BadRequest("cannot grant owner role; choose editor or viewer".into()));
+    }
+    let target_email = req.email.trim().to_lowercase();
+    if target_email.is_empty() {
+        return Err(AppError::BadRequest("member email is required".into()));
+    }
+    let now = now_ms();
+
+    let info = state
+        .db
+        .run(move |conn| {
+            verify_vault_owner(conn, &vault_id, &auth.user_id)?;
+            let target: Option<(String, String)> = conn
+                .query_row("SELECT id, email FROM users WHERE email = ?1", [&target_email], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+                .optional()?;
+            let Some((user_id, email)) = target else {
+                return Err(AppError::NotFound(format!("user '{target_email}' not found on this server")));
+            };
+            if user_id == auth.user_id {
+                return Err(AppError::BadRequest("you are already the owner of this vault".into()));
+            }
+            conn.execute(
+                "INSERT INTO vault_members (vault_id, user_id, role, added_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(vault_id, user_id) DO UPDATE SET role = excluded.role",
+                params![&vault_id, &user_id, req.role.as_str(), now],
+            )?;
+            Ok(VaultMemberInfo { user_id, email, role: req.role, added_at: now })
+        })
+        .await?;
+
+    Ok((StatusCode::CREATED, Json(info)))
+}
+
+/// `PATCH /v1/vaults/{id}/members/{uid}` — change a member's role (`editor` <-> `viewer`).
+pub async fn update_member(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path((vault_id, member_uid)): Path<(String, String)>,
+    Json(req): Json<UpdateMemberRequest>,
+) -> AppResult<StatusCode> {
+    if req.role == VaultRole::Owner {
+        return Err(AppError::BadRequest("cannot assign owner role via member update".into()));
+    }
+    state
+        .db
+        .run(move |conn| {
+            verify_vault_owner(conn, &vault_id, &auth.user_id)?;
+            if member_uid == auth.user_id {
+                return Err(AppError::BadRequest("cannot change the vault owner's own role".into()));
+            }
+            let n = conn.execute(
+                "UPDATE vault_members SET role = ?1 WHERE vault_id = ?2 AND user_id = ?3",
+                params![req.role.as_str(), &vault_id, &member_uid],
+            )?;
+            if n == 0 {
+                return Err(AppError::NotFound("member not found".into()));
+            }
+            Ok(())
+        })
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `DELETE /v1/vaults/{id}/members/{uid}` — remove a collaborator from a vault (owner or self-leave).
+pub async fn remove_member(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path((vault_id, member_uid)): Path<(String, String)>,
+) -> AppResult<StatusCode> {
+    state
+        .db
+        .run(move |conn| {
+            let owner_id: Option<String> =
+                conn.query_row("SELECT user_id FROM vaults WHERE id = ?1", [&vault_id], |r| r.get(0)).optional()?;
+            let Some(owner_id) = owner_id else {
+                return Err(AppError::NotFound(format!("vault {vault_id} not found")));
+            };
+            if member_uid == owner_id {
+                return Err(AppError::BadRequest("cannot remove the vault owner".into()));
+            }
+            if auth.user_id != owner_id && auth.user_id != member_uid {
+                return Err(AppError::Forbidden("only the vault owner or the member can remove access".into()));
+            }
+            let n = conn.execute(
+                "DELETE FROM vault_members WHERE vault_id = ?1 AND user_id = ?2",
+                params![&vault_id, &member_uid],
+            )?;
+            if n == 0 {
+                return Err(AppError::NotFound("member not found".into()));
+            }
+            Ok(())
+        })
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ActivityQuery {
+    #[serde(default = "default_activity_limit")]
+    pub limit: i64,
+}
+
+fn default_activity_limit() -> i64 {
+    50
+}
+
+/// `GET /v1/vaults/{id}/activity` — recent per-vault collaboration activity feed.
+pub async fn vault_activity(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(vault_id): Path<String>,
+    Query(q): Query<ActivityQuery>,
+) -> AppResult<Json<Vec<ActivityEntry>>> {
+    let limit = q.limit.clamp(1, 200);
+    let rows = state
+        .db
+        .run_read(move |conn| {
+            verify_vault_role(conn, &vault_id, &auth.user_id, VaultRole::Viewer)?;
+            let mut stmt = conn.prepare(
+                "SELECT seq, path, rev, deleted, device_id, created_at
+                 FROM changes
+                 WHERE vault_id = ?1
+                 ORDER BY seq DESC
+                 LIMIT ?2",
+            )?;
+            let list = stmt
+                .query_map(params![&vault_id, limit], |r| {
+                    Ok(ActivityEntry {
+                        seq: r.get(0)?,
+                        path: r.get(1)?,
+                        rev: r.get(2)?,
+                        deleted: r.get::<_, i64>(3)? != 0,
+                        device_id: r.get(4)?,
+                        created_at: r.get(5)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(list)
+        })
+        .await?;
+    Ok(Json(rows))
+}

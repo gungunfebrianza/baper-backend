@@ -36,11 +36,45 @@ pub struct ErrorBody {
     pub code: String,
 }
 
+/// Role of a user inside a shared or owned vault.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum VaultRole {
+    Viewer = 1,
+    Editor = 2,
+    Owner = 3,
+}
+
+impl VaultRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Viewer => "viewer",
+            Self::Editor => "editor",
+            Self::Owner => "owner",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "viewer" => Some(Self::Viewer),
+            "editor" => Some(Self::Editor),
+            "owner" => Some(Self::Owner),
+            _ => None,
+        }
+    }
+}
+
+fn default_owner_role() -> VaultRole {
+    VaultRole::Owner
+}
+
 /// A cloud project ("vault") metadata record.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct VaultInfo {
     pub id: String,
     pub name: String,
+    #[serde(default = "default_owner_role")]
+    pub role: VaultRole,
     pub e2ee: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub e2ee_salt: Option<String>,
@@ -213,6 +247,7 @@ pub struct UpdateProfileSettingsRequest {
 pub enum WsEvent {
     VaultChanged { vault_id: String, seq: i64, origin_device_id: Option<String> },
     ProfileChanged { rev: i64, origin_device_id: Option<String> },
+    HandoffUpdated { vault_id: String, doc_path: String, line: i64, device_id: String, device_name: String },
     Pong,
 }
 
@@ -276,6 +311,98 @@ pub struct DeviceInfo {
     pub created_at: i64,
     pub last_seen_at: i64,
     pub current: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RegisterInviteRequest {
+    pub invite_token: String,
+    pub email: String,
+    pub password: String,
+    pub device_name: String,
+    #[serde(default)]
+    pub platform: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChangePasswordRequest {
+    pub current_password: String,
+    pub new_password: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HandoffState {
+    pub vault_id: String,
+    pub doc_path: String,
+    pub line: i64,
+    pub col: i64,
+    pub scroll_top: i64,
+    #[serde(default)]
+    pub basket_paths: Vec<String>,
+    pub device_id: String,
+    pub device_name: String,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UpdateHandoffRequest {
+    pub doc_path: String,
+    #[serde(default)]
+    pub line: i64,
+    #[serde(default)]
+    pub col: i64,
+    #[serde(default)]
+    pub scroll_top: i64,
+    #[serde(default)]
+    pub basket_paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VaultMemberInfo {
+    pub user_id: String,
+    pub email: String,
+    pub role: VaultRole,
+    pub added_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AddMemberRequest {
+    pub email: String,
+    pub role: VaultRole,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UpdateMemberRequest {
+    pub role: VaultRole,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ActivityEntry {
+    pub seq: i64,
+    pub path: String,
+    pub rev: i64,
+    pub deleted: bool,
+    pub device_id: Option<String>,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SnapshotInfo {
+    pub vault_id: String,
+    pub kind: String,
+    pub seq: i64,
+    pub model_id: String,
+    pub blob_hash: String,
+    pub size: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PutSnapshotRequest {
+    pub seq: i64,
+    #[serde(default)]
+    pub model_id: String,
+    pub blob_hash: String,
+    pub size: i64,
 }
 
 #[cfg(test)]

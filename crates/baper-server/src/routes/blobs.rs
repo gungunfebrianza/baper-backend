@@ -1,4 +1,4 @@
-use crate::auth::{verify_vault_owner, AuthContext};
+use crate::auth::{verify_vault_role, AuthContext};
 use crate::db::now_ms;
 use crate::error::{AppError, AppResult};
 use crate::state::AppState;
@@ -8,7 +8,7 @@ use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, ETAG, IF_NONE_MATCH};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use baper_sync_proto::{is_valid_sha256, BlobUploadResponse, MissingBlobsRequest, MissingBlobsResponse};
+use baper_sync_proto::{is_valid_sha256, BlobUploadResponse, MissingBlobsRequest, MissingBlobsResponse, VaultRole};
 use rusqlite::params;
 use std::collections::HashSet;
 
@@ -39,8 +39,8 @@ pub async fn check_missing_blobs(
     let blobs_store = state.blobs.clone();
     let missing = state
         .db
-        .run(move |conn| {
-            verify_vault_owner(conn, &vault_id, &auth.user_id)?;
+        .run_read(move |conn| {
+            verify_vault_role(conn, &vault_id, &auth.user_id, VaultRole::Editor)?;
             let mut stmt = conn.prepare("SELECT 1 FROM blobs WHERE hash = ?1")?;
             let mut out = Vec::new();
             for h in unique {
@@ -70,7 +70,7 @@ pub async fn upload_blob(
     // Verify caller owns the vault before accepting upload bytes.
     let v_id = vault_id.clone();
     let u_id = auth.user_id.clone();
-    state.db.run(move |conn| verify_vault_owner(conn, &v_id, &u_id)).await?;
+    state.db.run_read(move |conn| verify_vault_role(conn, &v_id, &u_id, VaultRole::Editor).map(|_| ())).await?;
 
     let stored = state.blobs.put_stream(&hash, body.into_data_stream()).await?;
     let now = now_ms();
@@ -112,7 +112,7 @@ pub async fn download_blob(
     }
     let v_id = vault_id.clone();
     let u_id = auth.user_id.clone();
-    state.db.run(move |conn| verify_vault_owner(conn, &v_id, &u_id)).await?;
+    state.db.run_read(move |conn| verify_vault_role(conn, &v_id, &u_id, VaultRole::Viewer).map(|_| ())).await?;
 
     let etag = format!("\"{hash}\"");
     if let Some(inm) = headers.get(IF_NONE_MATCH).and_then(|v| v.to_str().ok()) {

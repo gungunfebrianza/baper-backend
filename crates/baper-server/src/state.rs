@@ -16,7 +16,7 @@ pub struct AppState {
 impl AppState {
     pub fn open(config: ServerConfig) -> AppResult<Self> {
         std::fs::create_dir_all(&config.data_dir)?;
-        let db = Db::open(&config.db_path())?;
+        let db = Db::open_with_readers(&config.db_path(), config.db_read_conns)?;
         let blobs = BlobStore::open(&config.blobs_dir(), config.max_blob_bytes, config.zstd_level)?;
         Ok(Self { config: Arc::new(config), db, blobs, ws: WsHub::default() })
     }

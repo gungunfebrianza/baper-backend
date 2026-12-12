@@ -1,11 +1,13 @@
-use crate::auth::{verify_vault_owner, AuthContext};
+use crate::auth::{vault_member_user_ids, verify_vault_role, AuthContext};
 use crate::db::now_ms;
 use crate::error::{AppError, AppResult};
 use crate::state::AppState;
 use axum::extract::{Path, Query, State};
 use axum::Json;
 use baper_sync_proto::paths::{case_fold_key, normalize_vault_path};
-use baper_sync_proto::{CommittedFile, FileEntry, HistoryResponse, RestoreRevisionRequest, RevisionInfo, WsEvent};
+use baper_sync_proto::{
+    CommittedFile, FileEntry, HistoryResponse, RestoreRevisionRequest, RevisionInfo, VaultRole, WsEvent,
+};
 use rusqlite::{params, OptionalExtension};
 use serde::Deserialize;
 
@@ -37,8 +39,8 @@ pub async fn list_history(
 
     let resp = state
         .db
-        .run(move |conn| {
-            verify_vault_owner(conn, &vault_id, &auth.user_id)?;
+        .run_read(move |conn| {
+            verify_vault_role(conn, &vault_id, &auth.user_id, VaultRole::Viewer)?;
             let revisions = if let Some(ref p) = path_norm {
                 let mut stmt = conn.prepare(
                     "SELECT id, path, rev, hash, size, mtime_ms, deleted, device_id, created_at
@@ -89,8 +91,8 @@ pub async fn list_trash(
 ) -> AppResult<Json<Vec<FileEntry>>> {
     let items = state
         .db
-        .run(move |conn| {
-            verify_vault_owner(conn, &vault_id, &auth.user_id)?;
+        .run_read(move |conn| {
+            verify_vault_role(conn, &vault_id, &auth.user_id, VaultRole::Viewer)?;
             let mut stmt = conn.prepare(
                 "SELECT path, rev, hash, size, mtime_ms, deleted, updated_by, updated_at
                  FROM files
@@ -127,15 +129,14 @@ pub async fn restore_revision(
     let path = normalize_vault_path(&req.path).map_err(|e| AppError::BadRequest(e.to_string()))?;
     let now = now_ms();
     let blobs_store = state.blobs.clone();
-    let user_id_ws = auth.user_id.clone();
     let device_id_ws = auth.device_id.clone();
     let v_id_ws = vault_id.clone();
 
-    let committed = state
+    let (committed, members) = state
         .db
         .run(move |conn| {
             let tx = conn.transaction()?;
-            verify_vault_owner(&tx, &vault_id, &auth.user_id)?;
+            verify_vault_role(&tx, &vault_id, &auth.user_id, VaultRole::Editor)?;
 
             let target: Option<(String, i64, bool)> = tx
                 .query_row(
@@ -202,16 +203,17 @@ pub async fn restore_revision(
                 "UPDATE vaults SET latest_seq = ?1, updated_at = ?2 WHERE id = ?3",
                 params![next_seq, now, &vault_id],
             )?;
+            let members = vault_member_user_ids(&tx, &vault_id)?;
             tx.commit()?;
 
-            Ok(CommittedFile { path, rev: next_rev, seq: next_seq, deleted: false })
+            Ok((CommittedFile { path, rev: next_rev, seq: next_seq, deleted: false }, members))
         })
         .await?;
 
-    state.ws.publish(
-        &user_id_ws,
-        WsEvent::VaultChanged { vault_id: v_id_ws, seq: committed.seq, origin_device_id: Some(device_id_ws) },
-    );
+    let ev = WsEvent::VaultChanged { vault_id: v_id_ws, seq: committed.seq, origin_device_id: Some(device_id_ws) };
+    for uid in members {
+        state.ws.publish(&uid, ev.clone());
+    }
 
     Ok(Json(committed))
 }

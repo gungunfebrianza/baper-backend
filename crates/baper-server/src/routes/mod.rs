@@ -1,8 +1,11 @@
 pub mod auth;
 pub mod blobs;
 pub mod changes;
+pub mod handoff;
 pub mod history;
+pub mod members;
 pub mod profile;
+pub mod snapshots;
 pub mod sync;
 pub mod usage;
 pub mod vaults;

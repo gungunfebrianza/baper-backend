@@ -177,13 +177,84 @@ pub async fn authenticate_access_token(db: &Db, token: &str) -> AppResult<AuthCo
     .await
 }
 
-/// Ensure vault `vault_id` exists and belongs to `user_id`.
-pub fn verify_vault_owner(conn: &rusqlite::Connection, vault_id: &str, user_id: &str) -> AppResult<()> {
+/// Ensure vault `vault_id` exists and `user_id` holds at least `min_role`.
+pub fn verify_vault_role(
+    conn: &rusqlite::Connection,
+    vault_id: &str,
+    user_id: &str,
+    min_role: baper_sync_proto::VaultRole,
+) -> AppResult<baper_sync_proto::VaultRole> {
     let owner: Option<String> =
         conn.query_row("SELECT user_id FROM vaults WHERE id = ?1", [vault_id], |r| r.get(0)).optional()?;
-    match owner {
-        Some(ref o) if o == user_id => Ok(()),
-        Some(_) => Err(AppError::Forbidden("vault belongs to another user".into())),
-        None => Err(AppError::NotFound(format!("vault {vault_id} not found"))),
+    let Some(owner_id) = owner else {
+        return Err(AppError::NotFound(format!("vault {vault_id} not found")));
+    };
+    let actual = if owner_id == user_id {
+        baper_sync_proto::VaultRole::Owner
+    } else {
+        let role_str: Option<String> = conn
+            .query_row(
+                "SELECT role FROM vault_members WHERE vault_id = ?1 AND user_id = ?2",
+                params![vault_id, user_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match role_str.as_deref().and_then(baper_sync_proto::VaultRole::parse) {
+            Some(r) => r,
+            None => return Err(AppError::Forbidden("you do not have access to this vault".into())),
+        }
+    };
+    if actual < min_role {
+        return Err(AppError::Forbidden(format!("requires '{}' role or higher", min_role.as_str())));
     }
+    Ok(actual)
+}
+
+/// Ensure vault `vault_id` exists and belongs to `user_id` (Owner role).
+pub fn verify_vault_owner(conn: &rusqlite::Connection, vault_id: &str, user_id: &str) -> AppResult<()> {
+    verify_vault_role(conn, vault_id, user_id, baper_sync_proto::VaultRole::Owner).map(|_| ())
+}
+
+/// Return all user IDs with access to `vault_id` (owner + shared members) for WS broadcasts.
+pub fn vault_member_user_ids(conn: &rusqlite::Connection, vault_id: &str) -> AppResult<Vec<String>> {
+    let mut out = Vec::new();
+    if let Some(owner) =
+        conn.query_row("SELECT user_id FROM vaults WHERE id = ?1", [vault_id], |r| r.get::<_, String>(0)).optional()?
+    {
+        out.push(owner);
+    }
+    let mut stmt = conn.prepare("SELECT user_id FROM vault_members WHERE vault_id = ?1")?;
+    for uid in stmt.query_map([vault_id], |r| r.get::<_, String>(0))? {
+        let u = uid?;
+        if !out.contains(&u) {
+            out.push(u);
+        }
+    }
+    Ok(out)
+}
+
+/// Create a one-time invite token for registering a new account (`baper-backend invite create`).
+pub fn create_invite_sync(
+    db: &Db,
+    email: Option<&str>,
+    quota_bytes: Option<i64>,
+    expires_hours: i64,
+    created_by: Option<&str>,
+) -> AppResult<(String, i64)> {
+    let token = generate_token("bpi");
+    let token_hash = hash_token(&token);
+    let now_s = now_secs();
+    let now_m = now_ms();
+    let expires_at = now_s + expires_hours.max(1) * 3600;
+    let email_norm = email.map(|e| e.trim().to_lowercase()).filter(|e| !e.is_empty());
+
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO invites (token_hash, email, quota_bytes, created_by, expires_at, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![token_hash, email_norm, quota_bytes, created_by, expires_at, now_m],
+        )?;
+        Ok(())
+    })?;
+    Ok((token, expires_at))
 }
