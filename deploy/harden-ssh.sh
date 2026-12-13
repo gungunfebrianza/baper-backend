@@ -7,8 +7,8 @@
 #
 # --apply does:
 #   * /etc/ssh/sshd_config.d/00-baper-hardening.conf: PasswordAuthentication no,
-#     KbdInteractiveAuthentication no, PermitRootLogin prohibit-password (or no with
-#     --deny-root), validated with `sshd -t` before sshd is reloaded. The 00- prefix matters:
+#     KbdInteractiveAuthentication no, PermitRootLogin no (prohibit-password with
+#     --allow-root-keys; --deny-root is the default and kept for compatibility), validated with `sshd -t` before sshd is reloaded. The 00- prefix matters:
 #     sshd keeps the FIRST value it reads, and cloud images ship 50-cloud-init.conf with
 #     "PasswordAuthentication yes".
 #   * fail2ban with an sshd jail (/etc/fail2ban/jail.d/baper-sshd.local, systemd backend).
@@ -21,7 +21,7 @@ set -euo pipefail
 
 MODE=audit
 DRY_RUN=0
-ROOT_POLICY=prohibit-password
+ROOT_POLICY=no
 MAXRETRY=5
 
 while [ $# -gt 0 ]; do
@@ -30,6 +30,7 @@ while [ $# -gt 0 ]; do
         --apply) MODE=apply; shift ;;
         --dry-run) DRY_RUN=1; shift ;;
         --deny-root) ROOT_POLICY=no; shift ;;
+        --allow-root-keys) ROOT_POLICY=prohibit-password; shift ;;
         --maxretry) MAXRETRY="${2:?}"; shift 2 ;;
         -h|--help) sed -n '2,22p' "$0"; exit 0 ;;
         *) echo "unknown argument: $1" >&2; exit 2 ;;
@@ -187,16 +188,18 @@ apply() {
     echo "== fail2ban"
     if ! command -v fail2ban-client >/dev/null 2>&1; then
         do_run apt-get update -qq
-        do_run env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq fail2ban
+        do_run env DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 apt-get install -y -qq fail2ban
     fi
     if write_if_changed "$JAIL" "$JAIL_CONTENT"; then
-        do_run systemctl enable --now fail2ban
-        do_run fail2ban-client reload
+        # `fail2ban-client reload` right after a first start fails ("Could not find server"):
+        # a restart picks up the jail whether fail2ban was running or not.
+        do_run systemctl enable fail2ban
+        do_run systemctl restart fail2ban
     fi
 
     echo "== unattended-upgrades"
     if ! dpkg -s unattended-upgrades >/dev/null 2>&1; then
-        do_run env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq unattended-upgrades
+        do_run env DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 apt-get install -y -qq unattended-upgrades
     fi
     if write_if_changed "$AUTO_UPGRADES" "$AUTO_CONTENT"; then
         do_run systemctl enable --now unattended-upgrades

@@ -230,9 +230,10 @@ sudo /opt/baper/src/deploy/harden-ssh.sh --apply      # keep this session open; 
 ```
 
 Disables password and keyboard-interactive SSH logins (refuses when no admin key is
-installed), root login with a password (`--deny-root`: root login entirely), installs fail2ban
+installed) and root login entirely (`--allow-root-keys` permits root with a key only), installs fail2ban
 with an sshd jail (5 failures in 10 min -> 1 h ban, growing for repeat offenders) and enables
-unattended security upgrades. Re-running changes nothing.
+unattended security upgrades. Its package installs run with `NEEDRESTART_SUSPEND=1`, so they
+never restart Docker (and with it the other stacks on the host). Re-running changes nothing.
 
 ## 7. Data clean-up: always-excluded paths
 

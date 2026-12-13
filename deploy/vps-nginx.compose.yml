@@ -1,4 +1,5 @@
 # Production stack on a VPS whose host nginx terminates TLS (see nginx/baper-backend.conf.example).
+# Mirrors the live /opt/baper/docker-compose.yml on laporin.sivad.web.id (2026-12-13).
 #
 # Install as /opt/baper/docker-compose.yml with the server source (git archive) in /opt/baper/src.
 # The project name is pinned to "baper", so the data volume is `baper_baper_data` whatever the
@@ -8,7 +9,7 @@
 # Image: `BAPER_IMAGE` (set in /opt/baper/.env by deploy.sh), e.g. a release from GHCR
 #   BAPER_IMAGE=ghcr.io/<owner>/baper-backend:sha-<commit>
 # Without it, `docker compose build` builds ./src and tags the result baper-backend:local
-# (slow on a 1 vCPU VPS: ~15 min). deploy.sh does either; see RUNBOOK.md.
+# (slow on a 1 vCPU VPS: ~15 min cold). deploy.sh does either; see RUNBOOK.md.
 name: baper
 
 services:
@@ -17,16 +18,18 @@ services:
     build:
       context: ./src
       dockerfile: deploy/Dockerfile
+    container_name: baper-backend
     restart: unless-stopped
-    # Only the host nginx reaches the server.
+    # Only the host nginx reaches the server (it proxies laporin.sivad.web.id -> 127.0.0.1:4100).
     ports:
-      - "127.0.0.1:4100:4100"
+      - "127.0.0.1:4100:8787"
     environment:
-      BAPER_BIND: "0.0.0.0:4100"
+      BAPER_BIND: "0.0.0.0:8787"
       BAPER_DATA_DIR: "/var/lib/baper-backend"
       BAPER_LOG_JSON: "true"
       BAPER_MAX_BLOB_BYTES: "${BAPER_MAX_BLOB_BYTES:-104857600}"
       BAPER_RETENTION_DAYS: "${BAPER_RETENTION_DAYS:-30}"
+      BAPER_AUTO_GC_HOURS: "24"
       # Daily online backup (integrity-checked, blobs copied incrementally) to the host folder.
       BAPER_AUTO_BACKUP_HOURS: "${BAPER_AUTO_BACKUP_HOURS:-24}"
       BAPER_BACKUP_DIR: "/backups"
@@ -37,31 +40,36 @@ services:
       # JSON POST when a backup / integrity check fails (Slack/Discord/ntfy-compatible text).
       BAPER_ALERT_WEBHOOK: "${BAPER_ALERT_WEBHOOK:-}"
       BAPER_METRICS_TOKEN: "${BAPER_METRICS_TOKEN:-}"
-      BAPER_MAX_BLOCKING_THREADS: "16"
       MALLOC_ARENA_MAX: "2"
+      # Mail (password reset codes, new-device notices) through the postfix relay of the
+      # sivad-messenger stack (network alias "postfix"; it relays for sender domain sivad.web.id).
+      # `$$` is compose's escape for `$`: the server sets BAPER_MAIL_TO for each message.
+      BAPER_MAIL_COMMAND: 'curl -sS --max-time 30 --url smtp://postfix:587 --mail-from noreply@sivad.web.id --mail-rcpt "$$BAPER_MAIL_TO" --upload-file -'
+      BAPER_MAIL_FROM: "Baper <noreply@sivad.web.id>"
     volumes:
       - baper_data:/var/lib/baper-backend
       # Must be writable by the container user (uid 999): sudo chown 999 /opt/baper/backups
       - /opt/baper/backups:/backups
-    healthcheck:
-      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:4100/healthz || exit 1"]
-      interval: 30s
-      timeout: 5s
-      start_period: 15s
-      retries: 3
+    networks: [default, mail]
     mem_limit: 512m
+    pids_limit: 256
     read_only: true
     tmpfs:
-      - /tmp
-    cap_drop:
-      - ALL
+      - /tmp:size=64m
+    cap_drop: [ALL]
     security_opt:
       - no-new-privileges:true
     logging:
       driver: json-file
-      options:
-        max-size: "20m"
-        max-file: "5"
+      options: { max-size: "10m", max-file: "3" }
+
+networks:
+  default: {}
+  # Joined only to reach the postfix relay; the network belongs to the sivad-messenger stack
+  # (if that stack is recreated, re-run `docker compose up -d` here).
+  mail:
+    external: true
+    name: sivad-messenger_default
 
 volumes:
   # -> docker volume "baper_baper_data" (project "baper"); holds baper.db and blobs/.
