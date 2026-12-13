@@ -1,0 +1,79 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust:
+    name: Rust (fmt, clippy, test)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      # Caches ~/.cargo and target/; only main saves, so pull requests do not evict it.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+
+  scripts:
+    name: Deploy scripts (shellcheck, compose config)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      # shellcheck is preinstalled on GitHub's Ubuntu runners.
+      - run: shellcheck -x deploy/*.sh
+      - run: bash -n deploy/*.sh
+      - name: Compose files parse
+        run: |
+          mkdir -p src && touch .env
+          for f in deploy/vps-nginx.compose.yml deploy/staging.compose.yml; do
+            BAPER_IMAGE=example/baper-backend:ci docker compose -f "$f" --project-directory . config --quiet
+          done
+
+  docker:
+    name: Docker image (build + smoke test)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/Dockerfile
+          push: false
+          load: true
+          tags: baper-backend:ci
+          # BuildKit layer cache in the GitHub Actions cache (shared with release.yml).
+          cache-from: type=gha,scope=baper-backend
+          cache-to: type=gha,scope=baper-backend,mode=max
+      - name: Smoke test
+        run: |
+          docker run --rm baper-backend:ci --version
+          docker run -d --name smoke -e BAPER_BIND=0.0.0.0:4100 -p 127.0.0.1:4100:4100 baper-backend:ci
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:4100/healthz; then echo; break; fi
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:4100/healthz | grep -q '"status":"ok"'
+          curl -fsS http://127.0.0.1:4100/v1/sync-rules | grep -q '"version":1'
+          docker exec smoke baper-backend backup --out /backups --keep 2
+          docker exec smoke baper-backend restore-drill --from /backups --verify-blobs
+      - if: failure()
+        run: docker logs smoke || true

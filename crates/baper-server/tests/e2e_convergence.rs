@@ -103,6 +103,7 @@ async fn two_devices_converge_with_rename_json_merge_and_head_seq() {
                         hash: h_note.clone(),
                         size: note_v1.len() as i64,
                         mtime_ms: 100,
+                        meta: None,
                     },
                     CommitOp::Put {
                         path: ".baper/state/bookmarks.json".into(),
@@ -110,6 +111,7 @@ async fn two_devices_converge_with_rename_json_merge_and_head_seq() {
                         hash: h_bm_mac.clone(),
                         size: bm_mac.len() as i64,
                         mtime_ms: 100,
+                        meta: None,
                     },
                 ],
             })
@@ -171,6 +173,7 @@ async fn two_devices_converge_with_rename_json_merge_and_head_seq() {
                             hash: h_bm_win,
                             size: bm_win.len() as i64,
                             mtime_ms: 200,
+                            meta: None,
                         }],
                     })
                     .unwrap(),
@@ -197,6 +200,7 @@ async fn two_devices_converge_with_rename_json_merge_and_head_seq() {
                         hash: h_merged,
                         size: merged.len() as i64,
                         mtime_ms: 250,
+                        meta: None,
                     },
                     // Windows also atomically renames plan.md -> roadmap.md using existing blob hash!
                     CommitOp::Rename {
@@ -207,6 +211,7 @@ async fn two_devices_converge_with_rename_json_merge_and_head_seq() {
                         hash: h_note,
                         size: note_v1.len() as i64,
                         mtime_ms: 250,
+                        meta: None,
                     },
                 ],
             })

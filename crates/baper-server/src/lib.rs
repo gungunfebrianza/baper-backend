@@ -1,4 +1,5 @@
 pub mod auth;
+pub mod backup;
 pub mod blobs;
 pub mod config;
 pub mod db;
@@ -8,40 +9,63 @@ pub mod metrics;
 pub mod ops;
 pub mod rate_limit;
 pub mod routes;
+pub mod security;
 pub mod state;
+pub mod totp;
 pub mod ws_hub;
 
 use crate::rate_limit::{rate_limit_middleware, RateLimiter};
 use crate::state::AppState;
 use axum::extract::State;
-use axum::http::HeaderValue;
+use axum::http::{HeaderName, HeaderValue, Method};
 use axum::middleware;
 use axum::routing::{delete, get, head, patch, post, put};
 use axum::{Json, Router};
 use baper_sync_proto::HealthResponse;
-use tower_http::cors::{AllowOrigin, Any, CorsLayer};
+use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::trace::TraceLayer;
 
 const JSON_BODY_LIMIT: usize = 4 * 1024 * 1024;
 
-fn build_cors(origins: &str) -> CorsLayer {
+/// CORS for browser clients only (the desktop app needs none): the methods and request
+/// headers the API actually uses, origins from `cors_origins` (`BAPER_CORS_ORIGINS`, comma
+/// list; `*` = any origin; empty = no browser origin is allowed).
+pub fn build_cors(origins: &str) -> CorsLayer {
+    let base = CorsLayer::new()
+        .allow_methods([
+            Method::GET,
+            Method::POST,
+            Method::PUT,
+            Method::PATCH,
+            Method::DELETE,
+            Method::HEAD,
+            Method::OPTIONS,
+        ])
+        .allow_headers([
+            HeaderName::from_static("authorization"),
+            HeaderName::from_static("content-type"),
+            HeaderName::from_static("upload-offset"),
+            HeaderName::from_static("if-none-match"),
+            HeaderName::from_static("x-baper-device"),
+        ])
+        .expose_headers([
+            HeaderName::from_static("retry-after"),
+            HeaderName::from_static("upload-offset"),
+            HeaderName::from_static("etag"),
+            HeaderName::from_static("x-vault-seq"),
+        ]);
     let trimmed = origins.trim();
-    let base = CorsLayer::new().allow_methods(Any).allow_headers(Any);
-    if trimmed.is_empty() || trimmed == "*" {
-        return base.allow_origin(Any);
+    if trimmed == "*" {
+        return base.allow_origin(AllowOrigin::any());
     }
     let parsed: Vec<HeaderValue> = trimmed
         .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .map(|s| s.trim().trim_end_matches('/'))
+        .filter(|s| !s.is_empty() && *s != "*")
         .filter_map(|s| HeaderValue::from_str(s).ok())
         .collect();
-    if parsed.is_empty() {
-        base.allow_origin(Any)
-    } else {
-        base.allow_origin(AllowOrigin::list(parsed))
-    }
+    base.allow_origin(AllowOrigin::list(parsed))
 }
 
 pub fn build_router(state: AppState) -> Router {
@@ -60,6 +84,7 @@ pub fn build_router(state: AppState) -> Router {
     let json_routes = Router::new()
         .route("/healthz", get(healthz))
         .route("/metrics", get(metrics::metrics_handler))
+        .route("/v1/sync-rules", get(routes::sync_rules::get_sync_rules))
         .route("/v1/usage", get(routes::usage::get_usage))
         .route("/v1/auth/login", post(routes::auth::login))
         .route("/v1/auth/register", post(routes::auth::register_invite))
@@ -67,7 +92,14 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/auth/refresh", post(routes::auth::refresh))
         .route("/v1/auth/logout", post(routes::auth::logout))
         .route("/v1/auth/devices", get(routes::auth::list_devices))
-        .route("/v1/auth/devices/{id}", delete(routes::auth::revoke_device))
+        .route("/v1/auth/devices/{id}", delete(routes::auth::revoke_device).patch(routes::auth::rename_device))
+        .route("/v1/auth/me", get(routes::account::me))
+        .route("/v1/auth/2fa/setup", post(routes::account::totp_setup))
+        .route("/v1/auth/2fa/enable", post(routes::account::totp_enable))
+        .route("/v1/auth/2fa/disable", post(routes::account::totp_disable))
+        .route("/v1/auth/password-reset/request", post(routes::account::password_reset_request))
+        .route("/v1/auth/password-reset/confirm", post(routes::account::password_reset_confirm))
+        .route("/v1/auth/security-events", get(routes::account::security_events))
         .route("/v1/ws", get(routes::ws::ws_handler))
         .route("/v1/vaults", get(routes::vaults::list_vaults).post(routes::vaults::create_vault))
         .route(
@@ -119,8 +151,18 @@ async fn healthz(State(state): State<AppState>) -> Json<HealthResponse> {
         blobs_ok,
         protocol: baper_sync_proto::SYNC_PROTOCOL_VERSION,
         max_blob_bytes: state.config.max_blob_bytes,
-        features: baper_sync_proto::SERVER_FEATURES.iter().map(|f| f.to_string()).collect(),
+        features: server_features(&state),
     })
+}
+
+/// Static protocol features plus deployment-dependent ones (`password_reset_email` when a
+/// mail transport is configured, so clients can tell users a reset code will be emailed).
+fn server_features(state: &AppState) -> Vec<String> {
+    let mut f: Vec<String> = baper_sync_proto::SERVER_FEATURES.iter().map(|f| f.to_string()).collect();
+    if security::mail_configured(&state.config) {
+        f.push("password_reset_email".into());
+    }
+    f
 }
 
 #[cfg(test)]
@@ -177,7 +219,18 @@ mod tests {
         assert!(health.db_ok && health.blobs_ok);
         assert_eq!(health.protocol, 2);
         assert_eq!(health.max_blob_bytes, t.state.config.max_blob_bytes);
-        for f in ["resumable_uploads", "vault_scoped_blobs", "raw_blobs", "restore_tombstone", "recreate_deleted"] {
+        for f in [
+            "resumable_uploads",
+            "vault_scoped_blobs",
+            "raw_blobs",
+            "restore_tombstone",
+            "recreate_deleted",
+            "device_rename",
+            "totp",
+            "password_reset",
+            "security_events",
+            "client_meta",
+        ] {
             assert!(health.features.iter().any(|x| x == f), "missing feature {f}");
         }
     }
@@ -442,6 +495,7 @@ mod tests {
                                 hash: hash1.clone(),
                                 size: content1.len() as i64,
                                 mtime_ms: 1_700_000_000_000,
+                                meta: None,
                             }],
                         })
                         .unwrap(),
@@ -473,6 +527,7 @@ mod tests {
                                 hash: hash1.clone(),
                                 size: content1.len() as i64,
                                 mtime_ms: 1_700_000_001_000,
+                                meta: None,
                             }],
                         })
                         .unwrap(),
@@ -531,6 +586,7 @@ mod tests {
                             password: "correct horse battery".into(),
                             device_name: "MacBook-Pro".into(),
                             platform: "macos".into(),
+                            totp: None,
                         })
                         .unwrap(),
                     ))
@@ -636,6 +692,7 @@ mod tests {
                                 hash: h.clone(),
                                 size: bytes.len() as i64,
                                 mtime_ms: 1000,
+                                meta: None,
                             }],
                         })
                         .unwrap(),
@@ -759,6 +816,7 @@ mod tests {
                             password: "correct horse battery".into(),
                             device_name: "Linux-Laptop".into(),
                             platform: "linux".into(),
+                            totp: None,
                         })
                         .unwrap(),
                     ))

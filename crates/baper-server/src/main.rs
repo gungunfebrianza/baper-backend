@@ -1,9 +1,11 @@
 use baper_server::auth::{create_invite_sync, create_user_sync, hash_password};
+use baper_server::backup::{self, BackupOptions, DrillOptions};
 use baper_server::config::ServerConfig;
 use baper_server::db::now_ms;
-use baper_server::gc::{run_backup, run_gc};
-use baper_server::ops;
+use baper_server::gc::run_gc;
+use baper_server::security;
 use baper_server::state::AppState;
+use baper_server::{metrics, ops};
 use clap::{Parser, Subcommand};
 use rusqlite::params;
 use std::net::SocketAddr;
@@ -53,7 +55,8 @@ enum Command {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Create an atomic online SQLite backup and blob manifest snapshot
+    /// Create an online SQLite backup (integrity-checked), copy new blobs into <out>/blobs/
+    /// and write a manifest. Exits non-zero when the check fails.
     Backup {
         /// Output directory for backup files
         #[arg(short, long)]
@@ -61,6 +64,67 @@ enum Command {
         /// Afterwards keep only the newest N backups in the output directory
         #[arg(long)]
         keep: Option<usize>,
+        /// Report what would be copied without writing anything
+        #[arg(long)]
+        dry_run: bool,
+        /// Do not copy blob files (DB + manifest only, as before)
+        #[arg(long)]
+        no_blobs: bool,
+        /// Afterwards run the configured offsite hook (BAPER_BACKUP_COMMAND)
+        #[arg(long)]
+        hook: bool,
+    },
+    /// Restore a backup into a scratch directory and check it: integrity_check, foreign keys,
+    /// every referenced blob present (and intact with --verify-blobs). Non-zero exit on failure.
+    RestoreDrill {
+        /// Backup directory (its newest backup) or a baper-<stamp>.db file
+        #[arg(long)]
+        from: PathBuf,
+        /// Decompress every referenced blob and check its SHA-256
+        #[arg(long)]
+        verify_blobs: bool,
+        /// Blob folder to check instead of <backup dir>/blobs
+        #[arg(long)]
+        blobs_dir: Option<PathBuf>,
+        /// Folder for the scratch restore (default: system temp; removed afterwards)
+        #[arg(long)]
+        work_dir: Option<PathBuf>,
+        /// Restore for real into this new data directory (DB + blobs) and keep it
+        #[arg(long)]
+        into: Option<PathBuf>,
+        /// Print the report as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Blob store maintenance
+    Blobs {
+        #[command(subcommand)]
+        action: BlobsAction,
+    },
+    /// Tombstone always-excluded paths (.git/, node_modules/, .baper/cache/, temp files, OS junk)
+    /// in non-E2EE vaults, server-side only
+    PurgeExcluded {
+        /// Only this vault id
+        #[arg(long)]
+        vault: Option<String>,
+        /// Report without changing anything
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum BlobsAction {
+    /// Rewrite BRAW (raw) blobs as zstd so a server binary older than protocol 2 can read them
+    /// (needed before rolling back to such a binary)
+    #[command(group(clap::ArgGroup::new("mode").required(true).args(["dry_run", "apply"])))]
+    DowngradeRaw {
+        /// Only count the raw blobs
+        #[arg(long)]
+        dry_run: bool,
+        /// Rewrite them
+        #[arg(long)]
+        apply: bool,
     },
 }
 
@@ -96,6 +160,12 @@ enum UserAction {
         #[arg(long)]
         purge_vaults: bool,
     },
+    /// Print a one-time password reset token (valid 30 minutes) for the user to enter in
+    /// the app ("Forgot password"). Use when no mail transport is configured.
+    ResetPassword { email: String },
+    /// Turn off two-factor authentication for a user who lost their authenticator and
+    /// recovery codes.
+    Disable2fa { email: String },
 }
 
 #[derive(Subcommand)]
@@ -137,6 +207,8 @@ async fn run(command: Command, cfg: ServerConfig) -> Result<(), Box<dyn std::err
             let backup_dir = cfg.resolved_backup_dir();
             let backup_keep = cfg.backup_keep;
             let backup_command = cfg.backup_command.clone();
+            let backup_blobs = cfg.backup_blobs;
+            let alert_webhook = cfg.alert_webhook.clone();
             let max_blocking_threads = cfg.max_blocking_threads;
             let metrics_enabled = cfg.metrics_token.is_some();
 
@@ -175,13 +247,29 @@ async fn run(command: Command, cfg: ServerConfig) -> Result<(), Box<dyn std::err
                         let db_c = db.clone();
                         let blobs_c = blobs.clone();
                         let out_c = backup_dir.clone();
-                        match tokio::task::spawn_blocking(move || run_backup(&db_c, &blobs_c, &out_c)).await {
-                            Ok(Ok(n)) => {
-                                tracing::info!(blobs = n, out = %backup_dir.display(), "scheduled backup finished");
+                        let opts = BackupOptions { copy_blobs: backup_blobs, dry_run: false };
+                        let res =
+                            tokio::task::spawn_blocking(move || backup::run_backup(&db_c, &blobs_c, &out_c, &opts))
+                                .await
+                                .map_err(|e| format!("join error: {e}"))
+                                .and_then(|r| r.map_err(|e| e.to_string()));
+                        match res {
+                            Ok(rep) => {
+                                metrics::record_backup_result(true);
+                                tracing::info!(
+                                    blobs = rep.blob_count,
+                                    blobs_copied = rep.blobs_copied,
+                                    copied_bytes = rep.blobs_copied_bytes,
+                                    out = %backup_dir.display(),
+                                    "scheduled backup finished"
+                                );
                                 after_backup(&backup_dir, backup_command.as_deref(), backup_keep).await;
                             }
-                            Ok(Err(e)) => tracing::error!(error = %e, "scheduled backup failed"),
-                            Err(e) => tracing::error!(error = %e, "scheduled backup join error"),
+                            Err(e) => {
+                                metrics::record_backup_result(false);
+                                tracing::error!(error = %e, "scheduled backup failed");
+                                ops::alert_if_configured(alert_webhook.as_deref(), "backup_failed", &e).await;
+                            }
                         }
                     }
                 });
@@ -257,6 +345,28 @@ async fn run(command: Command, cfg: ServerConfig) -> Result<(), Box<dyn std::err
                         println!("{id}  {email}  vaults={vaults}  quota={q}");
                     }
                 }
+                UserAction::ResetPassword { email } => {
+                    let (token, exp) =
+                        state.db.with_conn(|conn| security::create_reset_token_for_email(conn, &email))?;
+                    println!("Password reset token: {token}");
+                    println!("Expires (unix): {exp} (single use; confirming it signs out all devices)");
+                }
+                UserAction::Disable2fa { email } => {
+                    let email_norm = email.trim().to_lowercase();
+                    let changed = state.db.with_conn(|conn| {
+                        let uid: String = conn
+                            .query_row("SELECT id FROM users WHERE email = ?1", [&email_norm], |r| r.get(0))
+                            .map_err(|_| {
+                                baper_server::error::AppError::NotFound(format!("user {email_norm} not found"))
+                            })?;
+                        security::disable_totp_sync(conn, &uid)
+                    })?;
+                    if changed {
+                        println!("Two-factor authentication disabled for {email_norm}");
+                    } else {
+                        println!("Two-factor authentication was not enabled for {email_norm}");
+                    }
+                }
                 UserAction::Delete { email, yes, purge_vaults } => {
                     let report = ops::delete_user(&state.db, &email, purge_vaults, yes).map_err(|e| e.to_string())?;
                     let verb = if yes { "Deleted" } else { "Would delete" };
@@ -298,13 +408,127 @@ async fn run(command: Command, cfg: ServerConfig) -> Result<(), Box<dyn std::err
             let report = run_gc(&state.db, &state.blobs, days, dry_run)?;
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
-        Command::Backup { out, keep } => {
+        Command::Backup { out, keep, dry_run, no_blobs, hook } => {
+            let webhook = cfg.alert_webhook.clone();
+            let command = cfg.backup_command.clone();
+            let copy_blobs = cfg.backup_blobs && !no_blobs;
             let state = AppState::open(cfg)?;
-            let count = run_backup(&state.db, &state.blobs, &out)?;
-            println!("Backup written to {} ({count} blobs indexed)", out.display());
+            let opts = BackupOptions { copy_blobs, dry_run };
+            let report = match backup::run_backup(&state.db, &state.blobs, &out, &opts) {
+                Ok(r) => r,
+                Err(e) => {
+                    metrics::record_backup_result(false);
+                    ops::alert_if_configured(webhook.as_deref(), "backup_failed", &e.to_string()).await;
+                    return Err(format!("backup failed: {e}").into());
+                }
+            };
+            if dry_run {
+                println!(
+                    "Dry run: would write a backup to {} and copy {} of {} blob(s) ({} bytes); {} already there",
+                    out.display(),
+                    report.blobs_copied,
+                    report.blob_count,
+                    report.blobs_copied_bytes,
+                    report.blobs_present
+                );
+                return Ok(());
+            }
+            metrics::record_backup_result(true);
+            println!(
+                "Backup written to {} (integrity ok, {} blobs indexed, {} copied / {} bytes, {} already present)",
+                report.db_file.as_deref().unwrap_or(&out).display(),
+                report.blob_count,
+                report.blobs_copied,
+                report.blobs_copied_bytes,
+                report.blobs_present
+            );
+            if report.blobs_vanished > 0 {
+                println!("{} blob(s) were deleted by GC during the backup (not copied)", report.blobs_vanished);
+            }
+            if hook {
+                match command.as_deref() {
+                    Some(cmd) => {
+                        let db_file = report.db_file.clone().unwrap_or_default();
+                        ops::run_backup_hook(cmd, &db_file, report.manifest_file.as_deref(), BACKUP_HOOK_TIMEOUT)
+                            .await
+                            .map_err(|e| format!("backup hook failed: {e}"))?;
+                        println!("Backup hook finished");
+                    }
+                    None => println!("--hook given but BAPER_BACKUP_COMMAND is not set; skipped"),
+                }
+            }
             if let Some(keep) = keep {
                 let removed = ops::prune_backups(&out, keep)?;
                 println!("Removed {removed} old backup file(s) (keeping newest {keep})");
+                let blobs_removed = backup::prune_backup_blobs(&out)?;
+                if blobs_removed > 0 {
+                    println!("Removed {blobs_removed} blob file(s) no kept backup lists");
+                }
+            }
+        }
+        Command::RestoreDrill { from, verify_blobs, blobs_dir, work_dir, into, json } => {
+            let opts = DrillOptions { verify_blobs, blobs_dir, work_dir, into };
+            let report = match tokio::task::spawn_blocking(move || backup::restore_drill(&from, &opts)).await? {
+                Ok(r) => r,
+                Err(e) => {
+                    ops::alert_if_configured(cfg.alert_webhook.as_deref(), "restore_drill_failed", &e.to_string())
+                        .await;
+                    return Err(format!("restore drill failed: {e}").into());
+                }
+            };
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print_drill(&report);
+            }
+            if !report.ok {
+                ops::alert_if_configured(
+                    cfg.alert_webhook.as_deref(),
+                    "restore_drill_failed",
+                    &format!("{}: {}", report.backup_db.display(), report.problems.join("; ")),
+                )
+                .await;
+                return Err("restore drill FAILED".into());
+            }
+        }
+        Command::Blobs { action: BlobsAction::DowngradeRaw { dry_run: _, apply } } => {
+            let state = AppState::open(cfg)?;
+            let report = ops::downgrade_raw_blobs(&state.db, &state.blobs, apply)?;
+            println!(
+                "{} blob(s) scanned, {} stored raw (BRAW, {} bytes)",
+                report.scanned, report.raw, report.raw_bytes
+            );
+            if apply {
+                println!("Rewrote {} as zstd ({} bytes now)", report.rewritten, report.rewritten_bytes);
+            } else if report.raw > 0 {
+                println!("Dry run only; re-run with --apply to rewrite them before rolling back.");
+            }
+            for f in &report.failed {
+                eprintln!("FAILED {f}");
+            }
+            if !report.failed.is_empty() {
+                return Err(format!("{} blob(s) could not be read or rewritten", report.failed.len()).into());
+            }
+        }
+        Command::PurgeExcluded { vault, dry_run } => {
+            let state = AppState::open(cfg)?;
+            let report = ops::purge_excluded(&state.db, vault.as_deref(), dry_run).map_err(|e| e.to_string())?;
+            let verb = if dry_run { "Would tombstone" } else { "Tombstoned" };
+            for v in &report.vaults {
+                println!("vault {} ({}): {} path(s)", v.name, v.id, v.paths.len());
+                for p in &v.paths {
+                    println!("  {p}");
+                }
+            }
+            println!(
+                "{verb} {} always-excluded path(s) in {} vault(s); {} vault(s) scanned, {} E2EE vault(s) skipped",
+                report.tombstoned,
+                report.vaults.len(),
+                report.vaults_scanned,
+                report.e2ee_skipped
+            );
+            if !dry_run && report.tombstoned > 0 {
+                println!("They stay in history and the trash until `gc` removes them after the retention period.");
             }
         }
     }
@@ -330,6 +554,47 @@ async fn after_backup(dir: &Path, command: Option<&str>, keep: usize) {
         Ok(n) => tracing::info!(removed_files = n, keep, "pruned old backups"),
         Err(e) => tracing::error!(dir = %dir.display(), error = %e, "backup retention failed"),
     }
+    if keep > 0 {
+        match backup::prune_backup_blobs(dir) {
+            Ok(0) => {}
+            Ok(n) => tracing::info!(removed_blobs = n, "pruned backup blobs no kept backup lists"),
+            Err(e) => tracing::error!(dir = %dir.display(), error = %e, "backup blob retention failed"),
+        }
+    }
+}
+
+fn print_drill(r: &backup::DrillReport) {
+    println!("Restore drill of {}", r.backup_db.display());
+    if let Some(m) = &r.manifest {
+        println!("  manifest:      {}", m.display());
+    }
+    println!("  restored to:   {}{}", r.restored_to.display(), if r.kept { "" } else { " (removed)" });
+    println!("  integrity:     {}", r.integrity);
+    println!("  foreign keys:  {} violation(s)", r.foreign_key_violations);
+    println!("  migrations:    {}", r.migrations.join(", "));
+    println!("  users {} / vaults {} / live files {} / revisions {}", r.users, r.vaults, r.live_files, r.revisions);
+    match &r.blobs_dir {
+        Some(d) => println!(
+            "  blobs:         {} referenced, {} present in {}",
+            r.referenced_blobs,
+            r.blobs_present,
+            d.display()
+        ),
+        None => println!("  blobs:         {} referenced, no blob folder", r.referenced_blobs),
+    }
+    if r.blobs_verified > 0 || r.corrupt_blobs > 0 {
+        println!("  verified:      {} ok, {} corrupt", r.blobs_verified, r.corrupt_blobs);
+    }
+    for h in &r.missing_examples {
+        println!("  missing blob   {h}");
+    }
+    for h in &r.corrupt_examples {
+        println!("  corrupt blob   {h}");
+    }
+    for p in &r.problems {
+        println!("  PROBLEM: {p}");
+    }
+    println!("{}", if r.ok { "RESULT: OK" } else { "RESULT: FAILED" });
 }
 
 fn init_tracing(json: bool) {

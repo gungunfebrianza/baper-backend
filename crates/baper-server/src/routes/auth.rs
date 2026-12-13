@@ -2,60 +2,95 @@ use crate::auth::{generate_token, hash_password, hash_token, issue_device_sync, 
 use crate::db::{now_ms, now_secs};
 use crate::error::{AppError, AppResult};
 use crate::rate_limit::{login_locked_error, ClientIp};
+use crate::security::{self, kind, EventCtx};
 use crate::state::AppState;
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use baper_sync_proto::{
     AuthTokensResponse, ChangePasswordRequest, DeviceInfo, LoginRequest, RefreshRequest, RegisterInviteRequest,
+    RenameDeviceRequest,
 };
 use rusqlite::{params, OptionalExtension};
 
-/// Reject with 429 + `Retry-After` while this (email, ip) is locked out after repeated failures.
-fn guard_check(state: &AppState, email: &str, ip: &str) -> AppResult<()> {
-    state.login_guard.check(email, ip).map_err(|wait| {
-        state.metrics.login_blocked();
-        tracing::warn!(%email, %ip, retry_after_secs = wait.as_secs(), "sign-in attempt rejected: locked out");
-        login_locked_error(wait)
+/// Longest accepted device name for `PATCH /v1/auth/devices/{id}`.
+const MAX_DEVICE_NAME_CHARS: usize = 64;
+
+/// Reject with 429 `login_locked` + `Retry-After` while this (email, ip) is locked out.
+pub(crate) fn guard_check(state: &AppState, email: &str, ip: &str) -> AppResult<()> {
+    state.login_guard.check_detail(email, ip).map_err(|lock| {
+        state.metrics.login_blocked(lock.email_global);
+        tracing::warn!(
+            %email,
+            %ip,
+            retry_after_secs = lock.retry_after.as_secs(),
+            email_global = lock.email_global,
+            "sign-in attempt rejected: locked out"
+        );
+        login_locked_error(lock.retry_after)
     })
 }
 
-/// Feed the outcome of a credential check into the brute-force limiter.
-fn guard_record<T>(state: &AppState, email: &str, ip: &str, res: &AppResult<T>, is_failure: fn(&AppError) -> bool) {
+/// Feed the outcome of a credential check into the brute-force limiter. `failure_reason`
+/// maps an error to a `baper_login_failures_total` reason, or `None` when it is not a failed
+/// credential check (e.g. `totp_required` after a correct password, or a bad request).
+pub(crate) async fn guard_record<T>(
+    state: &AppState,
+    email: &str,
+    ip: &str,
+    ctx: &EventCtx,
+    res: &AppResult<T>,
+    failure_reason: fn(&AppError) -> Option<&'static str>,
+) {
     match res {
         Ok(_) => state.login_guard.record_success(email, ip),
-        Err(e) if is_failure(e) => {
+        Err(e) => {
+            let Some(reason) = failure_reason(e) else { return };
             let outcome = state.login_guard.record_failure(email, ip);
-            state.metrics.login_failure(outcome.new_lockouts);
+            state.metrics.login_failure(reason, outcome);
             if outcome.new_lockouts > 0 {
-                tracing::warn!(%email, %ip, "sign-in lockout started after repeated failures");
+                tracing::warn!(%email, %ip, email_global = outcome.email_locked, "sign-in lockout started after repeated failures");
+                security::record_event_for_email(state, email, kind::LOGIN_LOCKED, ctx.clone()).await;
             }
         }
-        Err(_) => {}
     }
 }
 
-fn is_unauthorized(e: &AppError) -> bool {
-    matches!(e, AppError::Unauthorized(_))
+/// Failure reasons for password + second-factor checks.
+pub(crate) fn credential_failure(e: &AppError) -> Option<&'static str> {
+    match e {
+        AppError::Unauthorized(_) => Some("password"),
+        e if e.code() == Some("totp_invalid") => Some("totp"),
+        _ => None,
+    }
 }
 
-/// `POST /v1/auth/login` — verify email + Argon2id password and issue per-device tokens.
+/// `POST /v1/auth/login` — verify email + Argon2id password (+ TOTP when enabled) and issue
+/// per-device tokens.
 pub async fn login(
     State(state): State<AppState>,
     ClientIp(ip): ClientIp,
+    headers: HeaderMap,
     Json(req): Json<LoginRequest>,
 ) -> AppResult<Json<AuthTokensResponse>> {
     let email = req.email.trim().to_lowercase();
     if email.is_empty() || req.password.is_empty() {
         return Err(AppError::BadRequest("email and password are required".into()));
     }
+    let ctx = EventCtx::from_request(&headers, &ip);
     guard_check(&state, &email, &ip)?;
     let res = login_inner(&state, email.clone(), req).await;
-    guard_record(&state, &email, &ip, &res, is_unauthorized);
-    res.map(Json)
+    guard_record(&state, &email, &ip, &ctx, &res, credential_failure).await;
+    let (tokens, new_device) = res?;
+    let ev = if new_device { kind::LOGIN_NEW_DEVICE } else { kind::LOGIN };
+    let ctx = ctx.device(Some(&tokens.device_id), Some(&tokens.device_name));
+    security::record_event(&state, &tokens.user_id, ev, ctx).await;
+    Ok(Json(tokens))
 }
 
-async fn login_inner(state: &AppState, email: String, req: LoginRequest) -> AppResult<AuthTokensResponse> {
+/// Returns the issued tokens and whether the device looks new (no earlier device of the
+/// account, revoked or not, with the same name and platform).
+async fn login_inner(state: &AppState, email: String, req: LoginRequest) -> AppResult<(AuthTokensResponse, bool)> {
     let device_name = if req.device_name.trim().is_empty() {
         "Baper Desktop".to_string()
     } else {
@@ -67,34 +102,51 @@ async fn login_inner(state: &AppState, email: String, req: LoginRequest) -> AppR
     let refresh_ttl = state.config.refresh_ttl_secs;
     let db = state.db.clone();
     let password = req.password;
+    let totp_code = req.totp.filter(|c| !c.trim().is_empty());
 
-    tokio::task::spawn_blocking(move || -> AppResult<AuthTokensResponse> {
-        let user: Option<(String, String, String)> = db.with_conn(|conn| {
-            conn.query_row("SELECT id, email, password_hash FROM users WHERE email = ?1", [&email], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+    tokio::task::spawn_blocking(move || -> AppResult<(AuthTokensResponse, bool)> {
+        let user: Option<(String, String, String, Option<String>)> = db.with_conn(|conn| {
+            conn.query_row("SELECT id, email, password_hash, totp_secret FROM users WHERE email = ?1", [&email], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
             })
             .optional()
             .map_err(AppError::from)
         })?;
 
-        let Some((user_id, email_db, pw_hash)) = user else {
+        let Some((user_id, email_db, pw_hash, totp_secret)) = user else {
             return Err(AppError::Unauthorized("invalid email or password".into()));
         };
         if !verify_password(&password, &pw_hash) {
             return Err(AppError::Unauthorized("invalid email or password".into()));
         }
+        if let Some(secret) = totp_secret {
+            let Some(code) = totp_code else {
+                return Err(security::totp_required_error());
+            };
+            db.with_conn(|conn| security::verify_second_factor(conn, &user_id, &secret, &code))?;
+        }
 
+        let known_device: bool = db.with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM devices WHERE user_id = ?1 AND lower(name) = lower(?2) AND platform = ?3)",
+                params![&user_id, &device_name, &platform],
+                |r| r.get(0),
+            )?)
+        })?;
         let issued = issue_device_sync(&db, &user_id, &device_name, &platform, access_ttl, refresh_ttl)?;
-        Ok(AuthTokensResponse {
-            user_id,
-            email: email_db,
-            device_id: issued.device_id,
-            device_name,
-            access_token: issued.access_token,
-            refresh_token: issued.refresh_token,
-            access_expires_at: issued.access_expires_at,
-            refresh_expires_at: issued.refresh_expires_at,
-        })
+        Ok((
+            AuthTokensResponse {
+                user_id,
+                email: email_db,
+                device_id: issued.device_id,
+                device_name,
+                access_token: issued.access_token,
+                refresh_token: issued.refresh_token,
+                access_expires_at: issued.access_expires_at,
+                refresh_expires_at: issued.refresh_expires_at,
+            },
+            !known_device,
+        ))
     })
     .await
     .map_err(AppError::internal)?
@@ -216,23 +268,83 @@ pub async fn list_devices(State(state): State<AppState>, auth: AuthContext) -> A
 pub async fn revoke_device(
     State(state): State<AppState>,
     auth: AuthContext,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
     Path(device_id): Path<String>,
 ) -> AppResult<StatusCode> {
     let now = now_ms();
-    state
+    let user_id = auth.user_id.clone();
+    let revoked_name = state
         .db
         .run(move |conn| {
-            let updated = conn.execute(
-                "UPDATE devices SET revoked_at = ?1 WHERE id = ?2 AND user_id = ?3 AND revoked_at IS NULL",
-                params![now, device_id, auth.user_id],
-            )?;
-            if updated == 0 {
+            let name: Option<String> = conn
+                .query_row(
+                    "SELECT name FROM devices WHERE id = ?1 AND user_id = ?2 AND revoked_at IS NULL",
+                    params![&device_id, &user_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(name) = name else {
                 return Err(AppError::NotFound("device not found or already revoked".into()));
-            }
-            Ok(())
+            };
+            conn.execute(
+                "UPDATE devices SET revoked_at = ?1 WHERE id = ?2 AND user_id = ?3 AND revoked_at IS NULL",
+                params![now, device_id, user_id],
+            )?;
+            Ok(name)
         })
         .await?;
+    // `device_name` names the revoked device; the origin is the device that revoked it.
+    let ctx = EventCtx::from_request(&headers, &ip).device(Some(&auth.device_id), Some(&revoked_name));
+    security::record_event(&state, &auth.user_id, kind::DEVICE_REVOKED, ctx).await;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// `PATCH /v1/auth/devices/{id}` — rename one of the user's active devices (1..=64 chars).
+pub async fn rename_device(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(device_id): Path<String>,
+    Json(req): Json<RenameDeviceRequest>,
+) -> AppResult<Json<DeviceInfo>> {
+    let name = req.name.trim().to_string();
+    let len = name.chars().count();
+    if len == 0 || len > MAX_DEVICE_NAME_CHARS {
+        return Err(AppError::BadRequest(format!("device name must be 1 to {MAX_DEVICE_NAME_CHARS} characters")));
+    }
+    if name.chars().any(char::is_control) {
+        return Err(AppError::BadRequest("device name must not contain control characters".into()));
+    }
+    let cur_id = auth.device_id.clone();
+    let info = state
+        .db
+        .run(move |conn| {
+            let n = conn.execute(
+                "UPDATE devices SET name = ?1 WHERE id = ?2 AND user_id = ?3 AND revoked_at IS NULL",
+                params![&name, &device_id, &auth.user_id],
+            )?;
+            if n == 0 {
+                return Err(AppError::NotFound("device not found".into()));
+            }
+            Ok(conn.query_row(
+                "SELECT id, name, platform, created_at, last_seen_at FROM devices WHERE id = ?1",
+                [&device_id],
+                |r| {
+                    let id: String = r.get(0)?;
+                    let current = id == cur_id;
+                    Ok(DeviceInfo {
+                        id,
+                        name: r.get(1)?,
+                        platform: r.get(2)?,
+                        created_at: r.get(3)?,
+                        last_seen_at: r.get(4)?,
+                        current,
+                    })
+                },
+            )?)
+        })
+        .await?;
+    Ok(Json(info))
 }
 
 /// `POST /v1/auth/logout` — revoke the current device session.
@@ -255,16 +367,21 @@ pub async fn logout(State(state): State<AppState>, auth: AuthContext) -> AppResu
 pub async fn register_invite(
     State(state): State<AppState>,
     ClientIp(ip): ClientIp,
+    headers: HeaderMap,
     Json(req): Json<RegisterInviteRequest>,
 ) -> AppResult<(StatusCode, Json<AuthTokensResponse>)> {
     let email = req.email.trim().to_lowercase();
     if email.is_empty() || !email.contains('@') {
         return Err(AppError::BadRequest("valid email address is required".into()));
     }
+    let ctx = EventCtx::from_request(&headers, &ip);
     guard_check(&state, &email, &ip)?;
     let res = register_inner(&state, email.clone(), req).await;
     // Invalid / used / expired / mis-bound invite tokens count as failures (token guessing).
-    guard_record(&state, &email, &ip, &res, |e| matches!(e, AppError::Unauthorized(_) | AppError::Forbidden(_)));
+    guard_record(&state, &email, &ip, &ctx, &res, |e| {
+        matches!(e, AppError::Unauthorized(_) | AppError::Forbidden(_)).then_some("invite")
+    })
+    .await;
     res.map(|r| (StatusCode::CREATED, Json(r)))
 }
 
@@ -364,12 +481,15 @@ async fn register_inner(state: &AppState, email: String, req: RegisterInviteRequ
 pub async fn change_password(
     State(state): State<AppState>,
     ClientIp(ip): ClientIp,
+    headers: HeaderMap,
     auth: AuthContext,
     Json(req): Json<ChangePasswordRequest>,
 ) -> AppResult<StatusCode> {
     let email = auth.email.trim().to_lowercase();
+    let ctx = EventCtx::from_request(&headers, &ip).device(Some(&auth.device_id), Some(&auth.device_name));
     guard_check(&state, &email, &ip)?;
     let db = state.db.clone();
+    let user_id = auth.user_id.clone();
     let res = tokio::task::spawn_blocking(move || -> AppResult<()> {
         let cur_hash: String = db.with_conn(|conn| {
             conn.query_row("SELECT password_hash FROM users WHERE id = ?1", [&auth.user_id], |r| r.get(0))
@@ -392,8 +512,10 @@ pub async fn change_password(
     .await
     .map_err(AppError::internal)
     .and_then(|r| r);
-    guard_record(&state, &email, &ip, &res, is_unauthorized);
-    res.map(|()| StatusCode::NO_CONTENT)
+    guard_record(&state, &email, &ip, &ctx, &res, credential_failure).await;
+    res?;
+    security::record_event(&state, &user_id, kind::PASSWORD_CHANGED, ctx).await;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[cfg(test)]
@@ -417,6 +539,7 @@ mod tests {
                     password: password.into(),
                     device_name: "PC".into(),
                     platform: "linux".into(),
+                    totp: None,
                 })
                 .unwrap(),
             ))
@@ -438,7 +561,8 @@ mod tests {
         let body: serde_json::Value =
             serde_json::from_slice(&http_body_util::BodyExt::collect(resp.into_body()).await.unwrap().to_bytes())
                 .unwrap();
-        assert_eq!(body["code"], "rate_limited");
+        assert_eq!(body["code"], "login_locked");
+        assert_eq!(body["retry_after"].as_u64(), Some(retry));
 
         // … but the real user on another IP is not locked out.
         let resp = t.router.clone().oneshot(login_req("correct horse battery", "192.0.2.10")).await.unwrap();

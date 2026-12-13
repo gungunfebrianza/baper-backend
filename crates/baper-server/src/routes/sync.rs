@@ -10,7 +10,7 @@ use baper_sync_proto::paths::{case_fold_key, normalize_e2ee_vault_path, normaliz
 use baper_sync_proto::rules::is_always_excluded;
 use baper_sync_proto::{
     is_valid_sha256, CommitOp, CommitRequest, CommitResponse, CommittedFile, ConflictDetail, FileEntry,
-    ManifestResponse, VaultRole, WsEvent,
+    ManifestResponse, VaultRole, WsEvent, MAX_CLIENT_META_BYTES,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Deserialize;
@@ -36,10 +36,10 @@ pub async fn get_manifest(
             verify_vault_role(conn, &vault_id, &auth.user_id, VaultRole::Viewer)?;
             let seq: i64 = conn.query_row("SELECT latest_seq FROM vaults WHERE id = ?1", [&vault_id], |r| r.get(0))?;
             let sql = if q.include_deleted {
-                "SELECT path, rev, hash, size, mtime_ms, deleted, updated_by, updated_at
+                "SELECT path, rev, hash, size, mtime_ms, deleted, updated_by, updated_at, meta
                  FROM files WHERE vault_id = ?1 ORDER BY path ASC"
             } else {
-                "SELECT path, rev, hash, size, mtime_ms, deleted, updated_by, updated_at
+                "SELECT path, rev, hash, size, mtime_ms, deleted, updated_by, updated_at, meta
                  FROM files WHERE vault_id = ?1 AND deleted = 0 ORDER BY path ASC"
             };
             let mut stmt = conn.prepare(sql)?;
@@ -54,6 +54,7 @@ pub async fn get_manifest(
                         deleted: r.get::<_, i64>(5)? != 0,
                         updated_by: r.get(6)?,
                         updated_at: r.get(7)?,
+                        meta: r.get(8)?,
                     })
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -97,9 +98,20 @@ fn base_rev_matches(cur: Option<&CurrentRow>, base_rev: i64, recreate_ok: bool) 
     }
 }
 
+/// Validate opaque client metadata: at most [`MAX_CLIENT_META_BYTES`]; empty = none.
+fn validate_meta(meta: Option<String>, path: &str) -> AppResult<Option<String>> {
+    match meta {
+        Some(m) if m.len() > MAX_CLIENT_META_BYTES => {
+            Err(AppError::BadRequest(format!("meta for {path} exceeds {MAX_CLIENT_META_BYTES} bytes")))
+        }
+        Some(m) if m.is_empty() => Ok(None),
+        other => Ok(other),
+    }
+}
+
 /// A validated commit op; renames are flattened into Delete(from) + Put(to).
 enum FlatOp {
-    Put { path: String, base_rev: i64, hash: String, size: i64, mtime_ms: i64 },
+    Put { path: String, base_rev: i64, hash: String, size: i64, mtime_ms: i64, meta: Option<String> },
     Delete { path: String, base_rev: i64 },
 }
 
@@ -162,8 +174,9 @@ pub async fn commit_changes(
     let mut flat = Vec::with_capacity(req.ops.len());
     for op in req.ops {
         match op {
-            CommitOp::Put { path, base_rev, hash, size, mtime_ms } => {
+            CommitOp::Put { path, base_rev, hash, size, mtime_ms, meta } => {
                 let path = validate_write_path(&path, e2ee)?;
+                let meta = validate_meta(meta, &path)?;
                 let hash = hash.trim().to_lowercase();
                 if !is_valid_sha256(&hash) {
                     return Err(AppError::BadRequest(format!("invalid sha256 for {path}")).into());
@@ -171,15 +184,16 @@ pub async fn commit_changes(
                 if size < 0 || size > max_blob {
                     return Err(AppError::PayloadTooLarge(format!("invalid size for {path}")).into());
                 }
-                flat.push(FlatOp::Put { path, base_rev, hash, size, mtime_ms });
+                flat.push(FlatOp::Put { path, base_rev, hash, size, mtime_ms, meta });
             }
             CommitOp::Delete { path, base_rev } => {
                 let path = normalize_path_for(&path, e2ee)?;
                 flat.push(FlatOp::Delete { path, base_rev });
             }
-            CommitOp::Rename { from_path, from_base_rev, to_path, to_base_rev, hash, size, mtime_ms } => {
+            CommitOp::Rename { from_path, from_base_rev, to_path, to_base_rev, hash, size, mtime_ms, meta } => {
                 let from_path = normalize_path_for(&from_path, e2ee)?;
                 let to_path = validate_write_path(&to_path, e2ee)?;
+                let meta = validate_meta(meta, &to_path)?;
                 let hash = hash.trim().to_lowercase();
                 if !is_valid_sha256(&hash) {
                     return Err(AppError::BadRequest(format!("invalid sha256 for {to_path}")).into());
@@ -188,7 +202,7 @@ pub async fn commit_changes(
                     return Err(AppError::PayloadTooLarge(format!("invalid size for {to_path}")).into());
                 }
                 flat.push(FlatOp::Delete { path: from_path, base_rev: from_base_rev });
-                flat.push(FlatOp::Put { path: to_path, base_rev: to_base_rev, hash, size, mtime_ms });
+                flat.push(FlatOp::Put { path: to_path, base_rev: to_base_rev, hash, size, mtime_ms, meta });
             }
         }
     }
@@ -228,7 +242,7 @@ pub async fn commit_changes(
 
             for op in flat {
                 match op {
-                    FlatOp::Put { path, base_rev, hash, size, mtime_ms } => {
+                    FlatOp::Put { path, base_rev, hash, size, mtime_ms, meta } => {
                         // Blob must be uploaded to (or already referenced by) this vault.
                         if !blob_available(&tx, &blobs_store, &vault_id, &hash)? {
                             return Err(AppError::BadRequest(format!(
@@ -289,8 +303,8 @@ pub async fn commit_changes(
                         tx.execute(
                             "INSERT INTO files (
                                 vault_id, path, path_lower, rev, hash, size, mtime_ms,
-                                deleted, deleted_at, updated_by, updated_at
-                             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, NULL, ?8, ?9)
+                                deleted, deleted_at, updated_by, updated_at, meta
+                             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, NULL, ?8, ?9, ?10)
                              ON CONFLICT(vault_id, path) DO UPDATE SET
                                 path_lower = excluded.path_lower,
                                 rev = excluded.rev,
@@ -300,18 +314,19 @@ pub async fn commit_changes(
                                 deleted = 0,
                                 deleted_at = NULL,
                                 updated_by = excluded.updated_by,
-                                updated_at = excluded.updated_at",
-                            params![vault_id, path, path_lower, next_rev, hash, size, mtime_ms, auth.device_id, now],
+                                updated_at = excluded.updated_at,
+                                meta = excluded.meta",
+                            params![vault_id, path, path_lower, next_rev, hash, size, mtime_ms, auth.device_id, now, meta],
                         )?;
                         tx.execute(
-                            "INSERT INTO changes (vault_id, seq, path, rev, hash, size, mtime_ms, deleted, device_id, created_at)
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9)",
-                            params![vault_id, latest_seq, path, next_rev, hash, size, mtime_ms, auth.device_id, now],
+                            "INSERT INTO changes (vault_id, seq, path, rev, hash, size, mtime_ms, deleted, device_id, created_at, meta)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9, ?10)",
+                            params![vault_id, latest_seq, path, next_rev, hash, size, mtime_ms, auth.device_id, now, meta],
                         )?;
                         tx.execute(
-                            "INSERT INTO revisions (vault_id, path, rev, hash, size, mtime_ms, deleted, device_id, created_at)
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8)",
-                            params![vault_id, path, next_rev, hash, size, mtime_ms, auth.device_id, now],
+                            "INSERT INTO revisions (vault_id, path, rev, hash, size, mtime_ms, deleted, device_id, created_at, meta)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8, ?9)",
+                            params![vault_id, path, next_rev, hash, size, mtime_ms, auth.device_id, now, meta],
                         )?;
                         committed.push(CommittedFile { path, rev: next_rev, seq: latest_seq, deleted: false });
                     }
@@ -352,7 +367,8 @@ pub async fn commit_changes(
                                 deleted = 1,
                                 deleted_at = excluded.deleted_at,
                                 updated_by = excluded.updated_by,
-                                updated_at = excluded.updated_at",
+                                updated_at = excluded.updated_at,
+                                meta = NULL",
                             params![vault_id, path, path_lower, next_rev, now, auth.device_id],
                         )?;
                         tx.execute(

@@ -1,12 +1,47 @@
 //! Baper Layout v2 sync inclusion/exclusion rules and `.baperignore` matcher.
 
 use crate::paths::normalize_vault_path;
+use serde::{Deserialize, Serialize};
 
 /// Always-excluded top-level or nested directories.
-const IGNORED_DIRS: &[&str] = &[".git", ".svn", ".hg", "node_modules", "target"];
+pub const IGNORED_DIRS: &[&str] = &[".git", ".svn", ".hg", "node_modules", "target"];
 
-/// Always-excluded OS junk filenames.
-const IGNORED_FILES: &[&str] = &[".ds_store", "thumbs.db", "desktop.ini"];
+/// Always-excluded OS junk filenames (compared case-insensitively).
+pub const IGNORED_FILES: &[&str] = &[".ds_store", "thumbs.db", "desktop.ini"];
+
+/// File-name prefixes of atomic-write temp files that never sync.
+pub const TEMP_PREFIXES: &[&str] = &[".tmp", ".baper-rename-"];
+
+/// Second-level entries of `.baper/` that never sync (`*` is a trailing wildcard). A bare
+/// `.baper` file is excluded too.
+pub const BAPER_EXCLUDED: &[&str] = &["cache", "legacy-*"];
+
+/// Version of the [`SyncRulesDocument`] format served by `GET /v1/sync-rules`.
+pub const SYNC_RULES_VERSION: u32 = 1;
+
+/// `GET /v1/sync-rules`: the hard-excluded path set ([`is_always_excluded`]) as data, so
+/// clients can check that their own filter matches the server's.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SyncRulesDocument {
+    pub version: u32,
+    pub ignored_dirs: Vec<String>,
+    pub ignored_files: Vec<String>,
+    pub temp_prefixes: Vec<String>,
+    pub baper_excluded: Vec<String>,
+}
+
+impl SyncRulesDocument {
+    pub fn current() -> Self {
+        let owned = |list: &[&str]| list.iter().map(|s| s.to_string()).collect();
+        Self {
+            version: SYNC_RULES_VERSION,
+            ignored_dirs: owned(IGNORED_DIRS),
+            ignored_files: owned(IGNORED_FILES),
+            temp_prefixes: owned(TEMP_PREFIXES),
+            baper_excluded: owned(BAPER_EXCLUDED),
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct SyncRules {
@@ -90,7 +125,7 @@ pub fn is_always_excluded(path: &str) -> bool {
 fn is_always_excluded_segs(segs: &[&str]) -> bool {
     let file_name = *segs.last().unwrap_or(&"");
     // Atomic write temp files & OS junk never sync.
-    if file_name.starts_with(".tmp") || file_name.starts_with(".baper-rename-") {
+    if TEMP_PREFIXES.iter().any(|p| file_name.starts_with(p)) {
         return true;
     }
     if IGNORED_FILES.contains(&file_name.to_ascii_lowercase().as_str()) {
@@ -102,12 +137,20 @@ fn is_always_excluded_segs(segs: &[&str]) -> bool {
     }
     if segs.first() == Some(&".baper") {
         match segs.get(1).copied() {
-            None | Some("cache") => return true,
-            Some(sub) if sub.starts_with("legacy-") => return true,
+            None => return true,
+            Some(sub) if BAPER_EXCLUDED.iter().any(|p| baper_entry_matches(p, sub)) => return true,
             _ => {}
         }
     }
     false
+}
+
+/// `pattern` from [`BAPER_EXCLUDED`]: exact name, or a prefix when it ends with `*`.
+fn baper_entry_matches(pattern: &str, entry: &str) -> bool {
+    match pattern.strip_suffix('*') {
+        Some(prefix) => entry.starts_with(prefix),
+        None => entry == pattern,
+    }
 }
 
 fn parse_baperignore(content: &str) -> Vec<IgnoreRule> {
@@ -245,6 +288,19 @@ mod tests {
         ] {
             assert!(!is_always_excluded(p), "{p} should not be hard-excluded");
         }
+    }
+
+    #[test]
+    fn sync_rules_document_lists_the_hard_excluded_set() {
+        let doc = SyncRulesDocument::current();
+        let json = serde_json::to_value(&doc).unwrap();
+        assert_eq!(json["version"], 1);
+        assert_eq!(json["temp_prefixes"], serde_json::json!([".tmp", ".baper-rename-"]));
+        assert_eq!(json["baper_excluded"], serde_json::json!(["cache", "legacy-*"]));
+        assert!(doc.ignored_dirs.iter().any(|d| d == ".git"));
+        assert!(doc.ignored_files.iter().any(|f| f == "thumbs.db"));
+        assert!(baper_entry_matches("legacy-*", "legacy-2026"));
+        assert!(!baper_entry_matches("cache", "cached"));
     }
 
     #[test]

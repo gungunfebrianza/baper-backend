@@ -1,0 +1,451 @@
+//! Account security helpers: the security event log (+ WebSocket push and email
+//! notification), second-factor verification, password reset tokens and the pluggable
+//! mail transport (`mail_command`, the message is written to the command's stdin).
+
+use crate::auth::hash_token;
+use crate::config::ServerConfig;
+use crate::db::{now_ms, now_secs};
+use crate::error::{AppError, AppResult};
+use crate::state::AppState;
+use crate::totp;
+use axum::http::header::USER_AGENT;
+use axum::http::{HeaderMap, StatusCode};
+use baper_sync_proto::{SecurityEvent, WsEvent};
+use rand::RngCore;
+use rusqlite::{params, Connection, OptionalExtension};
+use std::time::Duration;
+use tokio::io::AsyncWriteExt;
+
+/// Password reset tokens are valid for 30 minutes.
+pub const RESET_TOKEN_TTL_SECS: i64 = 30 * 60;
+/// Older security events beyond this many per user are dropped on insert.
+pub const MAX_EVENTS_PER_USER: i64 = 500;
+/// Upper bound for one `mail_command` run.
+const MAIL_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Security event kinds.
+pub mod kind {
+    pub const LOGIN_NEW_DEVICE: &str = "login_new_device";
+    pub const LOGIN: &str = "login";
+    pub const PASSWORD_CHANGED: &str = "password_changed";
+    pub const PASSWORD_RESET: &str = "password_reset";
+    pub const TOTP_ENABLED: &str = "totp_enabled";
+    pub const TOTP_DISABLED: &str = "totp_disabled";
+    pub const DEVICE_REVOKED: &str = "device_revoked";
+    pub const LOGIN_LOCKED: &str = "login_locked";
+}
+
+/// Request context stored with an event.
+#[derive(Debug, Clone, Default)]
+pub struct EventCtx {
+    pub device_id: Option<String>,
+    pub device_name: Option<String>,
+    pub ip: Option<String>,
+    pub user_agent: Option<String>,
+}
+
+impl EventCtx {
+    pub fn from_request(headers: &HeaderMap, ip: &str) -> Self {
+        Self {
+            ip: (ip != "unknown" && !ip.is_empty()).then(|| ip.to_string()),
+            user_agent: headers.get(USER_AGENT).and_then(|v| v.to_str().ok()).map(|s| s.chars().take(200).collect()),
+            ..Self::default()
+        }
+    }
+
+    pub fn device(mut self, id: Option<&str>, name: Option<&str>) -> Self {
+        self.device_id = id.map(str::to_string);
+        self.device_name = name.map(str::to_string);
+        self
+    }
+}
+
+/// Insert one event and keep only the newest [`MAX_EVENTS_PER_USER`] for the user.
+pub fn insert_event_sync(conn: &Connection, user_id: &str, kind: &str, ctx: &EventCtx, now: i64) -> AppResult<i64> {
+    conn.execute(
+        "INSERT INTO security_events (user_id, kind, device_id, device_name, ip, user_agent, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![user_id, kind, ctx.device_id, ctx.device_name, ctx.ip, ctx.user_agent, now],
+    )?;
+    let id = conn.last_insert_rowid();
+    conn.execute(
+        "DELETE FROM security_events WHERE user_id = ?1 AND id <= (
+             SELECT id FROM security_events WHERE user_id = ?1 ORDER BY id DESC LIMIT 1 OFFSET ?2)",
+        params![user_id, MAX_EVENTS_PER_USER],
+    )?;
+    Ok(id)
+}
+
+/// Newest-first security events of a user.
+pub fn list_events_sync(conn: &Connection, user_id: &str, limit: i64) -> AppResult<Vec<SecurityEvent>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, kind, device_name, ip, created_at FROM security_events
+         WHERE user_id = ?1 ORDER BY id DESC LIMIT ?2",
+    )?;
+    let rows = stmt
+        .query_map(params![user_id, limit], |r| {
+            Ok(SecurityEvent {
+                id: r.get(0)?,
+                kind: r.get(1)?,
+                device_name: r.get(2)?,
+                ip: r.get(3)?,
+                created_at: r.get(4)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// Record an event, push `security_event` over WebSocket to the user's devices and, for
+/// `login_new_device` / `password_reset`, email the user when mail is configured.
+/// Never fails the request: errors are logged.
+pub async fn record_event(state: &AppState, user_id: &str, kind: &'static str, ctx: EventCtx) {
+    let now = now_ms();
+    let wants_mail = mail_configured(&state.config) && matches!(kind, kind::LOGIN_NEW_DEVICE | kind::PASSWORD_RESET);
+    let uid = user_id.to_string();
+    let ctx_db = ctx.clone();
+    let res = state
+        .db
+        .run(move |conn| {
+            insert_event_sync(conn, &uid, kind, &ctx_db, now)?;
+            if !wants_mail {
+                return Ok(None);
+            }
+            let email: Option<String> =
+                conn.query_row("SELECT email FROM users WHERE id = ?1", [&uid], |r| r.get(0)).optional()?;
+            Ok(email)
+        })
+        .await;
+    let email = match res {
+        Ok(e) => e,
+        Err(e) => {
+            tracing::error!(error = %e, kind, "failed to record security event");
+            return;
+        }
+    };
+    state.ws.publish(
+        user_id,
+        WsEvent::SecurityEvent {
+            kind: kind.to_string(),
+            device_name: ctx.device_name.clone(),
+            created_at: now,
+            origin_device_id: ctx.device_id.clone(),
+        },
+    );
+    if let Some(to) = email {
+        let (subject, body) = notification_text(kind, &ctx, now);
+        spawn_mail(state.config.as_ref().clone(), to, subject, body);
+    }
+}
+
+/// Record an event for the account with `email` (if it exists), e.g. `login_locked`.
+pub async fn record_event_for_email(state: &AppState, email: &str, kind: &'static str, ctx: EventCtx) {
+    let email = email.to_string();
+    let uid = state
+        .db
+        .run_read(move |conn| {
+            Ok(conn
+                .query_row("SELECT id FROM users WHERE email = ?1", [&email], |r| r.get::<_, String>(0))
+                .optional()?)
+        })
+        .await;
+    if let Ok(Some(uid)) = uid {
+        record_event(state, &uid, kind, ctx).await;
+    }
+}
+
+fn notification_text(kind: &str, ctx: &EventCtx, now_ms: i64) -> (String, String) {
+    let when = chrono::DateTime::from_timestamp_millis(now_ms)
+        .map(|t| t.format("%Y-%m-%d %H:%M UTC").to_string())
+        .unwrap_or_default();
+    let device = ctx.device_name.as_deref().unwrap_or("unknown device");
+    let ip = ctx.ip.as_deref().unwrap_or("unknown");
+    match kind {
+        kind::PASSWORD_RESET => (
+            "Your Baper password was reset".into(),
+            format!(
+                "The password of your Baper account was reset at {when} (IP {ip}).\n\
+                 All devices were signed out.\n\n\
+                 If this was not you, contact your server administrator immediately.\n"
+            ),
+        ),
+        _ => (
+            "New sign-in to your Baper account".into(),
+            format!(
+                "A new device signed in to your Baper account.\n\n\
+                 Device: {device}\nIP address: {ip}\nTime: {when}\n\n\
+                 If this was you, no action is needed. Otherwise change your password and\n\
+                 revoke the device in Baper > Settings > Cloud Sync > Devices.\n"
+            ),
+        ),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Second factor
+// ---------------------------------------------------------------------------
+
+pub fn totp_required_error() -> AppError {
+    AppError::coded(StatusCode::UNAUTHORIZED, "totp_required", "two-factor authentication code required")
+}
+
+pub fn totp_invalid_error() -> AppError {
+    AppError::coded(StatusCode::UNAUTHORIZED, "totp_invalid", "invalid two-factor authentication code")
+}
+
+/// Verify a TOTP code (±1 step, no replay) or consume an unused recovery code.
+pub fn verify_second_factor(conn: &Connection, user_id: &str, secret: &str, code: &str) -> AppResult<()> {
+    let last_step: Option<i64> =
+        conn.query_row("SELECT totp_last_step FROM users WHERE id = ?1", [user_id], |r| r.get(0))?;
+    let now = u64::try_from(now_secs()).unwrap_or(0);
+    if let Some(step) = totp::verify(secret, code, now, last_step) {
+        // Conditional update: a concurrent request that used the same step loses.
+        let n = conn.execute(
+            "UPDATE users SET totp_last_step = ?1
+             WHERE id = ?2 AND (totp_last_step IS NULL OR totp_last_step < ?1)",
+            params![step, user_id],
+        )?;
+        if n == 1 {
+            return Ok(());
+        }
+        return Err(totp_invalid_error());
+    }
+    if let Some(norm) = totp::normalize_recovery_code(code) {
+        let n = conn.execute(
+            "UPDATE totp_recovery_codes SET used_at = ?1
+             WHERE user_id = ?2 AND code_hash = ?3 AND used_at IS NULL",
+            params![now_ms(), user_id, totp::hash_recovery_code(user_id, &norm)],
+        )?;
+        if n == 1 {
+            return Ok(());
+        }
+    }
+    Err(totp_invalid_error())
+}
+
+/// Replace the user's recovery codes with fresh ones; returns the plaintext codes.
+pub fn replace_recovery_codes(conn: &Connection, user_id: &str) -> AppResult<Vec<String>> {
+    let codes = totp::generate_recovery_codes();
+    let now = now_ms();
+    conn.execute("DELETE FROM totp_recovery_codes WHERE user_id = ?1", [user_id])?;
+    for c in &codes {
+        let norm = totp::normalize_recovery_code(c).expect("generated codes are well formed");
+        conn.execute(
+            "INSERT OR IGNORE INTO totp_recovery_codes (user_id, code_hash, used_at, created_at)
+             VALUES (?1, ?2, NULL, ?3)",
+            params![user_id, totp::hash_recovery_code(user_id, &norm), now],
+        )?;
+    }
+    Ok(codes)
+}
+
+/// Turn 2FA off for a user (also used by the admin CLI).
+pub fn disable_totp_sync(conn: &Connection, user_id: &str) -> AppResult<bool> {
+    let n = conn.execute(
+        "UPDATE users SET totp_secret = NULL, totp_pending_secret = NULL, totp_enabled_at = NULL,
+                          totp_last_step = NULL
+         WHERE id = ?1 AND totp_secret IS NOT NULL",
+        [user_id],
+    )?;
+    conn.execute("DELETE FROM totp_recovery_codes WHERE user_id = ?1", [user_id])?;
+    Ok(n > 0)
+}
+
+// ---------------------------------------------------------------------------
+// Password reset tokens
+// ---------------------------------------------------------------------------
+
+/// Canonical token form: lowercase base32 characters only.
+pub fn normalize_reset_token(token: &str) -> String {
+    token.chars().filter(|c| c.is_ascii_alphanumeric()).map(|c| c.to_ascii_lowercase()).collect()
+}
+
+fn reset_token_hash(token: &str) -> String {
+    hash_token(&format!("baper-reset:{}", normalize_reset_token(token)))
+}
+
+/// Create a single-use reset token (32 base32 chars, 160 bits) valid for 30 minutes.
+/// Earlier unused tokens of the user are invalidated. Returns `(token, expires_at_secs)`.
+pub fn create_reset_token_sync(conn: &Connection, user_id: &str) -> AppResult<(String, i64)> {
+    let mut bytes = [0u8; 20];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    let token = totp::base32_encode(&bytes).to_ascii_lowercase();
+    let now_s = now_secs();
+    let expires_at = now_s + RESET_TOKEN_TTL_SECS;
+    conn.execute("DELETE FROM password_resets WHERE user_id = ?1 AND used_at IS NULL", [user_id])?;
+    conn.execute("DELETE FROM password_resets WHERE expires_at < ?1", [now_s - 7 * 24 * 3600])?;
+    conn.execute(
+        "INSERT INTO password_resets (token_hash, user_id, expires_at, used_at, created_at)
+         VALUES (?1, ?2, ?3, NULL, ?4)",
+        params![reset_token_hash(&token), user_id, expires_at, now_ms()],
+    )?;
+    Ok((token, expires_at))
+}
+
+/// Create a reset token for the account `email` (admin CLI).
+pub fn create_reset_token_for_email(conn: &Connection, email: &str) -> AppResult<(String, i64)> {
+    let email = email.trim().to_lowercase();
+    let uid: Option<String> =
+        conn.query_row("SELECT id FROM users WHERE email = ?1", [&email], |r| r.get(0)).optional()?;
+    let uid = uid.ok_or_else(|| AppError::NotFound(format!("user {email} not found")))?;
+    create_reset_token_sync(conn, &uid)
+}
+
+/// Outcome of a successful reset.
+#[derive(Debug)]
+pub struct ResetDone {
+    pub user_id: String,
+    pub revoked_devices: usize,
+}
+
+/// Consume `token` for `email`, set the new password hash and revoke every session.
+pub fn confirm_reset_sync(conn: &mut Connection, email: &str, token: &str, new_hash: &str) -> AppResult<ResetDone> {
+    let invalid = || AppError::Unauthorized("invalid or expired password reset token".into());
+    let tx = conn.transaction()?;
+    let row: Option<(String, String, i64, Option<i64>)> = tx
+        .query_row(
+            "SELECT r.user_id, u.email, r.expires_at, r.used_at
+             FROM password_resets r JOIN users u ON u.id = r.user_id
+             WHERE r.token_hash = ?1",
+            [reset_token_hash(token)],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    let Some((user_id, user_email, expires_at, used_at)) = row else {
+        return Err(invalid());
+    };
+    if !user_email.eq_ignore_ascii_case(email.trim()) || used_at.is_some() || expires_at <= now_secs() {
+        return Err(invalid());
+    }
+    let now = now_ms();
+    tx.execute("UPDATE users SET password_hash = ?1, updated_at = ?2 WHERE id = ?3", params![new_hash, now, &user_id])?;
+    tx.execute("UPDATE password_resets SET used_at = ?1 WHERE token_hash = ?2", params![now, reset_token_hash(token)])?;
+    tx.execute("DELETE FROM password_resets WHERE user_id = ?1 AND used_at IS NULL", [&user_id])?;
+    let revoked_devices = tx.execute(
+        "UPDATE devices SET revoked_at = ?1 WHERE user_id = ?2 AND revoked_at IS NULL",
+        params![now, &user_id],
+    )?;
+    tx.commit()?;
+    Ok(ResetDone { user_id, revoked_devices })
+}
+
+// ---------------------------------------------------------------------------
+// Mail
+// ---------------------------------------------------------------------------
+
+pub fn mail_configured(cfg: &ServerConfig) -> bool {
+    cfg.mail_command.as_deref().is_some_and(|c| !c.trim().is_empty())
+}
+
+fn header_safe(s: &str) -> String {
+    s.chars().filter(|c| !c.is_control()).collect::<String>().trim().to_string()
+}
+
+/// RFC 5322 plain-text message (UTF-8, 8bit).
+pub fn build_message(from: &str, to: &str, subject: &str, body: &str) -> String {
+    let date = chrono::Utc::now().to_rfc2822();
+    let body = body.replace("\r\n", "\n").replace('\n', "\r\n");
+    format!(
+        "From: {}\r\nTo: {}\r\nSubject: {}\r\nDate: {date}\r\nMIME-Version: 1.0\r\n\
+         Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\
+         Auto-Submitted: auto-generated\r\n\r\n{body}",
+        header_safe(from),
+        header_safe(to),
+        header_safe(subject),
+    )
+}
+
+/// Deliver one email through `mail_command` (`/bin/sh -c`, message on stdin; the recipient
+/// is also in `$BAPER_MAIL_TO`). Returns a failure description (never the message body).
+pub async fn send_mail(cfg: &ServerConfig, to: &str, subject: &str, body: &str) -> Result<(), String> {
+    let Some(cmd) = cfg.mail_command.as_deref().filter(|c| !c.trim().is_empty()) else {
+        return Err("no mail_command configured".into());
+    };
+    let message = build_message(&cfg.mail_from, to, subject, body);
+    #[cfg(unix)]
+    let mut c = {
+        let mut c = tokio::process::Command::new("/bin/sh");
+        c.arg("-c").arg(cmd);
+        c
+    };
+    #[cfg(not(unix))]
+    let mut c = {
+        let mut c = tokio::process::Command::new("cmd");
+        c.arg("/C").raw_arg(cmd);
+        c
+    };
+    c.env("BAPER_MAIL_TO", header_safe(to))
+        .env("BAPER_MAIL_SUBJECT", header_safe(subject))
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = c.spawn().map_err(|e| format!("failed to start mail command: {e}"))?;
+    let mut stdin = child.stdin.take().ok_or("mail command has no stdin")?;
+    let run = async move {
+        // A command that exits without reading stdin is reported by its exit status.
+        let _ = stdin.write_all(message.as_bytes()).await;
+        drop(stdin);
+        child.wait_with_output().await
+    };
+    match tokio::time::timeout(MAIL_TIMEOUT, run).await {
+        Err(_) => Err(format!("mail command timed out after {} s", MAIL_TIMEOUT.as_secs())),
+        Ok(Err(e)) => Err(format!("mail command failed: {e}")),
+        Ok(Ok(out)) if out.status.success() => Ok(()),
+        Ok(Ok(out)) => {
+            let err = String::from_utf8_lossy(&out.stderr);
+            Err(format!(
+                "mail command exited with {}: {}",
+                out.status,
+                err.trim().chars().take(500).collect::<String>()
+            ))
+        }
+    }
+}
+
+/// Fire-and-forget email (request latency must not reveal whether an account exists).
+pub fn spawn_mail(cfg: ServerConfig, to: String, subject: String, body: String) {
+    tokio::spawn(async move {
+        match send_mail(&cfg, &to, &subject, &body).await {
+            Ok(()) => tracing::info!(subject = %subject, "notification email sent"),
+            Err(e) => tracing::error!(subject = %subject, error = %e, "notification email failed"),
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn message_headers_cannot_be_injected() {
+        let m = build_message("Baper <a@b>", "x@y\r\nBcc: evil@z", "Hi\nthere", "line1\nline2");
+        assert!(m.contains("To: x@yBcc: evil@z\r\n"));
+        assert!(m.contains("Subject: Hithere\r\n"));
+        assert!(m.ends_with("\r\n\r\nline1\r\nline2"));
+        assert_eq!(m.matches("\r\nBcc:").count(), 0);
+    }
+
+    #[test]
+    fn reset_token_normalization() {
+        assert_eq!(normalize_reset_token(" ABCD-efgh 1234 "), "abcdefgh1234");
+        assert_eq!(reset_token_hash("ABCD-EFGH"), reset_token_hash("abcdefgh"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mail_command_receives_message_on_stdin() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("mail.txt");
+        let cfg = ServerConfig {
+            mail_command: Some(format!("cat > '{}'; echo \"$BAPER_MAIL_TO\" >> '{}'", out.display(), out.display())),
+            ..Default::default()
+        };
+        send_mail(&cfg, "u@x.io", "Subj", "Body").await.unwrap();
+        let text = std::fs::read_to_string(&out).unwrap();
+        assert!(text.contains("Subject: Subj\r\n") && text.contains("Body") && text.ends_with("u@x.io\n"));
+
+        let bad = ServerConfig { mail_command: Some("exit 3".into()), ..Default::default() };
+        assert!(send_mail(&bad, "u@x.io", "s", "b").await.unwrap_err().contains("exited"));
+    }
+}

@@ -34,7 +34,8 @@ pub struct ServerConfig {
     pub rate_limit_burst: f64,
     /// Emit JSON-formatted tracing logs (recommended on VPS/systemd/Docker).
     pub log_json: bool,
-    /// Comma-separated CORS allowed origins (`*` allows all).
+    /// Comma-separated CORS allowed browser origins (`*` allows all). Default: none; the
+    /// desktop app does not need CORS.
     pub cors_origins: String,
     /// Number of newest automatic backups to keep in `backup_dir` (0 = keep all, default: 7).
     pub backup_keep: usize,
@@ -43,6 +44,11 @@ pub struct ServerConfig {
     pub backup_command: Option<String>,
     /// Bearer token protecting `GET /metrics` (Prometheus). Endpoint is disabled when unset.
     pub metrics_token: Option<String>,
+    /// Copy blob files into `<backup_dir>/blobs/` with each backup (incremental: only blobs
+    /// not already there). Default: true.
+    pub backup_blobs: bool,
+    /// Optional URL that receives a JSON POST when a backup or its integrity check fails.
+    pub alert_webhook: Option<String>,
     /// Upper bound for Tokio blocking threads (SQLite, Argon2, zstd). Default: 16.
     pub max_blocking_threads: usize,
     /// Failed sign-ins per (email, client IP) within `login_window_secs` before a lockout.
@@ -58,6 +64,15 @@ pub struct ServerConfig {
     pub login_lockout_secs: u64,
     /// Maximum lockout duration (seconds, default: 3600).
     pub login_max_lockout_secs: u64,
+    // --- account security (n2-sec) ---
+    /// Comma-separated CIDRs (or single IPs) whose direct, non-proxied requests may read
+    /// `GET /metrics` without the token. Loopback is always allowed.
+    pub metrics_allow: String,
+    /// Optional command (run via `/bin/sh -c`) that delivers one email: the full RFC 5322
+    /// message arrives on stdin, e.g. `sendmail -t` or `msmtp -t`. Unset = no email.
+    pub mail_command: Option<String>,
+    /// `From:` header of emails sent through `mail_command`.
+    pub mail_from: String,
 }
 
 impl Default for ServerConfig {
@@ -78,10 +93,12 @@ impl Default for ServerConfig {
             rate_limit_per_sec: 30.0,
             rate_limit_burst: 120.0,
             log_json: false,
-            cors_origins: "*".into(),
+            cors_origins: String::new(),
             backup_keep: 7,
             backup_command: None,
             metrics_token: None,
+            backup_blobs: true,
+            alert_webhook: None,
             max_blocking_threads: 16,
             login_max_failures: 5,
             login_ip_max_failures: 20,
@@ -89,6 +106,9 @@ impl Default for ServerConfig {
             login_window_secs: 15 * 60,
             login_lockout_secs: 5 * 60,
             login_max_lockout_secs: 3600,
+            metrics_allow: String::new(),
+            mail_command: None,
+            mail_from: "Baper <baper@localhost>".into(),
         }
     }
 }
@@ -164,9 +184,27 @@ impl ServerConfig {
         if let Ok(v) = std::env::var("BAPER_METRICS_TOKEN") {
             cfg.metrics_token = Some(v);
         }
+        if let Ok(v) = std::env::var("BAPER_BACKUP_BLOBS") {
+            cfg.backup_blobs = !matches!(v.trim(), "0" | "false" | "FALSE" | "no" | "off");
+        }
+        if let Ok(v) = std::env::var("BAPER_ALERT_WEBHOOK") {
+            cfg.alert_webhook = Some(v);
+        }
         if let Ok(v) = std::env::var("BAPER_MAX_BLOCKING_THREADS") {
             if let Ok(n) = v.trim().parse() {
                 cfg.max_blocking_threads = n;
+            }
+        }
+        // --- account security (n2-sec) ---
+        if let Ok(v) = std::env::var("BAPER_METRICS_ALLOW") {
+            cfg.metrics_allow = v;
+        }
+        if let Ok(v) = std::env::var("BAPER_MAIL_COMMAND") {
+            cfg.mail_command = Some(v);
+        }
+        if let Ok(v) = std::env::var("BAPER_MAIL_FROM") {
+            if !v.trim().is_empty() {
+                cfg.mail_from = v.trim().to_string();
             }
         }
         cfg.normalize();
@@ -182,6 +220,8 @@ impl ServerConfig {
         };
         blank(&mut self.backup_command);
         blank(&mut self.metrics_token);
+        blank(&mut self.mail_command);
+        blank(&mut self.alert_webhook);
         if let Some(t) = self.metrics_token.as_mut() {
             *t = t.trim().to_string();
         }

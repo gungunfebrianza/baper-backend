@@ -51,7 +51,17 @@ pub const SERVER_FEATURES: &[&str] = &[
     "recreate_deleted",
     "server_sync_rules",
     "retry_after",
+    "device_rename",
+    "totp",
+    "password_reset",
+    "security_events",
+    "client_meta",
+    // `GET /v1/sync-rules` serves the hard-excluded path set (`rules::SyncRulesDocument`).
+    "sync_rules",
 ];
+
+/// Largest accepted `meta` string on a commit `put` op (bytes).
+pub const MAX_CLIENT_META_BYTES: usize = 512;
 
 /// `POST /v1/vaults/{id}/uploads` body: start a resumable upload of blob `hash`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -175,6 +185,9 @@ pub struct FileEntry {
     pub deleted: bool,
     pub updated_by: Option<String>,
     pub updated_at: i64,
+    /// Opaque client metadata of this revision (feature `client_meta`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -188,6 +201,9 @@ pub struct ChangeEntry {
     pub deleted: bool,
     pub device_id: Option<String>,
     pub created_at: i64,
+    /// Opaque client metadata of this revision (feature `client_meta`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -233,6 +249,10 @@ pub enum CommitOp {
         hash: String,
         size: i64,
         mtime_ms: i64,
+        /// Optional opaque client metadata (at most [`MAX_CLIENT_META_BYTES`]), stored on the
+        /// revision and echoed on manifest / changes / history entries.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        meta: Option<String>,
     },
     Delete {
         path: String,
@@ -246,6 +266,9 @@ pub enum CommitOp {
         hash: String,
         size: i64,
         mtime_ms: i64,
+        /// Optional opaque client metadata for the new revision at `to_path`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        meta: Option<String>,
     },
 }
 
@@ -303,9 +326,31 @@ pub struct UpdateProfileSettingsRequest {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WsEvent {
-    VaultChanged { vault_id: String, seq: i64, origin_device_id: Option<String> },
-    ProfileChanged { rev: i64, origin_device_id: Option<String> },
-    HandoffUpdated { vault_id: String, doc_path: String, line: i64, device_id: String, device_name: String },
+    VaultChanged {
+        vault_id: String,
+        seq: i64,
+        origin_device_id: Option<String>,
+    },
+    ProfileChanged {
+        rev: i64,
+        origin_device_id: Option<String>,
+    },
+    HandoffUpdated {
+        vault_id: String,
+        doc_path: String,
+        line: i64,
+        device_id: String,
+        device_name: String,
+    },
+    /// An account security event (see [`SecurityEvent`]); clients toast `login_new_device`.
+    SecurityEvent {
+        kind: String,
+        device_name: Option<String>,
+        created_at: i64,
+        /// Device whose action caused the event (clients ignore their own events).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin_device_id: Option<String>,
+    },
     Pong,
 }
 
@@ -320,6 +365,9 @@ pub struct RevisionInfo {
     pub deleted: bool,
     pub device_id: Option<String>,
     pub created_at: i64,
+    /// Opaque client metadata of this revision (feature `client_meta`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -342,6 +390,9 @@ pub struct LoginRequest {
     pub device_name: String,
     #[serde(default)]
     pub platform: String,
+    /// TOTP code or recovery code when the account has 2FA enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub totp: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -385,6 +436,76 @@ pub struct RegisterInviteRequest {
 pub struct ChangePasswordRequest {
     pub current_password: String,
     pub new_password: String,
+}
+
+/// `PATCH /v1/auth/devices/{id}` body.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RenameDeviceRequest {
+    pub name: String,
+}
+
+/// `GET /v1/auth/me` response.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MeResponse {
+    pub user_id: String,
+    pub email: String,
+    pub device_id: String,
+    pub device_name: String,
+    #[serde(default)]
+    pub totp_enabled: bool,
+}
+
+/// `POST /v1/auth/2fa/setup` response (pending until enabled).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TotpSetupResponse {
+    pub secret: String,
+    pub otpauth_url: String,
+}
+
+/// `POST /v1/auth/2fa/enable` body.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TotpEnableRequest {
+    pub code: String,
+}
+
+/// `POST /v1/auth/2fa/enable` response: single-use recovery codes, shown once.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TotpEnableResponse {
+    pub recovery_codes: Vec<String>,
+}
+
+/// `POST /v1/auth/2fa/disable` body (`code` = TOTP or recovery code).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TotpDisableRequest {
+    pub password: String,
+    pub code: String,
+}
+
+/// `POST /v1/auth/password-reset/request` body.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PasswordResetRequest {
+    pub email: String,
+}
+
+/// `POST /v1/auth/password-reset/confirm` body.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PasswordResetConfirmRequest {
+    pub email: String,
+    pub token: String,
+    pub new_password: String,
+}
+
+/// One entry of `GET /v1/auth/security-events` (newest first).
+///
+/// `kind`: `login_new_device`, `login`, `password_changed`, `password_reset`,
+/// `totp_enabled`, `totp_disabled`, `device_revoked`, `login_locked`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SecurityEvent {
+    pub id: i64,
+    pub kind: String,
+    pub device_name: Option<String>,
+    pub ip: Option<String>,
+    pub created_at: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

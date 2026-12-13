@@ -1,0 +1,4 @@
+{
+  "code": "totp_required",
+  "error": "two-factor authentication code required"
+}

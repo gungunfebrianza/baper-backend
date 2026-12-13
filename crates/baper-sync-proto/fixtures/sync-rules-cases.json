@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "comment": "Shared sync-path rules. Byte-identical copies live in baper-backend (crates/baper-sync-proto/fixtures/sync-rules-cases.json) and baper (crates/baper-core/tests/fixtures/sync-rules-cases.json). Each repo tests its own implementation against it. always_excluded = never syncs whatever the settings (server rejects on non-E2EE vaults); default_sync = syncs with default settings (include_ai=false, no size cap hit, empty .baperignore); with_ai = syncs with include_ai=true.",
+  "cases": [
+    { "path": "notes/chapter-1.md", "always_excluded": false, "default_sync": true, "with_ai": true },
+    { "path": "notes/a.md", "always_excluded": false, "default_sync": true, "with_ai": true },
+    { "path": ".gitignore", "always_excluded": false, "default_sync": true, "with_ai": true },
+    { "path": "my.git/x.md", "always_excluded": false, "default_sync": true, "with_ai": true },
+    { "path": ".baper/project.toml", "always_excluded": false, "default_sync": true, "with_ai": true },
+    { "path": ".baper/layout.toml", "always_excluded": false, "default_sync": true, "with_ai": true },
+    { "path": ".baper/state/flashcards.json", "always_excluded": false, "default_sync": true, "with_ai": true },
+    { "path": ".baper/state/bookmarks.json", "always_excluded": false, "default_sync": true, "with_ai": true },
+    { "path": ".baper/templates/daily.md", "always_excluded": false, "default_sync": true, "with_ai": true },
+    { "path": ".baper/packs/paper-kit/manifest.json", "always_excluded": false, "default_sync": true, "with_ai": true },
+    { "path": ".baper/ai/chats/c1.json", "always_excluded": false, "default_sync": false, "with_ai": true },
+    { "path": ".baper/chats/c.json", "always_excluded": false, "default_sync": false, "with_ai": true },
+    { "path": ".baper/prompts.jsonl", "always_excluded": false, "default_sync": false, "with_ai": true },
+    { "path": ".baper", "always_excluded": true, "default_sync": false, "with_ai": false },
+    { "path": ".baper/cache/index.bin", "always_excluded": true, "default_sync": false, "with_ai": false },
+    { "path": ".baper/cache/sync.json", "always_excluded": true, "default_sync": false, "with_ai": false },
+    { "path": ".baper/legacy-2026-12-01/learn.json", "always_excluded": true, "default_sync": false, "with_ai": false },
+    { "path": ".git/config", "always_excluded": true, "default_sync": false, "with_ai": false },
+    { "path": "sub/.git/HEAD", "always_excluded": true, "default_sync": false, "with_ai": false },
+    { "path": "node_modules/pkg/index.js", "always_excluded": true, "default_sync": false, "with_ai": false },
+    { "path": "target/debug/app.exe", "always_excluded": true, "default_sync": false, "with_ai": false },
+    { "path": ".svn/entries", "always_excluded": true, "default_sync": false, "with_ai": false },
+    { "path": "notes/.tmp1234", "always_excluded": true, "default_sync": false, "with_ai": false },
+    { "path": "notes/.baper-rename-abc", "always_excluded": true, "default_sync": false, "with_ai": false },
+    { "path": ".DS_Store", "always_excluded": true, "default_sync": false, "with_ai": false },
+    { "path": "img/Thumbs.db", "always_excluded": true, "default_sync": false, "with_ai": false },
+    { "path": "desktop.ini", "always_excluded": true, "default_sync": false, "with_ai": false }
+  ]
+}

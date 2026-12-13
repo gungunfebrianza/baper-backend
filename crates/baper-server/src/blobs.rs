@@ -142,6 +142,34 @@ fn file_is_compressed(path: &Path) -> bool {
     !matches!(read_up_to(&mut file, &mut magic), Ok(4) if &magic == RAW_MAGIC)
 }
 
+/// Whether the blob file at `path` is a `BRAW` raw file (which servers before protocol 2
+/// cannot read). Errors when the file cannot be read.
+pub fn blob_file_is_raw(path: &Path) -> std::io::Result<bool> {
+    let mut file = std::fs::File::open(path)?;
+    let mut magic = [0u8; 4];
+    Ok(read_up_to(&mut file, &mut magic)? == RAW_MAGIC.len() && &magic == RAW_MAGIC)
+}
+
+/// SHA-256 (lowercase hex) and length of the original bytes stored in blob file `path`
+/// (zstd or `BRAW`), streamed. Used to verify backups and restored stores.
+pub fn hash_blob_file(path: &Path) -> std::io::Result<(String, u64)> {
+    let mut reader = open_blob_reader(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        hasher.update(&buf[..n]);
+        total += n as u64;
+    }
+    Ok((hex::encode(hasher.finalize()), total))
+}
+
 impl BlobStore {
     pub fn open(root: &Path, max_blob_bytes: u64, zstd_level: i32) -> AppResult<Self> {
         std::fs::create_dir_all(root)?;
@@ -387,6 +415,50 @@ impl BlobStore {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
             Err(e) => Err(e.into()),
         }
+    }
+
+    /// Rewrite blob `hash` from the `BRAW` raw format to a plain zstd stream (the only
+    /// format servers before protocol 2 read), for a rollback to such a binary. The content
+    /// is verified against `hash` while compressing and the file replaced atomically.
+    /// Returns the new stored size, or `None` when the blob was not raw (nothing written).
+    pub fn rewrite_raw_as_zstd(&self, hash: &str) -> AppResult<Option<u64>> {
+        let path = self.blob_path(hash)?;
+        if !blob_file_is_raw(&path)? {
+            return Ok(None);
+        }
+        let tmp = self.root.join(".tmp").join(format!("{}.downgrade", uuid::Uuid::new_v4()));
+        let result = (|| -> AppResult<u64> {
+            let mut reader = open_blob_reader(&path)?;
+            let file = std::fs::File::create(&tmp)?;
+            let mut enc = zstd::stream::write::Encoder::new(file, self.zstd_level)
+                .map_err(|e| AppError::Internal(format!("zstd init: {e}")))?;
+            let mut hasher = Sha256::new();
+            let mut buf = vec![0u8; 256 * 1024];
+            loop {
+                let n = match reader.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e.into()),
+                };
+                hasher.update(&buf[..n]);
+                enc.write_all(&buf[..n])?;
+            }
+            let actual = hex::encode(hasher.finalize());
+            if actual != hash {
+                return Err(AppError::Internal(format!("blob {hash} is corrupt on disk (content hashes to {actual})")));
+            }
+            let file = enc.finish()?;
+            file.sync_all()?;
+            let size = file.metadata()?.len();
+            drop(file);
+            std::fs::rename(&tmp, &path)?;
+            Ok(size)
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        result.map(Some)
     }
 
     /// List all blob hashes present on disk (used by GC).

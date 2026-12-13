@@ -1,3 +1,4 @@
+pub mod account;
 pub mod auth;
 pub mod blobs;
 pub mod changes;
@@ -8,6 +9,7 @@ pub mod members;
 pub mod profile;
 pub mod snapshots;
 pub mod sync;
+pub mod sync_rules;
 pub mod uploads;
 pub mod usage;
 pub mod vaults;

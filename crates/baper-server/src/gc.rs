@@ -2,7 +2,6 @@ use crate::blobs::BlobStore;
 use crate::db::{now_ms, Db};
 use crate::error::AppResult;
 use crate::routes::uploads::UPLOAD_IDLE_MS;
-use rusqlite::params;
 use serde::Serialize;
 use std::collections::HashSet;
 use std::path::Path;
@@ -24,6 +23,8 @@ pub struct GcReport {
 /// Garbage-collect expired revisions, expired soft-deleted file tombstones, and
 /// unreferenced CAS blobs older than `retention_days`.
 pub fn run_gc(db: &Db, blobs: &BlobStore, retention_days: u64, dry_run: bool) -> AppResult<GcReport> {
+    // Never delete blobs while a backup of this process is between its DB copy and blob copy.
+    let _guard = crate::backup::maintenance_lock();
     let cutoff = now_ms() - (retention_days as i64) * 24 * 3600 * 1000;
     let mut report = GcReport { dry_run, ..Default::default() };
 
@@ -231,38 +232,17 @@ pub fn run_gc(db: &Db, blobs: &BlobStore, retention_days: u64, dry_run: bool) ->
     Ok(report)
 }
 
-#[derive(Debug, Serialize)]
-struct BackupManifest {
-    created_at: i64,
-    db_file: String,
-    blob_count: usize,
-    blobs: Vec<String>,
-}
-
-/// Create an atomic online SQLite backup plus a JSON blob manifest inside `out_dir`.
+/// Create an atomic online SQLite backup, blob copies and a JSON manifest inside `out_dir`
+/// (see [`crate::backup::run_backup`]). Returns the number of blobs listed.
 pub fn run_backup(db: &Db, blobs: &BlobStore, out_dir: &Path) -> AppResult<usize> {
-    std::fs::create_dir_all(out_dir)?;
-    let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S");
-    let db_name = format!("baper-{stamp}.db");
-    let db_dest = out_dir.join(&db_name);
-    db.backup_to(&db_dest)?;
-
-    let mut hashes = blobs.list_hashes()?;
-    hashes.sort();
-    let count = hashes.len();
-    let manifest = BackupManifest { created_at: now_ms(), db_file: db_name, blob_count: count, blobs: hashes };
-    let manifest_path = out_dir.join(format!("manifest-{stamp}.json"));
-    std::fs::write(manifest_path, serde_json::to_vec_pretty(&manifest).unwrap_or_default())?;
-
-    // Clean up revoked device rows older than 90 days opportunistically? Leave DB read-only during backup.
-    let _ = params![];
-    Ok(count)
+    Ok(crate::backup::run_backup(db, blobs, out_dir, &crate::backup::BackupOptions::default())?.blob_count)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use baper_sync_proto::sha256_hex;
+    use rusqlite::params;
 
     #[tokio::test]
     async fn gc_prunes_unreferenced_blobs_and_backup_writes_snapshot() {

@@ -224,6 +224,16 @@ struct GuardState {
 pub struct FailureOutcome {
     /// Number of keys (pair / ip / email) that became locked by this failure.
     pub new_lockouts: u32,
+    /// The email became locked globally (for all IPs) by this failure.
+    pub email_locked: bool,
+}
+
+/// Why a sign-in attempt is refused right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LockInfo {
+    pub retry_after: Duration,
+    /// The global per-email lock (all IPs) is one of the active locks.
+    pub email_global: bool,
 }
 
 /// In-memory, bounded failed-sign-in limiter keyed by (email, ip), ip, and email.
@@ -281,18 +291,29 @@ impl LoginGuard {
     }
 
     fn check_at(&self, email: &str, ip: &str, now: Instant) -> Result<(), Duration> {
+        self.check_detail_at(email, ip, now).map_err(|l| l.retry_after)
+    }
+
+    /// Like [`LoginGuard::check`] but also reports whether the global email lock applies.
+    pub fn check_detail(&self, email: &str, ip: &str) -> Result<(), LockInfo> {
+        self.check_detail_at(email, ip, Instant::now())
+    }
+
+    fn check_detail_at(&self, email: &str, ip: &str, now: Instant) -> Result<(), LockInfo> {
         let st = self.state.lock().expect("login guard lock poisoned");
         let trusted = st.trusted.get(&pair_key(email, ip)).is_some_and(|until| *until > now);
         let mut wait: Option<Duration> = None;
+        let mut email_global = false;
         for (key, kind) in Self::keys(email, ip) {
             if kind == KeyKind::Email && trusted {
                 continue;
             }
             if let Some(rem) = st.entries.get(&key).and_then(|e| e.remaining_lock(now)) {
                 wait = Some(wait.map_or(rem, |w| w.max(rem)));
+                email_global |= kind == KeyKind::Email;
             }
         }
-        wait.map_or(Ok(()), Err)
+        wait.map_or(Ok(()), |retry_after| Err(LockInfo { retry_after, email_global }))
     }
 
     /// Record a failed attempt (wrong password, unknown email, bad invite, …).
@@ -304,6 +325,7 @@ impl LoginGuard {
         let mut guard = self.state.lock().expect("login guard lock poisoned");
         self.maybe_prune(&mut guard, now);
         let mut new_lockouts = 0;
+        let mut email_locked = false;
         for (key, kind) in Self::keys(email, ip) {
             let threshold = self.threshold(kind);
             let e = guard.entries.entry(key).or_insert_with(|| FailEntry::new(now));
@@ -327,9 +349,10 @@ impl LoginGuard {
                 e.failures = 0;
                 e.window_start = now;
                 new_lockouts += 1;
+                email_locked |= kind == KeyKind::Email;
             }
         }
-        FailureOutcome { new_lockouts }
+        FailureOutcome { new_lockouts, email_locked }
     }
 
     /// A successful sign-in clears the (email, ip) pair and marks it trusted so that a global
@@ -382,13 +405,35 @@ enum KeyKind {
     Email,
 }
 
-/// Build the 429 returned while a sign-in key is locked.
+/// Build the 429 returned while a sign-in key is locked:
+/// `{"error", "code": "login_locked", "retry_after": secs}` + `Retry-After`.
 pub fn login_locked_error(wait: Duration) -> AppError {
     let secs = ceil_secs(wait);
-    AppError::RateLimited {
+    AppError::Coded {
+        status: axum::http::StatusCode::TOO_MANY_REQUESTS,
+        code: "login_locked",
         message: format!("too many failed sign-in attempts; try again in {secs} s"),
-        retry_after_secs: secs,
+        retry_after_secs: Some(secs),
     }
+}
+
+/// 429 `rate_limited` with `Retry-After` for a limiter wait.
+pub fn rate_limited_error(message: &str, wait: Duration) -> AppError {
+    AppError::RateLimited { message: message.into(), retry_after_secs: ceil_secs(wait) }
+}
+
+/// Limits for `POST /v1/auth/password-reset/request`: every request counts like a failure,
+/// 3 per (email, ip), 10 per ip, 5 per email within 15 minutes.
+pub fn password_reset_guard() -> LoginGuard {
+    LoginGuard::new(LoginGuardConfig {
+        pair_max_failures: 3,
+        ip_max_failures: 10,
+        email_max_failures: 5,
+        window: Duration::from_secs(15 * 60),
+        base_lockout: Duration::from_secs(15 * 60),
+        max_lockout: Duration::from_secs(3600),
+        trusted_ttl: Duration::from_secs(0),
+    })
 }
 
 #[cfg(test)]
@@ -505,6 +550,17 @@ mod tests {
         assert!(g.check_at("victim@x", "198.51.100.1", t0).is_err());
         // … but the real user's known (email, ip) pair is not.
         assert!(g.check_at("victim@x", "10.0.0.1", t0).is_ok());
+        assert!(g.check_detail_at("victim@x", "198.51.100.1", t0).unwrap_err().email_global);
+    }
+
+    #[test]
+    fn failure_outcome_reports_global_email_lock() {
+        let g = test_guard();
+        let t0 = Instant::now();
+        for i in 0..49 {
+            assert!(!g.record_failure_at("v@x", &format!("203.0.113.{i}"), t0).email_locked);
+        }
+        assert!(g.record_failure_at("v@x", "203.0.113.200", t0).email_locked);
     }
 
     #[test]

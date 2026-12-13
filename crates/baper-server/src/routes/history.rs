@@ -45,7 +45,7 @@ pub async fn list_history(
             };
             let revisions = if let Some(ref p) = path_norm {
                 let mut stmt = conn.prepare(
-                    "SELECT id, path, rev, hash, size, mtime_ms, deleted, device_id, created_at
+                    "SELECT id, path, rev, hash, size, mtime_ms, deleted, device_id, created_at, meta
                      FROM revisions
                      WHERE vault_id = ?1 AND path = ?2
                      ORDER BY rev DESC, id DESC
@@ -55,7 +55,7 @@ pub async fn list_history(
                 rows
             } else {
                 let mut stmt = conn.prepare(
-                    "SELECT id, path, rev, hash, size, mtime_ms, deleted, device_id, created_at
+                    "SELECT id, path, rev, hash, size, mtime_ms, deleted, device_id, created_at, meta
                      FROM revisions
                      WHERE vault_id = ?1
                      ORDER BY id DESC
@@ -82,6 +82,7 @@ fn map_rev(r: &rusqlite::Row<'_>) -> rusqlite::Result<RevisionInfo> {
         deleted: r.get::<_, i64>(6)? != 0,
         device_id: r.get(7)?,
         created_at: r.get(8)?,
+        meta: r.get(9)?,
     })
 }
 
@@ -96,7 +97,7 @@ pub async fn list_trash(
         .run_read(move |conn| {
             verify_vault_role(conn, &vault_id, &auth.user_id, VaultRole::Viewer)?;
             let mut stmt = conn.prepare(
-                "SELECT path, rev, hash, size, mtime_ms, deleted, updated_by, updated_at
+                "SELECT path, rev, hash, size, mtime_ms, deleted, updated_by, updated_at, meta
                  FROM files
                  WHERE vault_id = ?1 AND deleted = 1
                  ORDER BY deleted_at DESC",
@@ -112,6 +113,7 @@ pub async fn list_trash(
                         deleted: r.get::<_, i64>(5)? != 0,
                         updated_by: r.get(6)?,
                         updated_at: r.get(7)?,
+                        meta: r.get(8)?,
                     })
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -140,32 +142,32 @@ pub async fn restore_revision(
             verify_vault_role(&tx, &vault_id, &auth.user_id, VaultRole::Editor)?;
             let path = normalize_path_for(&req.path, vault_is_e2ee(&tx, &vault_id)?)?;
 
-            let target: Option<(String, i64, bool)> = tx
+            let target: Option<(String, i64, bool, Option<String>)> = tx
                 .query_row(
-                    "SELECT hash, size, deleted FROM revisions
+                    "SELECT hash, size, deleted, meta FROM revisions
                      WHERE vault_id = ?1 AND path = ?2 AND rev = ?3
                      ORDER BY id DESC LIMIT 1",
                     params![&vault_id, &path, req.rev],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0, r.get(3)?)),
                 )
                 .optional()?;
 
-            let Some((mut hash, mut size, was_deleted)) = target else {
+            let Some((mut hash, mut size, was_deleted, mut meta)) = target else {
                 return Err(AppError::NotFound(format!("revision {} of {} not found", req.rev, path)));
             };
             if was_deleted || hash.is_empty() {
                 // Restoring a tombstone means "undelete": bring back the newest live
                 // revision recorded before it.
-                let before: Option<(String, i64)> = tx
+                let before: Option<(String, i64, Option<String>)> = tx
                     .query_row(
-                        "SELECT hash, size FROM revisions
+                        "SELECT hash, size, meta FROM revisions
                          WHERE vault_id = ?1 AND path = ?2 AND rev < ?3 AND deleted = 0 AND hash != ''
                          ORDER BY rev DESC, id DESC LIMIT 1",
                         params![&vault_id, &path, req.rev],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                     )
                     .optional()?;
-                let Some((h, s)) = before else {
+                let Some((h, s, m)) = before else {
                     return Err(AppError::BadRequest(format!(
                         "revision {} of {path} is a deletion with no earlier content to restore",
                         req.rev
@@ -173,6 +175,7 @@ pub async fn restore_revision(
                 };
                 hash = h;
                 size = s;
+                meta = m;
             }
             if !blob_available(&tx, &blobs_store, &vault_id, &hash)? {
                 return Err(AppError::NotFound(format!("blob {hash} for revision {} was already pruned", req.rev)));
@@ -194,8 +197,8 @@ pub async fn restore_revision(
             tx.execute(
                 "INSERT INTO files (
                     vault_id, path, path_lower, rev, hash, size, mtime_ms,
-                    deleted, deleted_at, updated_by, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, NULL, ?8, ?7)
+                    deleted, deleted_at, updated_by, updated_at, meta
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, NULL, ?8, ?7, ?9)
                  ON CONFLICT(vault_id, path) DO UPDATE SET
                     rev = excluded.rev,
                     hash = excluded.hash,
@@ -204,18 +207,19 @@ pub async fn restore_revision(
                     deleted = 0,
                     deleted_at = NULL,
                     updated_by = excluded.updated_by,
-                    updated_at = excluded.updated_at",
-                params![&vault_id, &path, &path_lower, next_rev, &hash, size, now, &auth.device_id],
+                    updated_at = excluded.updated_at,
+                    meta = excluded.meta",
+                params![&vault_id, &path, &path_lower, next_rev, &hash, size, now, &auth.device_id, &meta],
             )?;
             tx.execute(
-                "INSERT INTO changes (vault_id, seq, path, rev, hash, size, mtime_ms, deleted, device_id, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?7)",
-                params![&vault_id, next_seq, &path, next_rev, &hash, size, now, &auth.device_id],
+                "INSERT INTO changes (vault_id, seq, path, rev, hash, size, mtime_ms, deleted, device_id, created_at, meta)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?7, ?9)",
+                params![&vault_id, next_seq, &path, next_rev, &hash, size, now, &auth.device_id, &meta],
             )?;
             tx.execute(
-                "INSERT INTO revisions (vault_id, path, rev, hash, size, mtime_ms, deleted, device_id, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?6)",
-                params![&vault_id, &path, next_rev, &hash, size, now, &auth.device_id],
+                "INSERT INTO revisions (vault_id, path, rev, hash, size, mtime_ms, deleted, device_id, created_at, meta)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?6, ?8)",
+                params![&vault_id, &path, next_rev, &hash, size, now, &auth.device_id, &meta],
             )?;
             tx.execute(
                 "UPDATE vaults SET latest_seq = ?1, updated_at = ?2 WHERE id = ?3",

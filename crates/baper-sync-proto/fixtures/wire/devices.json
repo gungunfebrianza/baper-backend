@@ -1,0 +1,18 @@
+[
+  {
+    "created_at": 1797148284479,
+    "current": true,
+    "id": "b1405887-5ca6-45c5-8d0e-10d8429a5df3",
+    "last_seen_at": 1797148285729,
+    "name": "Desk-PC",
+    "platform": "windows"
+  },
+  {
+    "created_at": 1797148285350,
+    "current": false,
+    "id": "79192477-b4a8-4135-9741-4cfe1530a9db",
+    "last_seen_at": 1797148285350,
+    "name": "Work laptop",
+    "platform": "linux"
+  }
+]

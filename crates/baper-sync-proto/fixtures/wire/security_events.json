@@ -1,0 +1,23 @@
+[
+  {
+    "created_at": 1797148287381,
+    "device_name": null,
+    "id": 3,
+    "ip": "203.0.113.10",
+    "kind": "login_locked"
+  },
+  {
+    "created_at": 1797148285976,
+    "device_name": "Desk-PC",
+    "id": 2,
+    "ip": "203.0.113.10",
+    "kind": "totp_enabled"
+  },
+  {
+    "created_at": 1797148285428,
+    "device_name": "Laptop",
+    "id": 1,
+    "ip": "203.0.113.10",
+    "kind": "login_new_device"
+  }
+]

@@ -1,0 +1,5 @@
+{
+  "code": "login_locked",
+  "error": "too many failed sign-in attempts; try again in 300 s",
+  "retry_after": 300
+}

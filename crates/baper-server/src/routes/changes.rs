@@ -72,7 +72,7 @@ pub async fn list_changes(
                 conn.query_row("SELECT latest_seq FROM vaults WHERE id = ?1", [&vault_id], |r| r.get(0))?;
 
             let mut stmt = conn.prepare(
-                "SELECT seq, path, rev, hash, size, mtime_ms, deleted, device_id, created_at
+                "SELECT seq, path, rev, hash, size, mtime_ms, deleted, device_id, created_at, meta
                  FROM changes
                  WHERE vault_id = ?1 AND seq > ?2
                  ORDER BY seq ASC
@@ -90,6 +90,7 @@ pub async fn list_changes(
                         deleted: r.get::<_, i64>(6)? != 0,
                         device_id: r.get(7)?,
                         created_at: r.get(8)?,
+                        meta: r.get(9)?,
                     })
                 })?
                 .collect::<Result<Vec<_>, _>>()?;

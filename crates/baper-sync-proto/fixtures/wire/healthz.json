@@ -1,0 +1,23 @@
+{
+  "blobs_ok": true,
+  "db_ok": true,
+  "features": [
+    "resumable_uploads",
+    "vault_scoped_blobs",
+    "raw_blobs",
+    "restore_tombstone",
+    "recreate_deleted",
+    "server_sync_rules",
+    "retry_after",
+    "device_rename",
+    "totp",
+    "password_reset",
+    "security_events",
+    "client_meta",
+    "sync_rules"
+  ],
+  "max_blob_bytes": 104857600,
+  "protocol": 2,
+  "status": "ok",
+  "version": "0.1.0"
+}

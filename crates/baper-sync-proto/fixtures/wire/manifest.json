@@ -1,0 +1,27 @@
+{
+  "files": [
+    {
+      "deleted": false,
+      "hash": "90f8ec5669cd34183b9b0fdf8b94f5efb4c3672876330f4aa76088c2b4ad17be",
+      "meta": "ph1:5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e",
+      "mtime_ms": 1700000000000,
+      "path": "notes/hello.md",
+      "rev": 1,
+      "size": 8,
+      "updated_at": 1797148285968,
+      "updated_by": "b1405887-5ca6-45c5-8d0e-10d8429a5df3"
+    },
+    {
+      "deleted": false,
+      "hash": "54811cbc6c86311729b0a33e26c89087881b36b9ca3217d15cb5196e35f9a7e3",
+      "mtime_ms": 1700000000000,
+      "path": "notes/plain.md",
+      "rev": 1,
+      "size": 11,
+      "updated_at": 1797148285968,
+      "updated_by": "b1405887-5ca6-45c5-8d0e-10d8429a5df3"
+    }
+  ],
+  "seq": 2,
+  "vault_id": "0482bca6-628e-4067-b923-97243669dcc9"
+}

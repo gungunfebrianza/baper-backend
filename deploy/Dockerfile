@@ -12,6 +12,9 @@ COPY crates ./crates
 RUN cargo build --release --bin baper-backend
 
 FROM debian:bookworm-slim
+# Links the image on GHCR to its repository (release workflow also sets it).
+LABEL org.opencontainers.image.title="baper-backend" \
+      org.opencontainers.image.description="Self-hosted cloud sync server for Baper"
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && rm -rf /var/lib/apt/lists/*
 RUN useradd --system --create-home --home-dir /var/lib/baper-backend --shell /usr/sbin/nologin baper
 
@@ -29,8 +32,9 @@ ENV BAPER_LOG_JSON=true
 ENV MALLOC_ARENA_MAX=2
 
 EXPOSE 8787
-HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
-  CMD curl -fsS http://127.0.0.1:8787/healthz || exit 1
+# Port from BAPER_BIND, so a deployment that binds e.g. 0.0.0.0:4100 is not reported unhealthy.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+  CMD curl -fsS "http://127.0.0.1:${BAPER_BIND##*:}/healthz" || exit 1
 
 ENTRYPOINT ["/usr/local/bin/baper-backend"]
 CMD ["serve"]

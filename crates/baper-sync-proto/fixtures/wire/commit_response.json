@@ -1,0 +1,18 @@
+{
+  "committed": [
+    {
+      "deleted": false,
+      "path": "notes/hello.md",
+      "rev": 1,
+      "seq": 1
+    },
+    {
+      "deleted": false,
+      "path": "notes/plain.md",
+      "rev": 1,
+      "seq": 2
+    }
+  ],
+  "latest_seq": 2,
+  "vault_id": "0482bca6-628e-4067-b923-97243669dcc9"
+}

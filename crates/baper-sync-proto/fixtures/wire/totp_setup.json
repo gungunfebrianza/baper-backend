@@ -1,0 +1,4 @@
+{
+  "otpauth_url": "otpauth://totp/Baper:wire@baper.app?secret=JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP&issuer=Baper",
+  "secret": "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP"
+}

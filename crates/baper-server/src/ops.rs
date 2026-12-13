@@ -1,6 +1,8 @@
 //! Operator helpers used by the CLI and the `serve` schedulers: account deletion,
-//! backup retention and the post-backup hook.
+//! backup retention and the post-backup hook, alert webhooks, the `BRAW` blob downgrade
+//! for rollbacks, and purging always-excluded paths.
 
+use crate::blobs::BlobStore;
 use crate::db::{now_ms, Db};
 use crate::error::{AppError, AppResult};
 use rusqlite::{params, OptionalExtension};
@@ -222,6 +224,10 @@ fn hook_command(cmd: &str, db_file: &Path, manifest: Option<&Path>) -> tokio::pr
         c
     };
     c.env("BAPER_BACKUP_FILE", &db_s).env("BAPER_BACKUP_MANIFEST", &manifest_s);
+    // Incremental blob copies shared by all backups in the folder (see `backup.rs`).
+    if let Some(dir) = db_file.parent() {
+        c.env("BAPER_BACKUP_BLOBS_DIR", dir.join(crate::backup::BACKUP_BLOBS_DIR));
+    }
     c.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -251,6 +257,220 @@ pub async fn run_backup_hook(
         Ok(Ok(out)) if out.status.success() => Ok(()),
         Ok(Ok(out)) => Err(format!("exited with {}: {}", out.status, tail(&out.stderr))),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Alerts
+// ---------------------------------------------------------------------------
+
+/// POST a JSON alert to `webhook` (`BAPER_ALERT_WEBHOOK`) with `curl` (shipped in the image;
+/// no HTTP client in the binary). The body carries `event`, `message`, `host`, `time`, and
+/// the same line as `text` (Slack, Mattermost) and `content` (Discord).
+pub async fn send_alert(webhook: &str, event: &str, message: &str) -> Result<(), String> {
+    let url = webhook.trim();
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return Err("alert webhook must be an http(s) URL".into());
+    }
+    let host = std::env::var("HOSTNAME").unwrap_or_default();
+    let line = format!(
+        "[baper-backend{}] {event}: {message}",
+        if host.is_empty() { String::new() } else { format!(" @{host}") }
+    );
+    let body = serde_json::json!({
+        "service": "baper-backend",
+        "event": event,
+        "message": message,
+        "host": host,
+        "time": chrono::Utc::now().to_rfc3339(),
+        "text": line,
+        "content": line,
+    })
+    .to_string();
+    let mut cmd = tokio::process::Command::new("curl");
+    cmd.args(["-fsS", "-m", "20", "-X", "POST", "-H", "Content-Type: application/json", "--data-binary", "@-", url])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = cmd.spawn().map_err(|e| format!("cannot run curl: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        use tokio::io::AsyncWriteExt;
+        stdin.write_all(body.as_bytes()).await.map_err(|e| format!("curl stdin: {e}"))?;
+    }
+    match tokio::time::timeout(Duration::from_secs(30), child.wait_with_output()).await {
+        Err(_) => Err("alert webhook timed out".into()),
+        Ok(Err(e)) => Err(format!("curl failed: {e}")),
+        Ok(Ok(out)) if out.status.success() => Ok(()),
+        Ok(Ok(out)) => Err(format!("curl exited with {}: {}", out.status, tail(&out.stderr))),
+    }
+}
+
+/// [`send_alert`] when a webhook is configured; failures are logged, never returned.
+pub async fn alert_if_configured(webhook: Option<&str>, event: &str, message: &str) {
+    if let Some(url) = webhook {
+        if let Err(e) = send_alert(url, event, message).await {
+            tracing::error!(error = %e, event, "alert webhook failed");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Rollback support: BRAW blobs back to zstd
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct DowngradeReport {
+    pub applied: bool,
+    pub scanned: usize,
+    /// Blobs stored in the `BRAW` raw format (unreadable for servers before protocol 2).
+    pub raw: usize,
+    pub raw_bytes: u64,
+    pub rewritten: usize,
+    pub rewritten_bytes: u64,
+    /// `hash: error` for blobs that could not be read or rewritten.
+    pub failed: Vec<String>,
+}
+
+/// Find `BRAW` blobs and, with `apply`, rewrite each as a plain zstd stream (content
+/// verified against its hash, file replaced atomically) and update its `blobs` row. The
+/// server reads both formats, so this is safe while it runs; it only matters before
+/// rolling back to a binary older than protocol 2, which cannot read `BRAW` files.
+pub fn downgrade_raw_blobs(db: &Db, blobs: &BlobStore, apply: bool) -> AppResult<DowngradeReport> {
+    let mut report = DowngradeReport { applied: apply, ..Default::default() };
+    for hash in blobs.list_hashes()? {
+        report.scanned += 1;
+        let path = blobs.blob_path(&hash)?;
+        let raw = match crate::blobs::blob_file_is_raw(&path) {
+            Ok(r) => r,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue, // GC'd meanwhile
+            Err(e) => {
+                report.failed.push(format!("{hash}: {e}"));
+                continue;
+            }
+        };
+        if !raw {
+            continue;
+        }
+        report.raw += 1;
+        report.raw_bytes += std::fs::metadata(&path).map_or(0, |m| m.len());
+        if !apply {
+            continue;
+        }
+        match blobs.rewrite_raw_as_zstd(&hash) {
+            Ok(Some(size)) => {
+                report.rewritten += 1;
+                report.rewritten_bytes += size;
+                db.with_conn(|c| {
+                    c.execute(
+                        "UPDATE blobs SET stored_size = ?1, compressed = 1 WHERE hash = ?2",
+                        params![size as i64, &hash],
+                    )?;
+                    Ok(())
+                })?;
+            }
+            Ok(None) => {}
+            Err(e) => report.failed.push(format!("{hash}: {e}")),
+        }
+    }
+    Ok(report)
+}
+
+// ---------------------------------------------------------------------------
+// Purge always-excluded paths
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct PurgedVault {
+    pub id: String,
+    pub name: String,
+    pub paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct PurgeReport {
+    pub dry_run: bool,
+    pub vaults_scanned: usize,
+    /// End-to-end encrypted vaults (paths are cipher text and cannot be checked).
+    pub e2ee_skipped: usize,
+    pub tombstoned: usize,
+    /// Vaults with at least one always-excluded live path.
+    pub vaults: Vec<PurgedVault>,
+}
+
+/// Tombstone live files whose path is in the always-excluded set
+/// ([`baper_sync_proto::rules::is_always_excluded`]: `.git/`, `node_modules/`,
+/// `.baper/cache/`, temp files, OS junk…) in non-E2EE vaults, e.g. ones uploaded by old
+/// clients before the server refused them. Each gets a deletion revision and a change row
+/// without a device (visible in the vault's activity and history, restorable from the trash
+/// until GC); clients never sync these paths, so nothing is deleted on any computer.
+pub fn purge_excluded(db: &Db, vault: Option<&str>, dry_run: bool) -> AppResult<PurgeReport> {
+    use baper_sync_proto::rules::is_always_excluded;
+    let mut report = PurgeReport { dry_run, ..Default::default() };
+    db.with_conn(|conn| {
+        let tx = conn.transaction()?;
+        let vaults: Vec<(String, String, bool, i64)> = {
+            let mut s = tx.prepare(
+                "SELECT id, name, e2ee, latest_seq FROM vaults WHERE (?1 IS NULL OR id = ?1) ORDER BY created_at",
+            )?;
+            let rows = s
+                .query_map([vault], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0, r.get(3)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+        if let (Some(id), true) = (vault, vaults.is_empty()) {
+            return Err(AppError::NotFound(format!("vault {id} not found")));
+        }
+        let now = now_ms();
+        for (id, name, e2ee, mut seq) in vaults {
+            report.vaults_scanned += 1;
+            if e2ee {
+                report.e2ee_skipped += 1;
+                continue;
+            }
+            let hits: Vec<(String, i64, String)> = {
+                let mut s = tx.prepare("SELECT path, rev, hash FROM files WHERE vault_id = ?1 AND deleted = 0 ORDER BY path")?;
+                let rows = s
+                    .query_map([&id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?)))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                rows.into_iter().filter(|(p, _, _)| is_always_excluded(p)).collect()
+            };
+            if hits.is_empty() {
+                continue;
+            }
+            if !dry_run {
+                for (path, rev, hash) in &hits {
+                    seq += 1;
+                    let next = rev + 1;
+                    tx.execute(
+                        "UPDATE files SET rev = ?3, hash = '', size = 0, mtime_ms = ?4, deleted = 1, deleted_at = ?4,
+                                          updated_by = NULL, updated_at = ?4
+                         WHERE vault_id = ?1 AND path = ?2",
+                        params![&id, path, next, now],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO changes (vault_id, seq, path, rev, hash, size, mtime_ms, deleted, device_id, created_at)
+                         VALUES (?1, ?2, ?3, ?4, '', 0, ?5, 1, NULL, ?5)",
+                        params![&id, seq, path, next, now],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO revisions (vault_id, path, rev, hash, size, mtime_ms, deleted, device_id, created_at)
+                         VALUES (?1, ?2, ?3, ?4, 0, ?5, 1, NULL, ?5)",
+                        params![&id, path, next, hash, now],
+                    )?;
+                }
+                tx.execute("UPDATE vaults SET latest_seq = ?1, updated_at = ?2 WHERE id = ?3", params![seq, now, &id])?;
+            }
+            report.tombstoned += hits.len();
+            report.vaults.push(PurgedVault { id, name, paths: hits.into_iter().map(|(p, _, _)| p).collect() });
+        }
+        if dry_run {
+            drop(tx);
+        } else {
+            tx.commit()?;
+        }
+        Ok(())
+    })?;
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -326,6 +546,173 @@ mod tests {
         assert_eq!(count(&db, "SELECT COUNT(*) FROM vaults WHERE user_id = ?1", &bob), 2);
 
         assert!(matches!(delete_user(&db, "alice@x.io", true, true), Err(AppError::NotFound(_))));
+    }
+
+    #[test]
+    fn purge_excluded_tombstones_only_hard_excluded_paths_of_plain_vaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("baper.db")).unwrap();
+        let alice = create_user_sync(&db, "alice@x.io", "password-alice", None).unwrap();
+        add_vault(&db, "plain", &alice);
+        add_vault(&db, "secret", &alice);
+        let h = "a".repeat(64);
+        db.with_conn(|c| {
+            c.execute("UPDATE vaults SET e2ee = 1 WHERE id = 'secret'", [])?;
+            for (v, p) in [
+                ("plain", "notes/a.md"),
+                ("plain", ".git/config"),
+                ("plain", ".baper/cache/sync.json"),
+                ("plain", "img/Thumbs.db"),
+                ("plain", ".baper/ai/chats/c.json"),
+                ("secret", ".git/config"),
+            ] {
+                c.execute(
+                    "INSERT INTO files VALUES (?1, ?2, lower(?2), 3, ?3, 5, 0, 0, NULL, NULL, 0, NULL)",
+                    params![v, p, &h],
+                )?;
+            }
+            c.execute("UPDATE vaults SET latest_seq = 10 WHERE id = 'plain'", [])?;
+            Ok(())
+        })
+        .unwrap();
+
+        let dry = purge_excluded(&db, None, true).unwrap();
+        assert_eq!((dry.vaults_scanned, dry.e2ee_skipped, dry.tombstoned), (2, 1, 3));
+        assert_eq!(dry.vaults[0].paths, vec![".baper/cache/sync.json", ".git/config", "img/Thumbs.db"]);
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM files WHERE vault_id = ?1 AND deleted = 1", "plain"), 0);
+
+        assert!(matches!(purge_excluded(&db, Some("nope"), true), Err(AppError::NotFound(_))));
+        let done = purge_excluded(&db, Some("plain"), false).unwrap();
+        assert_eq!(done.tombstoned, 3);
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM files WHERE vault_id = ?1 AND deleted = 1", "plain"), 3);
+        assert_eq!(count(&db, "SELECT latest_seq FROM vaults WHERE id = ?1", "plain"), 13);
+        // Activity (changes without a device) and restorable deletion revisions (rev 4, old hash).
+        assert_eq!(
+            count(
+                &db,
+                "SELECT COUNT(*) FROM changes WHERE vault_id = ?1 AND device_id IS NULL AND deleted = 1 AND rev = 4",
+                "plain"
+            ),
+            3
+        );
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM revisions WHERE deleted = 1 AND hash = ?1", &h), 3);
+        // Untouched: normal and opt-in paths, and the E2EE vault.
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM files WHERE vault_id = ?1 AND deleted = 0", "plain"), 2);
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM files WHERE vault_id = ?1 AND deleted = 0", "secret"), 1);
+        assert_eq!(purge_excluded(&db, None, false).unwrap().tombstoned, 0);
+    }
+
+    #[tokio::test]
+    async fn downgrade_raw_rewrites_braw_blobs_readable_by_old_servers() {
+        use baper_sync_proto::sha256_hex;
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("baper.db")).unwrap();
+        let store = BlobStore::open(&dir.path().join("blobs"), 64 << 20, 3).unwrap();
+        let text = b"compressible line of text\n".repeat(5000);
+        let mut x: u32 = 7;
+        let random: Vec<u8> = (0..200_000)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                (x >> 8) as u8
+            })
+            .collect();
+        let tiny = b"tiny".to_vec();
+        let mut hashes = Vec::new();
+        for data in [&text, &random, &tiny] {
+            let h = sha256_hex(data);
+            let s = store.put_bytes(&h, bytes::Bytes::from(data.clone())).await.unwrap();
+            db.with_conn(|c| {
+                c.execute(
+                    "INSERT INTO blobs (hash, raw_size, stored_size, compressed, created_at) VALUES (?1, ?2, ?3, ?4, 0)",
+                    params![&h, s.raw_size, s.stored_size, s.compressed],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+            hashes.push(h);
+        }
+        let is_raw = |h: &str| crate::blobs::blob_file_is_raw(&store.blob_path(h).unwrap()).unwrap();
+        assert!(!is_raw(&hashes[0]) && is_raw(&hashes[1]) && is_raw(&hashes[2]));
+
+        let dry = downgrade_raw_blobs(&db, &store, false).unwrap();
+        assert_eq!((dry.scanned, dry.raw, dry.rewritten), (3, 2, 0));
+        assert!(is_raw(&hashes[1]), "dry run changed a file");
+
+        let done = downgrade_raw_blobs(&db, &store, true).unwrap();
+        assert_eq!((done.raw, done.rewritten), (2, 2));
+        assert!(done.failed.is_empty(), "{:?}", done.failed);
+        for (h, data) in hashes.iter().zip([&text, &random, &tiny]) {
+            assert!(!is_raw(h));
+            // What a pre-protocol-2 server does: plain zstd decode of the whole file.
+            let file = std::fs::read(store.blob_path(h).unwrap()).unwrap();
+            assert_eq!(&zstd::decode_all(file.as_slice()).unwrap(), data);
+            assert_eq!(&store.get_bytes(h).await.unwrap(), data);
+            let (stored, compressed): (i64, bool) = db
+                .with_conn(|c| {
+                    Ok(c.query_row("SELECT stored_size, compressed FROM blobs WHERE hash = ?1", [h], |r| {
+                        Ok((r.get(0)?, r.get(1)?))
+                    })?)
+                })
+                .unwrap();
+            assert_eq!(stored as usize, file.len());
+            assert!(compressed);
+        }
+        assert_eq!(downgrade_raw_blobs(&db, &store, true).unwrap().raw, 0);
+
+        // A corrupt raw blob is reported, not rewritten.
+        let bad = sha256_hex(b"expected content");
+        let p = store.blob_path(&bad).unwrap();
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, b"BRAWsomething else").unwrap();
+        let rep = downgrade_raw_blobs(&db, &store, true).unwrap();
+        assert_eq!((rep.raw, rep.rewritten, rep.failed.len()), (1, 0, 1));
+        assert!(is_raw(&bad));
+    }
+
+    #[tokio::test]
+    async fn alert_webhook_posts_json_with_curl() {
+        assert!(send_alert("file:///etc/passwd", "x", "y").await.is_err());
+        if std::process::Command::new("curl").arg("--version").output().is_err() {
+            eprintln!("curl not installed; skipping webhook delivery check");
+            return;
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/hook", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let n = sock.read(&mut chunk).await.unwrap();
+                buf.extend_from_slice(&chunk[..n]);
+                let text = String::from_utf8_lossy(&buf);
+                if let Some(i) = text.find("\r\n\r\n") {
+                    let len: usize = text
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse().unwrap())
+                        })
+                        .unwrap_or(0);
+                    if buf.len() >= i + 4 + len {
+                        break;
+                    }
+                }
+                if n == 0 {
+                    break;
+                }
+            }
+            sock.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n").await.unwrap();
+            String::from_utf8(buf).unwrap()
+        });
+        send_alert(&url, "backup_failed", "integrity_check: page 7 is never used").await.unwrap();
+        let request = server.await.unwrap();
+        assert!(request.starts_with("POST /hook"), "{request}");
+        let body: serde_json::Value = serde_json::from_str(request.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(body["event"], "backup_failed");
+        assert!(body["text"].as_str().unwrap().contains("page 7"));
     }
 
     #[test]

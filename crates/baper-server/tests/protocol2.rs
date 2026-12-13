@@ -94,7 +94,14 @@ async fn commit(ctx: &Ctx, vault: &str, ops: Vec<CommitOp>) -> (StatusCode, Valu
 }
 
 fn put(path: &str, base_rev: i64, data: &[u8]) -> CommitOp {
-    CommitOp::Put { path: path.into(), base_rev, hash: sha256_hex(data), size: data.len() as i64, mtime_ms: 1 }
+    CommitOp::Put {
+        path: path.into(),
+        base_rev,
+        hash: sha256_hex(data),
+        size: data.len() as i64,
+        mtime_ms: 1,
+        meta: None,
+    }
 }
 
 fn rename(from: &str, from_rev: i64, to: &str, to_rev: i64, data: &[u8]) -> CommitOp {
@@ -106,6 +113,7 @@ fn rename(from: &str, from_rev: i64, to: &str, to_rev: i64, data: &[u8]) -> Comm
         hash: sha256_hex(data),
         size: data.len() as i64,
         mtime_ms: 1,
+        meta: None,
     }
 }
 

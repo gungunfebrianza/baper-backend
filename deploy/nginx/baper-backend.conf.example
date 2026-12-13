@@ -1,0 +1,66 @@
+# Host nginx in front of the baper-backend container (deploy/vps-nginx.compose.yml publishes it
+# on 127.0.0.1:4100 only). Install as /etc/nginx/sites-available/baper-backend, link it into
+# sites-enabled, replace sync.example.com, get a certificate (certbot --nginx -d sync.example.com),
+# then `nginx -t && systemctl reload nginx`.
+
+# WebSocket upgrade only when the client asks for it.
+map $http_upgrade $baper_connection_upgrade {
+    default upgrade;
+    ''      close;
+}
+
+server {
+    listen 80;
+    listen [::]:80;
+    server_name sync.example.com;
+    # certbot answers ACME challenges here; everything else goes to HTTPS.
+    location /.well-known/acme-challenge/ { root /var/www/html; }
+    location / { return 301 https://$host$request_uri; }
+}
+
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    http2 on;
+    server_name sync.example.com;
+
+    ssl_certificate     /etc/letsencrypt/live/sync.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/sync.example.com/privkey.pem;
+    include /etc/letsencrypt/options-ssl-nginx.conf;
+
+    # Largest blob (BAPER_MAX_BLOB_BYTES, 100 MiB) plus headroom; resumable uploads send
+    # smaller chunks, the single-request upload path sends a whole file.
+    client_max_body_size 110m;
+
+    # Rate limits and sign-in lockouts key on the client address: overwrite, never append,
+    # the forwarded header so a client cannot pick its own.
+    proxy_set_header Host              $host;
+    proxy_set_header X-Forwarded-For   $remote_addr;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_http_version 1.1;
+
+    # Live change notifications.
+    location = /v1/ws {
+        proxy_pass http://127.0.0.1:4100;
+        proxy_set_header Upgrade    $http_upgrade;
+        proxy_set_header Connection $baper_connection_upgrade;
+        proxy_set_header Host            $host;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        # The server pings; idle connections must outlive the ping interval.
+        proxy_read_timeout 1h;
+        proxy_send_timeout 1h;
+    }
+
+    # Metrics stay internal (scrape 127.0.0.1:4100/metrics on the host instead).
+    location = /metrics { return 404; }
+
+    location / {
+        proxy_pass http://127.0.0.1:4100;
+        proxy_set_header Connection "";
+        # Stream uploads and downloads instead of spooling 100 MB files to disk.
+        proxy_request_buffering off;
+        proxy_buffering off;
+        proxy_read_timeout 300s;
+        proxy_send_timeout 300s;
+    }
+}

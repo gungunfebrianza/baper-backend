@@ -22,6 +22,12 @@ services:
       BAPER_BACKUP_COMMAND: "${BAPER_BACKUP_COMMAND:-}"
       # Enables GET /metrics (Prometheus) for requests with "Authorization: Bearer <token>".
       BAPER_METRICS_TOKEN: "${BAPER_METRICS_TOKEN:-}"
+      # Account security (see deploy/README.md): /metrics CIDR allow-list for direct requests,
+      # CORS browser origins (none by default), email via a command reading the message on stdin.
+      BAPER_METRICS_ALLOW: "${BAPER_METRICS_ALLOW:-}"
+      BAPER_CORS_ORIGINS: "${BAPER_CORS_ORIGINS:-}"
+      BAPER_MAIL_COMMAND: "${BAPER_MAIL_COMMAND:-}"
+      BAPER_MAIL_FROM: "${BAPER_MAIL_FROM:-}"
       BAPER_MAX_BLOCKING_THREADS: "16"
       # Belt-and-braces: the binary uses mimalloc, this caps glibc arenas otherwise.
       MALLOC_ARENA_MAX: "2"

@@ -1,0 +1,58 @@
+# Staging next to production on the same VPS: its own project, port, data volume and backups.
+#
+#   cd /opt/baper
+#   BAPER_IMAGE=ghcr.io/<owner>/baper-backend:sha-<commit> \
+#     docker compose -f staging.compose.yml up -d
+#   curl -fsS http://127.0.0.1:4101/healthz
+#
+# or through deploy.sh (same backup / health check / rollback logic as production):
+#   src/deploy/deploy.sh --compose-file staging.compose.yml --env-file .env.staging \
+#     --health-url http://127.0.0.1:4101/healthz --image ghcr.io/<owner>/baper-backend:sha-<commit>
+#
+# Point a test client (or ui/scripts/sync-e2e.mjs in the Baper repo) at it through an SSH tunnel
+# (ssh -L 4101:127.0.0.1:4101 vps) or a separate nginx server block. Never reuse production data:
+# the volume below is separate. Copy a production backup in only with restore-drill --into.
+name: baper-staging
+
+services:
+  baper-backend:
+    image: ${BAPER_IMAGE:-baper-backend:local}
+    build:
+      context: ./src
+      dockerfile: deploy/Dockerfile
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:4101:4100"
+    environment:
+      BAPER_BIND: "0.0.0.0:4100"
+      BAPER_DATA_DIR: "/var/lib/baper-backend"
+      BAPER_LOG_JSON: "true"
+      BAPER_AUTO_BACKUP_HOURS: "24"
+      BAPER_BACKUP_DIR: "/backups"
+      BAPER_BACKUP_KEEP: "3"
+      BAPER_ALERT_WEBHOOK: "${BAPER_ALERT_WEBHOOK:-}"
+      BAPER_MAX_BLOCKING_THREADS: "8"
+      MALLOC_ARENA_MAX: "2"
+    volumes:
+      - staging_data:/var/lib/baper-backend
+      # sudo mkdir -p /opt/baper/staging-backups && sudo chown 999 /opt/baper/staging-backups
+      - /opt/baper/staging-backups:/backups
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:4100/healthz || exit 1"]
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
+    # Leaves room for production on a small VPS.
+    mem_limit: 256m
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  # -> docker volume "baper-staging_staging_data"
+  staging_data:

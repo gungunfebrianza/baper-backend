@@ -55,12 +55,26 @@ baper-backend --config /etc/baper-backend/config.toml user list
 # Delete an account (dry run without --yes). Refuses if the user is the sole owner of a vault
 # unless --purge-vaults; co-owned vaults are transferred to the other owner.
 baper-backend --config /etc/baper-backend/config.toml user delete you@example.com --yes [--purge-vaults]
+# Forgotten password without email: print a one-time reset token (30 min) the user enters
+# in the app ("Forgot password"); confirming it signs out all of the user's devices.
+baper-backend --config /etc/baper-backend/config.toml user reset-password you@example.com
+# Lost authenticator and recovery codes: turn two-factor authentication off.
+baper-backend --config /etc/baper-backend/config.toml user disable2fa you@example.com
 
 # Maintenance (safe to run via cron while server is live)
 baper-backend --config /etc/baper-backend/config.toml gc --dry-run
 baper-backend --config /etc/baper-backend/config.toml gc
-baper-backend --config /etc/baper-backend/config.toml backup --out /var/backups/baper [--keep 7]
+baper-backend --config /etc/baper-backend/config.toml backup --out /var/backups/baper [--keep 7] [--dry-run] [--no-blobs] [--hook]
+# Prove a backup restores: integrity_check, foreign keys, every referenced blob present (and intact)
+baper-backend restore-drill --from /var/backups/baper --verify-blobs [--into /new/data-dir]
+# Before rolling back to a binary older than sync protocol 2: rewrite BRAW blobs as zstd
+baper-backend --config /etc/baper-backend/config.toml blobs downgrade-raw --dry-run|--apply
+# Tombstone .git/, node_modules/, .baper/cache/, temp/junk files old clients uploaded (non-E2EE vaults)
+baper-backend --config /etc/baper-backend/config.toml purge-excluded [--vault <id>] [--dry-run]
 ```
+
+Operations (deploying prebuilt images, rollback, offsite backups, restore drills, monitoring,
+SSH hardening): [`deploy/RUNBOOK.md`](deploy/RUNBOOK.md).
 
 ## Environment Variables
 
@@ -77,10 +91,15 @@ Every setting can be given in the TOML file (see `config.example.toml`); these e
 | `BAPER_AUTO_BACKUP_HOURS` | `0` | Background online backup interval (0 = off) |
 | `BAPER_BACKUP_DIR` | `<data_dir>/backups` | Backup output dir; use a different disk/volume |
 | `BAPER_BACKUP_KEEP` | `7` | Keep only the newest N automatic backups (0 = all) |
+| `BAPER_BACKUP_BLOBS` | `true` | Copy new blob files into `<backup dir>/blobs/` with each backup (incremental, content-addressed) |
+| `BAPER_ALERT_WEBHOOK` | – | URL that gets a JSON POST (`event`, `message`, `text`) when a backup, its integrity check or a restore drill fails |
 | `BAPER_BACKUP_COMMAND` | – | Shell command run after each automatic backup (e.g. offsite upload); gets the `.db` and manifest paths as `$1`/`$2` (appended if not referenced) and in `BAPER_BACKUP_FILE`/`BAPER_BACKUP_MANIFEST`. Failures are logged, never fatal; 6 h timeout |
-| `BAPER_METRICS_TOKEN` | – | Enables `GET /metrics` (Prometheus text) for `Authorization: Bearer <token>`; 404 when unset |
+| `BAPER_METRICS_TOKEN` | – | `GET /metrics` (Prometheus text) for `Authorization: Bearer <token>` from anywhere |
+| `BAPER_METRICS_ALLOW` | – | Comma-separated CIDRs/IPs whose direct (non-proxied) requests may read `/metrics` without the token; loopback is always allowed. See [Metrics](#metrics) |
 | `BAPER_MAX_BLOCKING_THREADS` | `16` | Tokio blocking-pool cap (SQLite, Argon2, zstd) |
-| `BAPER_CORS_ORIGINS` | `*` | Allowed CORS origins |
+| `BAPER_CORS_ORIGINS` | – (none) | Comma-separated browser origins allowed by CORS (`*` = any). The desktop app needs none |
+| `BAPER_MAIL_COMMAND` | – | Command (`/bin/sh -c`) that delivers one email; the RFC 5322 message is on stdin, the recipient also in `$BAPER_MAIL_TO`. E.g. `sendmail -t` or `msmtp -t`. Enables password-reset emails and new-device notifications |
+| `BAPER_MAIL_FROM` | `Baper <baper@localhost>` | `From:` header of those emails |
 | `BAPER_LOG_JSON` | `false` | JSON logs |
 | `MALLOC_ARENA_MAX` | – | Set to `2` in Docker; only matters if built without the default `mimalloc` feature |
 
@@ -95,14 +114,59 @@ Every setting can be given in the TOML file (see `config.example.toml`); these e
   50 per email from all IPs lock the email everywhere except for (email, IP) pairs that signed in
   successfully before. Lockouts start at 5 min and double up to 1 h; a success resets the pair.
   All thresholds are `login_*` settings in the TOML config.
+- A locked sign-in answers `429 {"error": "...", "code": "login_locked", "retry_after": <secs>}`
+  plus `Retry-After`. Wrong two-factor codes count as failures; `totp_required` (correct password,
+  no code sent) does not. `POST /v1/auth/password-reset/confirm` counts wrong tokens the same way.
+- `POST /v1/auth/password-reset/request` allows 3 requests per (email, IP), 10 per IP and 5 per
+  email within 15 min (`429 rate_limited` beyond that), whether or not the account exists.
+
+## Account Security
+
+- **Two-factor authentication (TOTP, RFC 6238)**: `POST /v1/auth/2fa/setup` returns a secret and an
+  `otpauth://` URL for authenticator apps; `POST /v1/auth/2fa/enable {"code"}` confirms it and
+  returns 10 single-use recovery codes (stored hashed); `POST /v1/auth/2fa/disable
+  {"password","code"}` turns it off. Sign-in then needs `"totp"` (a code or a recovery code) in the
+  login body, else `401 {"code":"totp_required"}`; a wrong one gives `{"code":"totp_invalid"}`.
+  The TOTP secret is stored in the database unencrypted (never logged): protect backups.
+- **Password reset**: `POST /v1/auth/password-reset/request {"email"}` always answers `202`. With
+  `BAPER_MAIL_COMMAND` set it emails a one-time code (30 min); without it nothing is sent and the
+  admin uses `user reset-password`. `POST /v1/auth/password-reset/confirm
+  {"email","token","new_password"}` sets the password and revokes every session. 2FA stays on.
+- **Security log**: `GET /v1/auth/security-events?limit=50` lists sign-ins (`login`,
+  `login_new_device`), `password_changed`, `password_reset`, `totp_enabled`, `totp_disabled`,
+  `device_revoked` and `login_locked` with device name, IP and time (newest 500 kept per user).
+  Each event is also pushed to the user's devices over WebSocket as
+  `{"type":"security_event","kind",...}`; a sign-in from a new device name is emailed when mail
+  is configured.
+- **Devices**: `PATCH /v1/auth/devices/{id} {"name"}` renames one of your devices (1–64 chars).
+  `GET /v1/auth/me` returns the account, current device and `totp_enabled`.
+- **Client metadata**: commit `put` / `rename` ops accept `"meta"` (opaque string, max 512 bytes),
+  stored per revision and returned on manifest, changes and history entries (healthz feature
+  `client_meta`).
+
+Mail through an SMTP relay, e.g. with `msmtp` installed in the image or on the host:
+
+```bash
+BAPER_MAIL_COMMAND='msmtp -t --host=smtp.example.com --port=465 --tls=on --tls-starttls=off --auth=on --user=baper@example.com --passwordeval="cat /run/secrets/smtp"'
+BAPER_MAIL_FROM='Baper <baper@example.com>'
+```
 
 ## Metrics
 
-With `BAPER_METRICS_TOKEN` set, `GET /metrics` exposes `baper_http_requests_total{method,status}`
-(status class), `baper_http_rate_limited_total`, `baper_http_request_bytes_total`,
-`baper_http_response_bytes_total`, `baper_login_failures_total`, `baper_login_lockouts_total`,
-`baper_login_blocked_total`, `baper_ws_connections`, `baper_uptime_seconds`, `baper_build_info` and
-(Linux) `process_resident_memory_bytes`.
+`GET /metrics` is served to requests with `Authorization: Bearer $BAPER_METRICS_TOKEN`, and to
+direct requests from loopback or from a `BAPER_METRICS_ALLOW` CIDR (e.g. `172.16.0.0/12` for a
+Prometheus container on the Docker network). Requests relayed by a reverse proxy carry
+`X-Forwarded-For` and always need the token, so a proxy on the same host does not expose metrics.
+Everything else gets `404` (no token configured) or `401`.
+
+It exposes `baper_http_requests_total{method,status}` (status class), `baper_http_rate_limited_total`,
+`baper_http_request_bytes_total`, `baper_http_response_bytes_total`,
+`baper_login_failures_total{reason}` (`password`, `totp`, `invite`, `reset_token`, `other`),
+`baper_login_lockouts_total`, `baper_login_blocked_total` / `baper_login_locked_total` (attempts
+answered with `login_locked`), `baper_login_email_global_limited_total` (attempts refused by the
+all-IP email lock), `baper_backup_last_status` (1/0, after the first backup) and
+`baper_backup_last_success_timestamp`, `baper_ws_connections`, `baper_uptime_seconds`,
+`baper_build_info` and (Linux) `process_resident_memory_bytes`.
 
 ```bash
 curl -H "Authorization: Bearer $BAPER_METRICS_TOKEN" https://sync.yourdomain.com/metrics

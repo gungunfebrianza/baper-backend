@@ -16,6 +16,8 @@ pub struct AppState {
     /// Failed sign-in limiter for `/v1/auth/login`, `/register`, `/password`.
     pub login_guard: LoginGuard,
     pub metrics: Arc<Metrics>,
+    /// Limits password-reset requests per (email, ip), ip and email.
+    pub reset_guard: LoginGuard,
 }
 
 impl AppState {
@@ -31,6 +33,7 @@ impl AppState {
             ws: WsHub::default(),
             login_guard,
             metrics: Arc::new(Metrics::default()),
+            reset_guard: crate::rate_limit::password_reset_guard(),
         })
     }
 }

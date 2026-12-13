@@ -1,0 +1,4 @@
+# Shell scripts run on Linux hosts: keep LF even in Windows checkouts (core.autocrlf).
+*.sh text eol=lf
+# Shared test fixture: byte-identical with the Baper desktop repo's copy.
+crates/baper-sync-proto/fixtures/*.json text eol=lf

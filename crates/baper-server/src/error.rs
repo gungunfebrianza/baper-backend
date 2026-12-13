@@ -28,6 +28,11 @@ pub enum AppError {
     /// 429 with an explicit `Retry-After` (seconds, at least 1).
     #[error("{message}")]
     RateLimited { message: String, retry_after_secs: u64 },
+    /// Any status with a specific machine-readable `code` (e.g. `totp_required`,
+    /// `login_locked`). With `retry_after_secs` the body gains `retry_after` and the
+    /// response a `Retry-After` header.
+    #[error("{message}")]
+    Coded { status: StatusCode, code: &'static str, message: String, retry_after_secs: Option<u64> },
     #[error("internal server error: {0}")]
     Internal(String),
 }
@@ -35,6 +40,18 @@ pub enum AppError {
 impl AppError {
     pub fn internal(e: impl std::fmt::Display) -> Self {
         Self::Internal(e.to_string())
+    }
+
+    pub fn coded(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
+        Self::Coded { status, code, message: message.into(), retry_after_secs: None }
+    }
+
+    /// Machine-readable code of a [`AppError::Coded`] error.
+    pub fn code(&self) -> Option<&'static str> {
+        match self {
+            Self::Coded { code, .. } => Some(code),
+            _ => None,
+        }
     }
 }
 
@@ -87,6 +104,17 @@ impl IntoResponse for AppError {
             }
             Self::TooManyRequests => rate_limited_response("too many requests; retry shortly".into(), 1),
             Self::RateLimited { message, retry_after_secs } => rate_limited_response(message, retry_after_secs),
+            Self::Coded { status, code, message, retry_after_secs } => {
+                let mut body = serde_json::json!({ "error": message, "code": code });
+                if let Some(secs) = retry_after_secs {
+                    body["retry_after"] = secs.max(1).into();
+                }
+                let mut resp = (status, Json(body)).into_response();
+                if let Some(secs) = retry_after_secs {
+                    resp.headers_mut().insert(RETRY_AFTER, HeaderValue::from(secs.max(1)));
+                }
+                resp
+            }
             Self::Internal(msg) => {
                 tracing::error!(error = %msg, "request failed with internal error");
                 (
@@ -124,5 +152,9 @@ mod tests {
 
         let r = AppError::RateLimited { message: "slow down".into(), retry_after_secs: 42 }.into_response();
         assert_eq!(r.headers()[RETRY_AFTER], "42");
+
+        let r = crate::rate_limit::login_locked_error(std::time::Duration::from_secs(7)).into_response();
+        assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(r.headers()[RETRY_AFTER], "7");
     }
 }

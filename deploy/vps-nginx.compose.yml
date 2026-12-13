@@ -1,0 +1,68 @@
+# Production stack on a VPS whose host nginx terminates TLS (see nginx/baper-backend.conf.example).
+#
+# Install as /opt/baper/docker-compose.yml with the server source (git archive) in /opt/baper/src.
+# The project name is pinned to "baper", so the data volume is `baper_baper_data` whatever the
+# folder is called. Compare with the running file before replacing it:
+#   diff /opt/baper/docker-compose.yml src/deploy/vps-nginx.compose.yml
+#
+# Image: `BAPER_IMAGE` (set in /opt/baper/.env by deploy.sh), e.g. a release from GHCR
+#   BAPER_IMAGE=ghcr.io/<owner>/baper-backend:sha-<commit>
+# Without it, `docker compose build` builds ./src and tags the result baper-backend:local
+# (slow on a 1 vCPU VPS: ~15 min). deploy.sh does either; see RUNBOOK.md.
+name: baper
+
+services:
+  baper-backend:
+    image: ${BAPER_IMAGE:-baper-backend:local}
+    build:
+      context: ./src
+      dockerfile: deploy/Dockerfile
+    restart: unless-stopped
+    # Only the host nginx reaches the server.
+    ports:
+      - "127.0.0.1:4100:4100"
+    environment:
+      BAPER_BIND: "0.0.0.0:4100"
+      BAPER_DATA_DIR: "/var/lib/baper-backend"
+      BAPER_LOG_JSON: "true"
+      BAPER_MAX_BLOB_BYTES: "${BAPER_MAX_BLOB_BYTES:-104857600}"
+      BAPER_RETENTION_DAYS: "${BAPER_RETENTION_DAYS:-30}"
+      # Daily online backup (integrity-checked, blobs copied incrementally) to the host folder.
+      BAPER_AUTO_BACKUP_HOURS: "${BAPER_AUTO_BACKUP_HOURS:-24}"
+      BAPER_BACKUP_DIR: "/backups"
+      BAPER_BACKUP_KEEP: "7"
+      # Optional offsite hook run after each scheduled backup (prefer the host cron of
+      # deploy/offsite-backup.sh: the image ships no rclone/restic).
+      BAPER_BACKUP_COMMAND: "${BAPER_BACKUP_COMMAND:-}"
+      # JSON POST when a backup / integrity check fails (Slack/Discord/ntfy-compatible text).
+      BAPER_ALERT_WEBHOOK: "${BAPER_ALERT_WEBHOOK:-}"
+      BAPER_METRICS_TOKEN: "${BAPER_METRICS_TOKEN:-}"
+      BAPER_MAX_BLOCKING_THREADS: "16"
+      MALLOC_ARENA_MAX: "2"
+    volumes:
+      - baper_data:/var/lib/baper-backend
+      # Must be writable by the container user (uid 999): sudo chown 999 /opt/baper/backups
+      - /opt/baper/backups:/backups
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:4100/healthz || exit 1"]
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
+    mem_limit: 512m
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+
+volumes:
+  # -> docker volume "baper_baper_data" (project "baper"); holds baper.db and blobs/.
+  baper_data:
