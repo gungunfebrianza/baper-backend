@@ -176,6 +176,36 @@ BAPER_MAIL_COMMAND='msmtp -t --host=smtp.example.com --port=465 --tls=on --tls-s
 BAPER_MAIL_FROM='Baper <baper@example.com>'
 ```
 
+## Chunked Uploads (healthz feature `chunked_blobs`)
+
+Clients may upload only the changed parts of a large file. The client splits the file into
+chunks (the server never chunks), uploads the chunks the vault lacks as ordinary blobs
+(`POST /v1/vaults/{id}/blobs/missing`, `PUT /v1/vaults/{id}/blobs/{hash}`), then asks the
+server to compose them. Commits keep referencing the whole-file SHA-256, so history, restore,
+trash, quota, GC and `GET /v1/vaults/{id}/blobs/{hash}` work as for any other blob.
+
+- `POST /v1/vaults/{id}/blobs/compose` `{"hash", "size", "chunks": [{"hash", "size"}, ...]}`
+  (editor role) streams the chunks, in order, into the blob store, checks that the chunk sizes
+  add up to `size` and that the SHA-256 of the result is `hash`, and makes `hash` visible to
+  the vault. Answers like a blob upload: `{"hash", "raw_size", "stored_size", "deduplicated"}`;
+  `deduplicated: true` when `hash` was already visible (the chunks are then not needed).
+  - `409 {"error", "code": "missing_chunks", "missing": [hash, ...]}`: these chunks (distinct,
+    in request order) are not visible to the vault; upload them and retry.
+  - `400 bad_request`: invalid hash, empty chunk list, more than 4096 chunks, a chunk over
+    8 MiB, sizes that do not add up (or a chunk whose stored length differs from its declared
+    size), or a SHA-256 mismatch. `413 payload_too_large`: `size` over `BAPER_MAX_BLOB_BYTES`.
+- `GET /v1/vaults/{id}/blobs/{hash}/chunks` (viewer role) returns `{"hash", "size", "chunks":
+  [{"hash", "size"}, ...]}`, the chunks this vault composed `hash` from, so a client can fetch
+  only the chunks it lacks (by hash, with the normal blob GET). `404 not_found` when the blob
+  is not visible to the vault or was not composed in it.
+
+Storage: the composed file is stored whole like any upload, and its chunks are kept too
+(both take disk space). Recipes are per vault (`blob_chunks` table). GC keeps a recipe's
+chunks stored and visible while the vault references the composed blob (live file, kept
+revision or snapshot) and drops the recipe once the vault no longer sees that blob; the GC
+report counts these in `pruned_recipes`. Quota counts committed file sizes only: a composed
+file counts once when committed, and chunk blobs (never committed) do not count.
+
 ## Metrics
 
 `GET /metrics` is served to requests with `Authorization: Bearer $BAPER_METRICS_TOKEN`, and to

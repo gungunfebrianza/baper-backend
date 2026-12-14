@@ -111,6 +111,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/vaults/{id}/manifest", get(routes::sync::get_manifest))
         .route("/v1/vaults/{id}/changes", get(routes::changes::list_changes))
         .route("/v1/vaults/{id}/blobs/missing", post(routes::blobs::check_missing_blobs))
+        .route("/v1/vaults/{id}/blobs/compose", post(routes::chunked::compose_blob))
+        .route("/v1/vaults/{id}/blobs/{hash}/chunks", get(routes::chunked::blob_chunks))
         .route("/v1/vaults/{id}/commit", post(routes::sync::commit_changes))
         .route("/v1/vaults/{id}/history", get(routes::history::list_history))
         .route("/v1/vaults/{id}/trash", get(routes::history::list_trash))
@@ -231,6 +233,7 @@ mod tests {
             "password_reset",
             "security_events",
             "client_meta",
+            "chunked_blobs",
         ] {
             assert!(health.features.iter().any(|x| x == f), "missing feature {f}");
         }

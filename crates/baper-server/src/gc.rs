@@ -23,6 +23,8 @@ pub struct GcReport {
     pub freed_tmp_bytes: u64,
     /// Vaults whose `live_bytes` / `live_files` counters had drifted and were repaired.
     pub recounted_vaults: usize,
+    /// Chunk recipes (`blob_chunks`) dropped because their vault no longer sees the blob.
+    pub pruned_recipes: usize,
 }
 
 /// Orphan blobs deleted per writer-lock acquisition (keeps commit latency flat).
@@ -32,11 +34,22 @@ const BLOB_GRACE_MS: i64 = 3600 * 1000;
 /// `.tmp/` files untouched this long are leftovers (active uploads write continuously).
 pub const TMP_GRACE: std::time::Duration = std::time::Duration::from_secs(3600);
 
-/// Blob not referenced by any file, kept revision or snapshot (`?1` = hash). Uses the
-/// `files(hash)`, `revisions(hash)` and `vault_snapshots(blob_hash)` indexes.
+/// Blob not referenced by any file, kept revision or snapshot, nor a chunk of a live recipe
+/// (`?1` = hash). Uses the `files(hash)`, `revisions(hash)`, `vault_snapshots(blob_hash)`
+/// and `blob_chunks(chunk_hash)` indexes.
 const UNREFERENCED: &str = "NOT EXISTS (SELECT 1 FROM files f WHERE f.hash = ?1)
      AND NOT EXISTS (SELECT 1 FROM revisions r WHERE r.hash = ?1)
-     AND NOT EXISTS (SELECT 1 FROM vault_snapshots s WHERE s.blob_hash = ?1)";
+     AND NOT EXISTS (SELECT 1 FROM vault_snapshots s WHERE s.blob_hash = ?1)
+     AND NOT EXISTS (SELECT 1 FROM blob_chunks bc WHERE bc.chunk_hash = ?1
+       AND (EXISTS (SELECT 1 FROM files f WHERE f.vault_id = bc.vault_id AND f.hash = bc.hash)
+         OR EXISTS (SELECT 1 FROM revisions r WHERE r.vault_id = bc.vault_id AND r.hash = bc.hash)
+         OR EXISTS (SELECT 1 FROM vault_snapshots s WHERE s.vault_id = bc.vault_id AND s.blob_hash = bc.hash)))";
+
+/// `blob_chunks bc` rows whose composed blob is still referenced by the recipe's vault (a
+/// live file, kept revision or snapshot): their chunks stay stored and visible.
+const LIVE_RECIPE: &str = "(EXISTS (SELECT 1 FROM files f WHERE f.vault_id = bc.vault_id AND f.hash = bc.hash)
+      OR EXISTS (SELECT 1 FROM revisions r WHERE r.vault_id = bc.vault_id AND r.hash = bc.hash)
+      OR EXISTS (SELECT 1 FROM vault_snapshots s WHERE s.vault_id = bc.vault_id AND s.blob_hash = bc.hash))";
 
 fn is_unreferenced(conn: &rusqlite::Connection, hash: &str) -> AppResult<bool> {
     Ok(conn.query_row(&format!("SELECT {UNREFERENCED}"), [hash], |r| r.get(0))?)
@@ -99,12 +112,18 @@ pub fn run_gc(db: &Db, blobs: &BlobStore, retention_days: u64, dry_run: bool) ->
              WHERE c2.vault_id = changes.vault_id AND c2.path = changes.path AND c2.seq > changes.seq
            )";
     // 3. Vault visibility of blobs the vault itself no longer references (after the grace
-    //    window). Storage stays while any other vault references it.
-    let vis_where = "vault_blobs.created_at < ?1
+    //    window). Storage stays while any other vault references it. Chunks of a live
+    //    recipe stay visible, so clients can download them by hash.
+    let vis_where = format!(
+        "vault_blobs.created_at < ?1
            AND NOT EXISTS (SELECT 1 FROM files f WHERE f.vault_id = vault_blobs.vault_id AND f.hash = vault_blobs.hash)
            AND NOT EXISTS (SELECT 1 FROM revisions r WHERE r.vault_id = vault_blobs.vault_id AND r.hash = vault_blobs.hash)
            AND NOT EXISTS (SELECT 1 FROM vault_snapshots s
-                           WHERE s.vault_id = vault_blobs.vault_id AND s.blob_hash = vault_blobs.hash)";
+                           WHERE s.vault_id = vault_blobs.vault_id AND s.blob_hash = vault_blobs.hash)
+           AND NOT EXISTS (SELECT 1 FROM blob_chunks bc
+                           WHERE bc.vault_id = vault_blobs.vault_id AND bc.chunk_hash = vault_blobs.hash
+                             AND {LIVE_RECIPE})"
+    );
     let drift_where =
         "live_bytes != (SELECT COALESCE(SUM(size), 0) FROM files f WHERE f.vault_id = vaults.id AND f.deleted = 0)
             OR live_files != (SELECT COUNT(*) FROM files f WHERE f.vault_id = vaults.id AND f.deleted = 0)";
@@ -118,6 +137,16 @@ pub fn run_gc(db: &Db, blobs: &BlobStore, retention_days: u64, dry_run: bool) ->
                 count(c, &format!("SELECT COUNT(*) FROM changes WHERE {changes_where}"), [cutoff])?;
             report.pruned_visibility =
                 count(c, &format!("SELECT COUNT(*) FROM vault_blobs WHERE {vis_where}"), [vis_cutoff])?;
+            // Recipes whose blob the vault would no longer see.
+            report.pruned_recipes = count(
+                c,
+                &format!(
+                    "SELECT COUNT(*) FROM (SELECT DISTINCT bc.vault_id, bc.hash FROM blob_chunks bc
+                     WHERE NOT EXISTS (SELECT 1 FROM vault_blobs WHERE vault_blobs.vault_id = bc.vault_id
+                                       AND vault_blobs.hash = bc.hash AND NOT ({vis_where})))"
+                ),
+                [vis_cutoff],
+            )?;
             report.recounted_vaults = count(c, &format!("SELECT COUNT(*) FROM vaults WHERE {drift_where}"), [])?;
             let mut s = c.prepare("SELECT id FROM uploads WHERE updated_at < ?1")?;
             let ids = s.query_map([upload_cutoff], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
@@ -216,6 +245,23 @@ pub fn run_gc(db: &Db, blobs: &BlobStore, retention_days: u64, dry_run: bool) ->
         if !full_page {
             break;
         }
+    }
+
+    // Recipes of blobs their vault can no longer see (visibility pruned or blob collected).
+    if !dry_run {
+        report.pruned_recipes = db.with_conn(|conn| {
+            let before: i64 =
+                conn.query_row("SELECT COUNT(*) FROM (SELECT DISTINCT vault_id, hash FROM blob_chunks)", [], |r| r.get(0))?;
+            conn.execute(
+                "DELETE FROM blob_chunks WHERE NOT EXISTS (
+                     SELECT 1 FROM vault_blobs vb WHERE vb.vault_id = blob_chunks.vault_id AND vb.hash = blob_chunks.hash
+                 )",
+                [],
+            )?;
+            let after: i64 =
+                conn.query_row("SELECT COUNT(*) FROM (SELECT DISTINCT vault_id, hash FROM blob_chunks)", [], |r| r.get(0))?;
+            Ok((before - after) as usize)
+        })?;
     }
 
     // --- Phase 3: stray disk files without a row, one shard at a time -----------------------
