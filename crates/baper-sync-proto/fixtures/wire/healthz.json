@@ -14,7 +14,8 @@
     "password_reset",
     "security_events",
     "client_meta",
-    "sync_rules"
+    "sync_rules",
+    "chunked_blobs"
   ],
   "max_blob_bytes": 104857600,
   "protocol": 2,

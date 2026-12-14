@@ -10,6 +10,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ("002_platform", include_str!("../migrations/002_platform.sql")),
     ("003_vault_blobs_uploads", include_str!("../migrations/003_vault_blobs_uploads.sql")),
     ("004_account_security", include_str!("../migrations/004_account_security.sql")),
+    ("005_blob_chunks", include_str!("../migrations/005_blob_chunks.sql")),
 ];
 
 /// SQLite WAL database handle with 1 dedicated writer connection and a pool of

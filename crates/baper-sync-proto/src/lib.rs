@@ -58,6 +58,9 @@ pub const SERVER_FEATURES: &[&str] = &[
     "client_meta",
     // `GET /v1/sync-rules` serves the hard-excluded path set (`rules::SyncRulesDocument`).
     "sync_rules",
+    // `POST /v1/vaults/{id}/blobs/compose` builds a blob from uploaded chunks and
+    // `GET /v1/vaults/{id}/blobs/{hash}/chunks` lists the chunks a blob was composed from.
+    "chunked_blobs",
 ];
 
 /// Largest accepted `meta` string on a commit `put` op (bytes).
@@ -238,6 +241,45 @@ pub struct BlobUploadResponse {
     pub raw_size: i64,
     pub stored_size: i64,
     pub deduplicated: bool,
+}
+
+/// Most chunks one `POST /v1/vaults/{id}/blobs/compose` may name.
+pub const MAX_COMPOSE_CHUNKS: usize = 4096;
+/// Largest single chunk accepted by `POST /v1/vaults/{id}/blobs/compose` (8 MiB).
+pub const MAX_CHUNK_BYTES: i64 = 8 * 1024 * 1024;
+
+/// One chunk of a composed blob: the chunk's own blob hash and its length in bytes.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChunkRef {
+    pub hash: String,
+    pub size: i64,
+}
+
+/// `POST /v1/vaults/{id}/blobs/compose` body: store blob `hash` (`size` bytes) as the
+/// concatenation of `chunks`, in order. Every chunk must already be visible to the vault.
+/// Answered with [`BlobUploadResponse`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ComposeBlobRequest {
+    pub hash: String,
+    pub size: i64,
+    pub chunks: Vec<ChunkRef>,
+}
+
+/// `GET /v1/vaults/{id}/blobs/{hash}/chunks` response: the chunks a composed blob was built from.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BlobChunksResponse {
+    pub hash: String,
+    pub size: i64,
+    pub chunks: Vec<ChunkRef>,
+}
+
+/// 409 `missing_chunks` body of `POST /v1/vaults/{id}/blobs/compose`: the chunk hashes the
+/// vault cannot use yet (upload them, then retry).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MissingChunksBody {
+    pub error: String,
+    pub code: String,
+    pub missing: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

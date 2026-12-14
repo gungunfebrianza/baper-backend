@@ -209,6 +209,31 @@ async fn server_responses_match_wire_fixtures() {
     let (_, history) = send(&app, Method::GET, &format!("/v1/vaults/{v}/history"), t, None).await;
     out.push(("history", history));
 
+    // Chunked uploads: compose two uploaded blobs, list the recipe, and the missing-chunks error.
+    let whole = [&a[..], &b].concat();
+    let compose_body = json!({
+        "hash": sha256_hex(&whole),
+        "size": whole.len(),
+        "chunks": [{ "hash": ha, "size": a.len() }, { "hash": hb, "size": b.len() }],
+    });
+    let (st, composed) =
+        send(&app, Method::POST, &format!("/v1/vaults/{v}/blobs/compose"), t, Some(compose_body)).await;
+    assert_eq!(st, StatusCode::OK, "{composed}");
+    out.push(("blob_compose", composed));
+    let (st, chunks) =
+        send(&app, Method::GET, &format!("/v1/vaults/{v}/blobs/{}/chunks", sha256_hex(&whole)), t, None).await;
+    assert_eq!(st, StatusCode::OK, "{chunks}");
+    out.push(("blob_chunks", chunks));
+    let absent = sha256_hex(b"never uploaded");
+    let missing_body = json!({
+        "hash": sha256_hex(&[&a[..], b"never uploaded"].concat()),
+        "size": a.len() + 14,
+        "chunks": [{ "hash": ha, "size": a.len() }, { "hash": absent, "size": 14 }],
+    });
+    let (st, e) = send(&app, Method::POST, &format!("/v1/vaults/{v}/blobs/compose"), t, Some(missing_body)).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{e}");
+    out.push(("error_missing_chunks", e));
+
     // 2FA setup / enable.
     let (_, setup) = send(&app, Method::POST, "/v1/auth/2fa/setup", t, None).await;
     out.push(("totp_setup", setup.clone()));

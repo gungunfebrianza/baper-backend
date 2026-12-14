@@ -2,6 +2,7 @@ pub mod account;
 pub mod auth;
 pub mod blobs;
 pub mod changes;
+pub mod chunked;
 pub mod coded;
 pub mod handoff;
 pub mod history;

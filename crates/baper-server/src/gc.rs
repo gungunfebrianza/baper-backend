@@ -2,6 +2,7 @@ use crate::blobs::BlobStore;
 use crate::db::{now_ms, Db};
 use crate::error::AppResult;
 use crate::routes::uploads::UPLOAD_IDLE_MS;
+use rusqlite::params;
 use serde::Serialize;
 use std::collections::HashSet;
 use std::path::Path;
@@ -18,7 +19,15 @@ pub struct GcReport {
     pub pruned_visibility: usize,
     /// Resumable uploads idle for more than 24 h (plus stray partial files) removed.
     pub pruned_uploads: usize,
+    /// Chunk recipes (`blob_chunks`) dropped because their vault no longer sees the blob.
+    pub pruned_recipes: usize,
 }
+
+/// `blob_chunks` rows whose composed blob is still referenced by the recipe's vault (a live
+/// file, kept revision or snapshot): their chunks stay stored and visible.
+const LIVE_RECIPE: &str = "(EXISTS (SELECT 1 FROM files f WHERE f.vault_id = bc.vault_id AND f.hash = bc.hash)
+      OR EXISTS (SELECT 1 FROM revisions r WHERE r.vault_id = bc.vault_id AND r.hash = bc.hash)
+      OR EXISTS (SELECT 1 FROM vault_snapshots s WHERE s.vault_id = bc.vault_id AND s.blob_hash = bc.hash))";
 
 /// Garbage-collect expired revisions, expired soft-deleted file tombstones, and
 /// unreferenced CAS blobs older than `retention_days`.
@@ -112,6 +121,11 @@ pub fn run_gc(db: &Db, blobs: &BlobStore, retention_days: u64, dry_run: bool) ->
             for h in s3.query_map([], |r| r.get::<_, String>(0))? {
                 referenced.insert(h?);
             }
+            // Chunks named by the recipe of a blob its vault still references.
+            let mut s4 = tx.prepare(&format!("SELECT DISTINCT bc.chunk_hash FROM blob_chunks bc WHERE {LIVE_RECIPE}"))?;
+            for h in s4.query_map([], |r| r.get::<_, String>(0))? {
+                referenced.insert(h?);
+            }
         }
 
         // 4. Find DB blobs not referenced anywhere and older than 1 hour (grace window for in-flight uploads).
@@ -119,12 +133,18 @@ pub fn run_gc(db: &Db, blobs: &BlobStore, retention_days: u64, dry_run: bool) ->
 
         // 3b. Drop vault visibility of blobs the vault itself no longer references
         // (uploaded but never committed, or whose revisions were pruned above), after
-        // the same grace window. Storage stays while any other vault references it.
-        let vis_sql_where = "vault_blobs.created_at < ?1
+        // the same grace window. Storage stays while any other vault references it. Chunks
+        // of a live recipe stay visible so clients can download them by hash.
+        let vis_sql_where = format!(
+            "vault_blobs.created_at < ?1
                AND NOT EXISTS (SELECT 1 FROM files f WHERE f.vault_id = vault_blobs.vault_id AND f.hash = vault_blobs.hash)
                AND NOT EXISTS (SELECT 1 FROM revisions r WHERE r.vault_id = vault_blobs.vault_id AND r.hash = vault_blobs.hash)
                AND NOT EXISTS (SELECT 1 FROM vault_snapshots s
-                               WHERE s.vault_id = vault_blobs.vault_id AND s.blob_hash = vault_blobs.hash)";
+                               WHERE s.vault_id = vault_blobs.vault_id AND s.blob_hash = vault_blobs.hash)
+               AND NOT EXISTS (SELECT 1 FROM blob_chunks bc
+                               WHERE bc.vault_id = vault_blobs.vault_id AND bc.chunk_hash = vault_blobs.hash
+                                 AND {LIVE_RECIPE})"
+        );
         let vis_cutoff = if retention_days == 0 { i64::MAX } else { blob_grace };
         report.pruned_visibility = if dry_run {
             tx.query_row(&format!("SELECT COUNT(*) FROM vault_blobs WHERE {vis_sql_where}"), [vis_cutoff], |r| {
@@ -154,6 +174,43 @@ pub fn run_gc(db: &Db, blobs: &BlobStore, retention_days: u64, dry_run: bool) ->
                 tx.execute("DELETE FROM vault_blobs WHERE hash = ?1", [h])?;
             }
         }
+
+        // 4b. Recipes of blobs their vault can no longer see (visibility pruned or blob
+        // collected above). In a dry run this counts recipes whose visibility row or blob
+        // would go.
+        report.pruned_recipes = if dry_run {
+            let orphan_set: HashSet<&String> = orphans.iter().collect();
+            let recipes: Vec<(String, String)> = {
+                let mut s = tx.prepare("SELECT DISTINCT vault_id, hash FROM blob_chunks")?;
+                let rows = s
+                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                rows
+            };
+            let mut survives = tx.prepare(&format!(
+                "SELECT EXISTS(SELECT 1 FROM vault_blobs WHERE vault_id = ?2 AND hash = ?3 AND NOT ({vis_sql_where}))"
+            ))?;
+            let mut n = 0;
+            for (v, h) in &recipes {
+                let visible: bool = survives.query_row(params![vis_cutoff, v, h], |r| r.get(0))?;
+                if !visible || orphan_set.contains(h) {
+                    n += 1;
+                }
+            }
+            n
+        } else {
+            let before: i64 =
+                tx.query_row("SELECT COUNT(*) FROM (SELECT DISTINCT vault_id, hash FROM blob_chunks)", [], |r| r.get(0))?;
+            tx.execute(
+                "DELETE FROM blob_chunks WHERE NOT EXISTS (
+                     SELECT 1 FROM vault_blobs vb WHERE vb.vault_id = blob_chunks.vault_id AND vb.hash = blob_chunks.hash
+                 )",
+                [],
+            )?;
+            let after: i64 =
+                tx.query_row("SELECT COUNT(*) FROM (SELECT DISTINCT vault_id, hash FROM blob_chunks)", [], |r| r.get(0))?;
+            (before - after) as usize
+        };
 
         // 5. Resumable uploads idle for more than 24 h.
         let upload_cutoff = now_ms() - UPLOAD_IDLE_MS;
