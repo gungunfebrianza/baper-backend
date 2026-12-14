@@ -39,9 +39,6 @@ pub struct BlobStore {
     zstd_level: i32,
 }
 
-/// `(sha256 hex, raw bytes received, Some((stored size, compressed)) unless verify-only)`.
-type WriteOutcome = (String, u64, Option<(u64, bool)>);
-
 /// Where the bytes of an upload in progress go while streaming.
 enum Sink {
     /// Collecting the first [`SAMPLE_BYTES`] to decide the storage format.
@@ -95,13 +92,18 @@ impl Sink {
             other => other,
         };
         match sink {
+            // `sync_all` before the caller renames the file into the store: with SQLite at
+            // `synchronous=NORMAL`, a power cut must never leave a committed file row
+            // pointing at a blob whose bytes were still only in the page cache.
             Sink::Zstd(enc) => {
                 let mut file = enc.finish()?;
                 file.flush()?;
+                file.sync_all()?;
                 Ok(Some((file.metadata()?.len(), true)))
             }
             Sink::Raw(w) => {
                 let file = w.into_inner().map_err(|e| AppError::Internal(e.to_string()))?;
+                file.sync_all()?;
                 Ok(Some((file.metadata()?.len(), false)))
             }
             Sink::Discard => Ok(None),
@@ -121,6 +123,56 @@ fn read_up_to(r: &mut impl Read, buf: &mut [u8]) -> std::io::Result<usize> {
         }
     }
     Ok(n)
+}
+
+/// Flush a directory entry (a rename or a new file) to disk. No-op where directories
+/// cannot be opened as files (Windows).
+pub(crate) fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::fs::File::open(dir)?.sync_all()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        Ok(())
+    }
+}
+
+/// Bytes collected from the network before one blocking hash/compress/write burst.
+const UPLOAD_BATCH_BYTES: usize = 1024 * 1024;
+/// Bytes decoded per blocking burst while streaming a download.
+const DOWNLOAD_CHUNK_BYTES: usize = 256 * 1024;
+/// Bytes of a zstd range prefix decoded and discarded per blocking burst.
+const SKIP_BURST_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Hash + sink of an upload in progress. Moved into a short `spawn_blocking` burst for
+/// each batch and handed back, so no blocking thread waits on a slow network peer.
+struct UploadState {
+    sink: Sink,
+    hasher: Sha256,
+    tmp: PathBuf,
+    level: i32,
+}
+
+impl UploadState {
+    fn absorb(mut self, chunks: Vec<bytes::Bytes>) -> AppResult<Self> {
+        for chunk in &chunks {
+            self.hasher.update(chunk);
+            self.sink.write(chunk, &self.tmp, self.level)?;
+        }
+        Ok(self)
+    }
+
+    /// `(sha256 hex, Some((stored size, compressed)) unless verify-only)`; fsyncs the file.
+    fn finish(self) -> AppResult<(String, Option<(u64, bool)>)> {
+        let stored = self.sink.finish(&self.tmp, self.level)?;
+        Ok((hex::encode(self.hasher.finalize()), stored))
+    }
+}
+
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> AppResult<T> + Send + 'static) -> AppResult<T> {
+    tokio::task::spawn_blocking(f).await.map_err(AppError::internal)?
 }
 
 /// Open a stored blob file for reading its original bytes (zstd or `BRAW` raw).
@@ -218,6 +270,11 @@ impl BlobStore {
     /// into the CAS directory. The first 64 KiB decide the format: zstd, or raw (with a
     /// `BRAW` header) when zstd would not shrink the data. When the blob is already
     /// stored the upload is only hashed (proof of possession), not written again.
+    ///
+    /// Network bytes are collected on the async side in [`UPLOAD_BATCH_BYTES`] batches and
+    /// each batch is hashed/compressed/written in one short blocking burst: a slow client
+    /// never pins a thread of the (capped) blocking pool for the length of its transfer.
+    /// The file is fsynced before the rename and the directory after it.
     pub async fn put_stream<S, E>(&self, expected_hash: &str, mut stream: S) -> AppResult<StoredBlob>
     where
         S: Stream<Item = Result<bytes::Bytes, E>> + Unpin,
@@ -231,65 +288,49 @@ impl BlobStore {
 
         let tmp_path = self.root.join(".tmp").join(format!("{}.tmp", uuid::Uuid::new_v4()));
         let max_bytes = self.max_blob_bytes;
-        let level = self.zstd_level;
 
-        // Channel chunks to a dedicated blocking encoder task so zstd compression
-        // and disk writes never block the Tokio executor.
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<bytes::Bytes>(8);
-        let tmp_for_task = tmp_path.clone();
-
-        let writer_handle = tokio::task::spawn_blocking(move || -> AppResult<WriteOutcome> {
-            let mut sink = if verify_only { Sink::Discard } else { Sink::Pending(Vec::new()) };
-            let mut hasher = Sha256::new();
-            let mut raw_total: u64 = 0;
-
-            let mut pump = || -> AppResult<()> {
-                while let Some(chunk) = rx.blocking_recv() {
-                    raw_total = raw_total.saturating_add(chunk.len() as u64);
-                    if raw_total > max_bytes {
-                        return Err(AppError::PayloadTooLarge(format!(
-                            "blob exceeds maximum size of {max_bytes} bytes"
-                        )));
-                    }
-                    hasher.update(&chunk);
-                    sink.write(&chunk, &tmp_for_task, level)?;
-                }
-                Ok(())
-            };
-            let pumped = pump();
-            let finished = pumped.and_then(|()| sink.finish(&tmp_for_task, level));
-            match finished {
-                Ok(stored) => Ok((hex::encode(hasher.finalize()), raw_total, stored)),
-                Err(e) => {
-                    let _ = std::fs::remove_file(&tmp_for_task);
-                    Err(e)
-                }
-            }
+        let mut state = Some(UploadState {
+            sink: if verify_only { Sink::Discard } else { Sink::Pending(Vec::new()) },
+            hasher: Sha256::new(),
+            tmp: tmp_path.clone(),
+            level: self.zstd_level,
         });
-
-        let mut stream_err: Option<String> = None;
-        while let Some(item) = stream.next().await {
-            match item {
-                Ok(chunk) => {
-                    if !chunk.is_empty() && tx.send(chunk).await.is_err() {
-                        break;
-                    }
+        let mut raw_total: u64 = 0;
+        let pumped: AppResult<(String, Option<(u64, bool)>)> = async {
+            let mut batch: Vec<bytes::Bytes> = Vec::new();
+            let mut batch_len = 0usize;
+            while let Some(item) = stream.next().await {
+                let chunk = item.map_err(|e| AppError::BadRequest(format!("upload stream interrupted: {e}")))?;
+                if chunk.is_empty() {
+                    continue;
                 }
-                Err(e) => {
-                    stream_err = Some(e.to_string());
-                    break;
+                raw_total = raw_total.saturating_add(chunk.len() as u64);
+                if raw_total > max_bytes {
+                    return Err(AppError::PayloadTooLarge(format!("blob exceeds maximum size of {max_bytes} bytes")));
+                }
+                batch_len += chunk.len();
+                batch.push(chunk);
+                if batch_len >= UPLOAD_BATCH_BYTES {
+                    let st = state.take().ok_or_else(|| AppError::Internal("upload state lost".into()))?;
+                    let chunks = std::mem::take(&mut batch);
+                    batch_len = 0;
+                    state = Some(blocking(move || st.absorb(chunks)).await?);
                 }
             }
+            let st = state.take().ok_or_else(|| AppError::Internal("upload state lost".into()))?;
+            blocking(move || st.absorb(batch)?.finish()).await
         }
-        drop(tx);
+        .await;
 
-        let write_res = writer_handle.await.map_err(AppError::internal)?;
-        if let Some(err) = stream_err {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(AppError::BadRequest(format!("upload stream interrupted: {err}")));
-        }
-
-        let (actual_hash, raw_size, written) = write_res?;
+        let (actual_hash, written) = match pumped {
+            Ok(v) => v,
+            Err(e) => {
+                drop(state); // closes the temp file (if a batch was still pending) before removal
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(e);
+            }
+        };
+        let raw_size = raw_total;
         if actual_hash != expected_owned {
             let _ = std::fs::remove_file(&tmp_path);
             return Err(AppError::BadRequest(format!("sha256 mismatch: expected {expected_owned}, got {actual_hash}")));
@@ -308,31 +349,37 @@ impl BlobStore {
                 deduplicated: true,
             });
         };
-        let mut stored_size = written_size;
-        let mut compressed = written_compressed;
 
-        let deduplicated = if target.is_file() {
-            let _ = std::fs::remove_file(&tmp_path);
-            if let Ok(meta) = std::fs::metadata(&target) {
-                stored_size = meta.len();
-                compressed = file_is_compressed(&target);
+        let root = self.root.clone();
+        let (deduplicated, stored_size, compressed) = blocking(move || -> AppResult<(bool, u64, bool)> {
+            if target.is_file() {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Ok(match std::fs::metadata(&target) {
+                    Ok(meta) => (true, meta.len(), file_is_compressed(&target)),
+                    Err(_) => (true, written_size, written_compressed),
+                });
             }
-            true
-        } else {
-            if let Some(parent) = target.parent() {
+            let parent = target.parent().ok_or_else(|| AppError::Internal("blob path has no parent".into()))?;
+            let new_shard = !parent.is_dir();
+            if new_shard {
                 std::fs::create_dir_all(parent)?;
             }
             // On Windows, rename fails if target raced into existence — tolerate AlreadyExists.
             if let Err(e) = std::fs::rename(&tmp_path, &target) {
-                if target.is_file() {
-                    let _ = std::fs::remove_file(&tmp_path);
-                } else {
-                    let _ = std::fs::remove_file(&tmp_path);
+                let _ = std::fs::remove_file(&tmp_path);
+                if !target.is_file() {
                     return Err(e.into());
                 }
+                return Ok((true, written_size, written_compressed));
             }
-            false
-        };
+            // Make the rename (and a newly created shard directory) durable.
+            sync_dir(parent)?;
+            if new_shard {
+                sync_dir(&root)?;
+            }
+            Ok((false, written_size, written_compressed))
+        })
+        .await?;
 
         Ok(StoredBlob {
             hash: actual_hash,
@@ -362,33 +409,108 @@ impl BlobStore {
         &self,
         hash: &str,
     ) -> AppResult<impl Stream<Item = Result<bytes::Bytes, std::io::Error>> + Send + 'static> {
+        self.open_range_stream(hash, 0, None).await
+    }
+
+    /// Stream `len` original bytes of blob `hash` starting at byte `start` (`None` = to the
+    /// end). Raw (`BRAW`) blobs seek straight to the offset; zstd blobs decode and discard
+    /// the prefix. Each chunk is decoded in a short blocking burst, so a slow downloader
+    /// never pins a blocking thread. A read error ends the stream with an error (instead of
+    /// a silent EOF), so a response with `Content-Length` is aborted, never truncated.
+    pub async fn open_range_stream(
+        &self,
+        hash: &str,
+        start: u64,
+        len: Option<u64>,
+    ) -> AppResult<impl Stream<Item = Result<bytes::Bytes, std::io::Error>> + Send + 'static> {
         let path = self.blob_path(hash)?;
         if !path.is_file() {
             return Err(AppError::NotFound(format!("blob {hash} not found")));
         }
+        let hash_owned = hash.to_string();
+        // `(reader, bytes still to discard)`: raw blobs seek, zstd blobs skip while streaming.
+        let (reader, skip) = blocking(move || -> AppResult<(Box<dyn Read + Send>, u64)> {
+            let mut file = std::fs::File::open(&path).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    AppError::NotFound(format!("blob {hash_owned} not found"))
+                } else {
+                    e.into()
+                }
+            })?;
+            let mut magic = [0u8; 4];
+            let n = read_up_to(&mut file, &mut magic)?;
+            if n == RAW_MAGIC.len() && &magic == RAW_MAGIC {
+                file.seek(SeekFrom::Start(RAW_MAGIC.len() as u64 + start))?;
+                let reader: Box<dyn Read + Send> = Box::new(std::io::BufReader::with_capacity(64 * 1024, file));
+                return Ok((reader, 0));
+            }
+            file.seek(SeekFrom::Start(0))?;
+            Ok((Box::new(zstd::stream::read::Decoder::new(file)?), start))
+        })
+        .await?;
 
-        // Pipe zstd streaming decompression on a blocking thread into an async DuplexStream.
-        let (mut writer, reader) = tokio::io::duplex(64 * 1024);
-        tokio::task::spawn_blocking(move || {
-            let Ok(mut decoder) = open_blob_reader(&path) else { return };
-            let mut buf = [0u8; 32 * 1024];
-            let rt = tokio::runtime::Handle::current();
-            loop {
-                match std::io::Read::read(&mut decoder, &mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        let slice = &buf[..n];
-                        if rt.block_on(tokio::io::AsyncWriteExt::write_all(&mut writer, slice)).is_err() {
-                            break;
-                        }
+        struct DlState {
+            reader: Option<Box<dyn Read + Send>>,
+            remaining: Option<u64>,
+            skip: u64,
+        }
+        let init = DlState { reader: Some(reader), remaining: len, skip };
+        Ok(futures_util::stream::unfold(init, |mut st| async move {
+            let mut reader = st.reader.take()?;
+            // Discard a zstd range prefix in bounded bursts, so `Range: bytes=-1` on a large
+            // compressible blob never holds a blocking thread for the whole decode.
+            while st.skip > 0 {
+                let n = st.skip.min(SKIP_BURST_BYTES);
+                let res = tokio::task::spawn_blocking(move || {
+                    let skipped = std::io::copy(&mut (&mut reader).take(n), &mut std::io::sink())?;
+                    Ok::<_, std::io::Error>((reader, skipped))
+                })
+                .await;
+                match res {
+                    Ok(Ok((r, skipped))) if skipped == n => {
+                        reader = r;
+                        st.skip -= n;
                     }
-                    Err(_) => break,
+                    Ok(Ok(_)) => {
+                        let e =
+                            std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "range start beyond end of blob");
+                        return Some((Err(e), st));
+                    }
+                    Ok(Err(e)) => return Some((Err(e), st)),
+                    Err(e) => return Some((Err(std::io::Error::other(e.to_string())), st)),
                 }
             }
-            let _ = rt.block_on(tokio::io::AsyncWriteExt::shutdown(&mut writer));
-        });
-
-        Ok(ReaderStream::new(reader as tokio::io::DuplexStream))
+            let want = st.remaining.map_or(DOWNLOAD_CHUNK_BYTES, |r| r.min(DOWNLOAD_CHUNK_BYTES as u64) as usize);
+            if want == 0 {
+                return None;
+            }
+            let res = tokio::task::spawn_blocking(move || {
+                let mut buf = vec![0u8; want];
+                let n = read_up_to(&mut reader, &mut buf)?;
+                buf.truncate(n);
+                Ok::<_, std::io::Error>((reader, buf))
+            })
+            .await;
+            match res {
+                Ok(Ok((reader, buf))) if buf.is_empty() => {
+                    drop(reader);
+                    match st.remaining {
+                        Some(r) if r > 0 => Some((
+                            Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "blob shorter than expected")),
+                            st,
+                        )),
+                        _ => None,
+                    }
+                }
+                Ok(Ok((reader, buf))) => {
+                    st.remaining = st.remaining.map(|r| r - buf.len() as u64);
+                    st.reader = Some(reader);
+                    Some((Ok(bytes::Bytes::from(buf)), st))
+                }
+                Ok(Err(e)) => Some((Err(e), st)),
+                Err(e) => Some((Err(std::io::Error::other(e.to_string())), st)),
+            }
+        }))
     }
 
     /// Read full decompressed bytes (convenience helper for tests).
@@ -453,6 +575,9 @@ impl BlobStore {
             let size = file.metadata()?.len();
             drop(file);
             std::fs::rename(&tmp, &path)?;
+            if let Some(parent) = path.parent() {
+                sync_dir(parent)?;
+            }
             Ok(size)
         })();
         if result.is_err() {
@@ -461,27 +586,83 @@ impl BlobStore {
         result.map(Some)
     }
 
-    /// List all blob hashes present on disk (used by GC).
-    pub fn list_hashes(&self) -> AppResult<Vec<String>> {
+    /// Names of the two-hex-digit shard directories that hold blob files.
+    pub fn shard_names(&self) -> AppResult<Vec<String>> {
         let mut out = Vec::new();
         for entry in std::fs::read_dir(&self.root)? {
             let entry = entry?;
             let name = entry.file_name().to_string_lossy().to_string();
-            if name.starts_with('.') || !entry.file_type()?.is_dir() {
-                continue;
+            if name.len() == 2 && name.bytes().all(|b| b.is_ascii_hexdigit()) && entry.file_type()?.is_dir() {
+                out.push(name);
             }
-            for sub in std::fs::read_dir(entry.path())? {
-                let sub = sub?;
-                if let Some(fname) = sub.file_name().to_str() {
-                    if let Some(hash) = fname.strip_suffix(".zst") {
-                        if is_valid_sha256(hash) {
-                            out.push(hash.to_string());
-                        }
-                    }
+        }
+        out.sort();
+        Ok(out)
+    }
+
+    /// Blob hashes stored in one shard directory (see [`Self::shard_names`]).
+    pub fn list_shard(&self, shard: &str) -> AppResult<Vec<String>> {
+        let mut out = Vec::new();
+        let dir = self.root.join(shard);
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
+            Err(e) => return Err(e.into()),
+        };
+        for sub in entries {
+            let sub = sub?;
+            if let Some(hash) = sub.file_name().to_str().and_then(|f| f.strip_suffix(".zst")) {
+                if is_valid_sha256(hash) && hash.starts_with(shard) {
+                    out.push(hash.to_string());
                 }
             }
         }
         Ok(out)
+    }
+
+    /// List all blob hashes present on disk (backups; GC walks shard by shard instead).
+    pub fn list_hashes(&self) -> AppResult<Vec<String>> {
+        let mut out = Vec::new();
+        for shard in self.shard_names()? {
+            out.extend(self.list_shard(&shard)?);
+        }
+        Ok(out)
+    }
+
+    /// Delete files in `.tmp/` (uploads and downgrades a crash or kill left behind) whose
+    /// last write is older than `min_age`. Returns `(files removed, bytes freed)`; with
+    /// `dry_run` only counts them.
+    pub fn sweep_tmp(&self, min_age: std::time::Duration, dry_run: bool) -> (usize, u64) {
+        let Ok(entries) = std::fs::read_dir(self.root.join(".tmp")) else { return (0, 0) };
+        let now = std::time::SystemTime::now();
+        let (mut n, mut bytes) = (0usize, 0u64);
+        for entry in entries.flatten() {
+            let Ok(meta) = entry.metadata() else { continue };
+            if !meta.is_file() {
+                continue;
+            }
+            let old = meta.modified().ok().and_then(|m| now.duration_since(m).ok()).is_some_and(|age| age >= min_age);
+            if old && (dry_run || std::fs::remove_file(entry.path()).is_ok()) {
+                n += 1;
+                bytes += meta.len();
+            }
+        }
+        (n, bytes)
+    }
+
+    /// Move a corrupt blob file out of the store into `.quarantine/` (kept for inspection).
+    /// The blob then counts as missing, so `blobs/missing` asks clients to upload it again
+    /// and the next upload of the same content heals the store.
+    pub fn quarantine(&self, hash: &str) -> AppResult<PathBuf> {
+        let src = self.blob_path(hash)?;
+        let dir = self.root.join(".quarantine");
+        std::fs::create_dir_all(&dir)?;
+        let dest = dir.join(format!("{hash}.{}.zst", chrono::Utc::now().format("%Y%m%dT%H%M%S")));
+        std::fs::rename(&src, &dest)?;
+        if let Some(parent) = src.parent() {
+            let _ = sync_dir(parent);
+        }
+        Ok(dest)
     }
 }
 
@@ -596,6 +777,84 @@ mod tests {
         assert_eq!(store.get_bytes(&lh).await.unwrap(), legacy);
         let again = store.put_bytes(&lh, bytes::Bytes::from(legacy.clone())).await.unwrap();
         assert!(again.deduplicated && again.compressed);
+    }
+
+    /// A client that stops sending mid-upload must not hold a thread of the blocking pool
+    /// (capped at 16 in production; 1 here).
+    #[test]
+    fn stalled_upload_does_not_pin_a_blocking_thread() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let store = BlobStore::open(dir.path(), 64 * 1024 * 1024, 3).unwrap();
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Result<bytes::Bytes, std::io::Error>>();
+            // More than one batch arrives, then the peer goes quiet.
+            tx.send(Ok(bytes::Bytes::from(pseudo_random(UPLOAD_BATCH_BYTES + 4096)))).unwrap();
+            let stream =
+                Box::pin(futures_util::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|v| (v, rx)) }));
+            let s = store.clone();
+            let upload = tokio::spawn(async move { s.put_stream(&"a".repeat(64), stream).await });
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+            let other =
+                tokio::time::timeout(std::time::Duration::from_secs(5), tokio::task::spawn_blocking(|| 42)).await;
+            assert_eq!(other.expect("blocking pool starved by a stalled upload").unwrap(), 42);
+
+            drop(tx);
+            assert!(matches!(upload.await.unwrap(), Err(AppError::BadRequest(_)))); // hash mismatch
+            assert_eq!(std::fs::read_dir(dir.path().join(".tmp")).unwrap().count(), 0);
+        });
+    }
+
+    #[tokio::test]
+    async fn range_streams_match_slices_for_raw_and_zstd_blobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = BlobStore::open(dir.path(), 64 * 1024 * 1024, 3).unwrap();
+        let raw = pseudo_random(600 * 1024);
+        let text = b"zstd friendly line of text\n".repeat(30_000);
+        // Larger than one skip burst, so a range near the end skips in several bursts.
+        let big = b"0123456789abcdef".repeat(SKIP_BURST_BYTES as usize / 16 * 2 + 1000);
+        let n = big.len() as u64;
+        let h = sha256_hex(&big);
+        store.put_bytes(&h, bytes::Bytes::from(big.clone())).await.unwrap();
+        let s = store.open_range_stream(&h, n - 20, Some(20)).await.unwrap();
+        let chunks: Vec<bytes::Bytes> = s.try_collect().await.unwrap();
+        assert_eq!(chunks.concat(), &big[(n - 20) as usize..]);
+        for data in [raw, text] {
+            let h = sha256_hex(&data);
+            store.put_bytes(&h, bytes::Bytes::from(data.clone())).await.unwrap();
+            for (start, len) in [(0u64, 10u64), (1, 300_000), (299_999, 2), (data.len() as u64 - 1, 1)] {
+                let s = store.open_range_stream(&h, start, Some(len)).await.unwrap();
+                let chunks: Vec<bytes::Bytes> = s.try_collect().await.unwrap();
+                let got: Vec<u8> = chunks.into_iter().flat_map(|c| c.to_vec()).collect();
+                assert_eq!(got, &data[start as usize..(start + len) as usize]);
+            }
+        }
+    }
+
+    #[test]
+    fn sweep_tmp_removes_only_old_leftovers() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = BlobStore::open(dir.path(), 1024, 3).unwrap();
+        let old = dir.path().join(".tmp").join("old.tmp");
+        std::fs::write(&old, b"abc").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(7200))
+            .unwrap();
+        std::fs::write(dir.path().join(".tmp").join("new.tmp"), b"x").unwrap();
+        assert_eq!(store.sweep_tmp(std::time::Duration::from_secs(3600), true), (1, 3));
+        assert!(old.exists());
+        assert_eq!(store.sweep_tmp(std::time::Duration::from_secs(3600), false), (1, 3));
+        assert!(!old.exists());
+        assert_eq!(std::fs::read_dir(dir.path().join(".tmp")).unwrap().count(), 1);
     }
 
     #[tokio::test]

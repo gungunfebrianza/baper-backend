@@ -338,11 +338,12 @@ pub async fn complete_upload(
     let now = now_ms();
     let rec = stored.clone();
     let (v_id, id) = (vault_id.clone(), upload_id.clone());
+    let store = state.blobs.clone();
     state
         .db
         .run(move |conn| {
-            let tx = conn.transaction()?;
-            record_blob(&tx, &v_id, &rec, now)?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            record_blob(&tx, &store, &v_id, &rec, now)?;
             tx.execute("DELETE FROM uploads WHERE id = ?1", [&id])?;
             tx.commit()?;
             Ok(())

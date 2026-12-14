@@ -69,6 +69,8 @@ baper-backend --config /etc/baper-backend/config.toml backup --out /var/backups/
 baper-backend restore-drill --from /var/backups/baper --verify-blobs [--into /new/data-dir]
 # Before rolling back to a binary older than sync protocol 2: rewrite BRAW blobs as zstd
 baper-backend --config /etc/baper-backend/config.toml blobs downgrade-raw --dry-run|--apply
+# Re-hash every blob against its SHA-256; corrupt ones move to blobs/.quarantine/ (clients re-upload)
+baper-backend --config /etc/baper-backend/config.toml blobs scrub [--dry-run] [--limit N]
 # Tombstone .git/, node_modules/, .baper/cache/, temp/junk files old clients uploaded (non-E2EE vaults)
 baper-backend --config /etc/baper-backend/config.toml purge-excluded [--vault <id>] [--dry-run]
 ```
@@ -92,7 +94,8 @@ Every setting can be given in the TOML file (see `config.example.toml`); these e
 | `BAPER_BACKUP_DIR` | `<data_dir>/backups` | Backup output dir; use a different disk/volume |
 | `BAPER_BACKUP_KEEP` | `7` | Keep only the newest N automatic backups (0 = all) |
 | `BAPER_BACKUP_BLOBS` | `true` | Copy new blob files into `<backup dir>/blobs/` with each backup (incremental, content-addressed) |
-| `BAPER_ALERT_WEBHOOK` | – | URL that gets a JSON POST (`event`, `message`, `text`) when a backup, its integrity check or a restore drill fails |
+| `BAPER_ALERT_WEBHOOK` | – | URL that gets a JSON POST (`event`, `message`, `text`) when a backup, its integrity check or a restore drill fails, or the scrubber finds a corrupt blob (`blob_corrupt`) |
+| `BAPER_SCRUB_BLOBS_PER_HOUR` | `360` | Blobs the background scrubber re-hashes per hour (0 = off); corrupt ones are quarantined |
 | `BAPER_BACKUP_COMMAND` | – | Shell command run after each automatic backup (e.g. offsite upload); gets the `.db` and manifest paths as `$1`/`$2` (appended if not referenced) and in `BAPER_BACKUP_FILE`/`BAPER_BACKUP_MANIFEST`. Failures are logged, never fatal; 6 h timeout |
 | `BAPER_METRICS_TOKEN` | – | `GET /metrics` (Prometheus text) for `Authorization: Bearer <token>` from anywhere |
 | `BAPER_METRICS_ALLOW` | – | Comma-separated CIDRs/IPs whose direct (non-proxied) requests may read `/metrics` without the token; loopback is always allowed. See [Metrics](#metrics) |
@@ -144,6 +147,28 @@ Every setting can be given in the TOML file (see `config.example.toml`); these e
   stored per revision and returned on manifest, changes and history entries (healthz feature
   `client_meta`).
 
+## Sync API Extras
+
+- **Ranged downloads** (`blob_ranges`): `GET /v1/vaults/{id}/blobs/{hash}` sends `Content-Length`
+  and `Accept-Ranges: bytes`; a single `Range: bytes=a-b` / `a-` / `-n` gets `206` with
+  `Content-Range` (`416` beyond the end), `If-Range` with another validator sends the whole blob.
+- **Commit preflight** (`commit_preflight`): `POST /v1/vaults/{id}/commit?dry_run=true` runs the
+  commit and rolls it back, answering `{ok, latest_seq, would_commit, conflicts, missing_blobs,
+  quota, delta_bytes}`. Check before uploading gigabytes.
+- **Quota details** (`quota_details`): `507 quota_exceeded` carries `scope` (`vault`/`account`),
+  `quota_bytes`, `used_bytes`, `needed_bytes` and `available_bytes`.
+- **Time machine** (`manifest_at`): `GET /v1/vaults/{id}/manifest?at=<unix ms>` returns the vault
+  as it was then (each path's newest revision at that time, plus `seq`), within `retention_days`;
+  bring files back with `POST /v1/vaults/{id}/restore`.
+- **Revision continuity**: after GC purges an old tombstone, recreating the path continues its
+  revision numbers (and accepts the tombstone's rev as `base_rev`) instead of restarting at 1.
+- **WebSocket** (`ws_hello`, `ws_resync`, `ws_heartbeat`): the first message is
+  `{"type":"hello","vaults":[{"vault_id","seq"}],"server_time"}`; a client that fell behind gets
+  `{"type":"resync","reason","vaults"}`. The server pings every 30 s and drops connections silent
+  for 75 s or not draining within 10 s. Revoking a device, signing out or a password reset closes
+  its sockets at once with code `4001`; an expired access token closes with `4002` (refresh, then
+  reconnect). Revocations by the CLI are noticed within 30 s.
+
 Mail through an SMTP relay, e.g. with `msmtp` installed in the image or on the host:
 
 ```bash
@@ -165,7 +190,8 @@ It exposes `baper_http_requests_total{method,status}` (status class), `baper_htt
 `baper_login_lockouts_total`, `baper_login_blocked_total` / `baper_login_locked_total` (attempts
 answered with `login_locked`), `baper_login_email_global_limited_total` (attempts refused by the
 all-IP email lock), `baper_backup_last_status` (1/0, after the first backup) and
-`baper_backup_last_success_timestamp`, `baper_ws_connections`, `baper_uptime_seconds`,
+`baper_backup_last_success_timestamp`, `baper_blob_scrub_checked_total`, `baper_blob_scrub_bytes_total`,
+`baper_blob_corrupt_total`, `baper_blob_missing_total`, `baper_ws_connections`, `baper_uptime_seconds`,
 `baper_build_info` and (Linux) `process_resident_memory_bytes`.
 
 ```bash

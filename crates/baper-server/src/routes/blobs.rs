@@ -5,12 +5,14 @@ use crate::error::{AppError, AppResult};
 use crate::state::AppState;
 use axum::body::Body;
 use axum::extract::{Path, State};
-use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, ETAG, IF_NONE_MATCH};
+use axum::http::header::{
+    ACCEPT_RANGES, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG, IF_NONE_MATCH, IF_RANGE, RANGE,
+};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use baper_sync_proto::{is_valid_sha256, BlobUploadResponse, MissingBlobsRequest, MissingBlobsResponse, VaultRole};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::HashSet;
 
 const MAX_MISSING_CHECK_BATCH: usize = 5_000;
@@ -28,9 +30,35 @@ pub(crate) fn blob_visible(conn: &Connection, vault_id: &str, hash: &str) -> App
     )?)
 }
 
+/// 503 `retry_upload`: the blob file vanished (garbage collection removed it) between the
+/// upload and its bookkeeping; uploading again stores it afresh.
+pub(crate) fn retry_upload_error(hash: &str) -> AppError {
+    AppError::Coded {
+        status: StatusCode::SERVICE_UNAVAILABLE,
+        code: "retry_upload",
+        message: format!("blob {hash} was removed while it was being uploaded; upload it again"),
+        retry_after_secs: Some(1),
+    }
+}
+
 /// Record a stored blob's metadata and make it visible to `vault_id`. Re-uploads refresh
 /// `created_at` so garbage collection's grace window restarts.
-pub(crate) fn record_blob(conn: &Connection, vault_id: &str, stored: &StoredBlob, now: i64) -> AppResult<()> {
+///
+/// Must run inside an IMMEDIATE transaction on the writer: garbage collection (in this
+/// process or a CLI `gc` in another one) deletes blob files only while it holds SQLite's
+/// write lock, before committing. Checking the file under that lock (after `put_stream`,
+/// which may have taken the deduplicated shortcut on a file GC was about to remove) means
+/// a recorded blob can never point at a deleted file.
+pub(crate) fn record_blob(
+    conn: &Connection,
+    store: &BlobStore,
+    vault_id: &str,
+    stored: &StoredBlob,
+    now: i64,
+) -> AppResult<()> {
+    if !store.exists(&stored.hash) {
+        return Err(retry_upload_error(&stored.hash));
+    }
     conn.execute(
         "INSERT INTO blobs (hash, raw_size, stored_size, compressed, created_at)
          VALUES (?1, ?2, ?3, ?4, ?5)
@@ -116,7 +144,16 @@ pub async fn upload_blob(
     let stored = state.blobs.put_stream(&hash, body.into_data_stream()).await?;
     let now = now_ms();
     let rec = stored.clone();
-    state.db.run(move |conn| record_blob(conn, &vault_id, &rec, now)).await?;
+    let store = state.blobs.clone();
+    state
+        .db
+        .run(move |conn| {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            record_blob(&tx, &store, &vault_id, &rec, now)?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await?;
 
     Ok(Json(BlobUploadResponse {
         hash: stored.hash,
@@ -126,8 +163,54 @@ pub async fn upload_blob(
     }))
 }
 
+/// A parsed single `Range: bytes=...` request against a blob of `size` bytes.
+#[derive(Debug, PartialEq, Eq)]
+enum RangeReq {
+    /// No (usable) range: send the whole blob with 200.
+    Full,
+    /// Inclusive byte range `start..=end`: send 206.
+    Part { start: u64, end: u64 },
+    /// Syntactically valid but outside the blob: 416.
+    Unsatisfiable,
+}
+
+/// Parse a `Range` header value. Multiple ranges and other units fall back to [`RangeReq::Full`]
+/// (allowed by RFC 9110), as does anything malformed.
+fn parse_range(value: &str, size: u64) -> RangeReq {
+    let Some(spec) = value.trim().strip_prefix("bytes=") else { return RangeReq::Full };
+    if spec.contains(',') {
+        return RangeReq::Full;
+    }
+    let Some((a, b)) = spec.trim().split_once('-') else { return RangeReq::Full };
+    let (a, b) = (a.trim(), b.trim());
+    if a.is_empty() {
+        // Suffix range: the last `b` bytes.
+        let Ok(n) = b.parse::<u64>() else { return RangeReq::Full };
+        if n == 0 || size == 0 {
+            return RangeReq::Unsatisfiable;
+        }
+        let n = n.min(size);
+        return RangeReq::Part { start: size - n, end: size - 1 };
+    }
+    let Ok(start) = a.parse::<u64>() else { return RangeReq::Full };
+    let end = if b.is_empty() {
+        size.saturating_sub(1)
+    } else {
+        match b.parse::<u64>() {
+            Ok(e) if e >= start => e.min(size.saturating_sub(1)),
+            _ => return RangeReq::Full,
+        }
+    };
+    if start >= size {
+        return RangeReq::Unsatisfiable;
+    }
+    RangeReq::Part { start, end }
+}
+
 /// `GET /v1/vaults/{id}/blobs/{hash}` — stream original blob bytes with immutable ETag caching.
-/// 404 unless the blob is visible to the vault.
+/// 404 unless the blob is visible to the vault. Sends `Content-Length` and
+/// `Accept-Ranges: bytes`; a single `Range` gets `206` (resumable downloads, progress bars,
+/// PDF viewers fetching pages on demand), honouring `If-Range`.
 pub async fn download_blob(
     State(state): State<AppState>,
     auth: AuthContext,
@@ -141,16 +224,24 @@ pub async fn download_blob(
     let v_id = vault_id.clone();
     let u_id = auth.user_id.clone();
     let h_check = hash.clone();
-    let visible = state
+    let raw_size: Option<i64> = state
         .db
         .run_read(move |conn| {
             verify_vault_role(conn, &v_id, &u_id, VaultRole::Viewer)?;
-            blob_visible(conn, &v_id, &h_check)
+            Ok(conn
+                .query_row(
+                    "SELECT b.raw_size FROM vault_blobs vb JOIN blobs b ON b.hash = vb.hash
+                     WHERE vb.vault_id = ?1 AND vb.hash = ?2",
+                    params![v_id, h_check],
+                    |r| r.get(0),
+                )
+                .optional()?)
         })
         .await?;
-    if !visible {
+    let Some(raw_size) = raw_size else {
         return Err(AppError::NotFound(format!("blob {hash} not found")));
-    }
+    };
+    let size = raw_size.max(0) as u64;
 
     let etag = format!("\"{hash}\"");
     if let Some(inm) = headers.get(IF_NONE_MATCH).and_then(|v| v.to_str().ok()) {
@@ -159,14 +250,99 @@ pub async fn download_blob(
         }
     }
 
-    let stream = state.blobs.open_decompressed_stream(&hash).await?;
+    // `If-Range` with anything but our (strong, immutable) ETag means "send it all".
+    let if_range_ok =
+        headers.get(IF_RANGE).and_then(|v| v.to_str().ok()).is_none_or(|v| v.trim() == etag || v.trim() == hash);
+    let range = match headers.get(RANGE).and_then(|v| v.to_str().ok()) {
+        Some(v) if if_range_ok => parse_range(v, size),
+        _ => RangeReq::Full,
+    };
+
+    let (status, start, len) = match range {
+        RangeReq::Full => (StatusCode::OK, 0, size),
+        RangeReq::Part { start, end } => (StatusCode::PARTIAL_CONTENT, start, end - start + 1),
+        RangeReq::Unsatisfiable => {
+            let mut resp = StatusCode::RANGE_NOT_SATISFIABLE.into_response();
+            if let Ok(v) = HeaderValue::from_str(&format!("bytes */{size}")) {
+                resp.headers_mut().insert(CONTENT_RANGE, v);
+            }
+            return Ok(resp);
+        }
+    };
+
+    let stream = state.blobs.open_range_stream(&hash, start, Some(len)).await?;
     let mut resp = Response::new(Body::from_stream(stream));
-    *resp.status_mut() = StatusCode::OK;
+    *resp.status_mut() = status;
     let h = resp.headers_mut();
     h.insert(CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
+    h.insert(CONTENT_LENGTH, HeaderValue::from(len));
+    h.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    if status == StatusCode::PARTIAL_CONTENT {
+        if let Ok(v) = HeaderValue::from_str(&format!("bytes {start}-{}/{size}", start + len - 1)) {
+            h.insert(CONTENT_RANGE, v);
+        }
+    }
     if let Ok(val) = HeaderValue::from_str(&etag) {
         h.insert(ETAG, val);
     }
     h.insert(CACHE_CONTROL, HeaderValue::from_static("private, max-age=31536000, immutable"));
     Ok(resp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{blob_available, parse_range, record_blob, RangeReq};
+    use crate::blobs::BlobStore;
+    use crate::db::Db;
+    use baper_sync_proto::sha256_hex;
+
+    /// The GC/upload race, replayed step by step: an upload takes the deduplicated
+    /// shortcut on a file GC then deletes; recording it must fail (client re-uploads)
+    /// instead of creating a row that points at nothing.
+    #[tokio::test]
+    async fn recording_a_blob_whose_file_gc_removed_asks_for_a_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("baper.db")).unwrap();
+        let store = BlobStore::open(&dir.path().join("blobs"), 1 << 20, 3).unwrap();
+        db.with_conn(|c| {
+            c.execute_batch(
+                "INSERT INTO users (id, email, password_hash, created_at, updated_at) VALUES ('u', 'u@x', 'h', 0, 0);
+                 INSERT INTO vaults (id, user_id, name, created_at, updated_at) VALUES ('v', 'u', 'V', 0, 0);",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let data = b"orphan that is about to be collected".to_vec();
+        let h = sha256_hex(&data);
+        let first = store.put_bytes(&h, bytes::Bytes::from(data.clone())).await.unwrap();
+        db.with_conn(|c| record_blob(c, &store, "v", &first, 0)).unwrap(); // autocommit is fine single-threaded
+
+        // Upload of the same bytes: file exists, so only hashed (deduplicated)...
+        let again = store.put_bytes(&h, bytes::Bytes::from(data)).await.unwrap();
+        assert!(again.deduplicated);
+        // ...GC removes the unreferenced blob before the upload records it...
+        let rep = crate::gc::run_gc(&db, &store, 0, false).unwrap();
+        assert_eq!(rep.pruned_blobs, 1);
+        // ...so recording fails with a retryable error, and the blob stays unusable.
+        let err = db.with_conn(|c| record_blob(c, &store, "v", &again, 1)).unwrap_err();
+        assert_eq!(err.code(), Some("retry_upload"));
+        assert!(!db.with_conn(|c| blob_available(c, &store, "v", &h)).unwrap());
+    }
+
+    #[test]
+    fn parses_single_byte_ranges() {
+        assert_eq!(parse_range("bytes=0-99", 1000), RangeReq::Part { start: 0, end: 99 });
+        assert_eq!(parse_range("bytes=900-", 1000), RangeReq::Part { start: 900, end: 999 });
+        assert_eq!(parse_range("bytes=-100", 1000), RangeReq::Part { start: 900, end: 999 });
+        assert_eq!(parse_range("bytes=-5000", 1000), RangeReq::Part { start: 0, end: 999 });
+        assert_eq!(parse_range("bytes=990-5000", 1000), RangeReq::Part { start: 990, end: 999 });
+        assert_eq!(parse_range("bytes=1000-", 1000), RangeReq::Unsatisfiable);
+        assert_eq!(parse_range("bytes=-0", 1000), RangeReq::Unsatisfiable);
+        assert_eq!(parse_range("bytes=0-", 0), RangeReq::Unsatisfiable);
+        // Multi-range, other units and garbage are served whole.
+        assert_eq!(parse_range("bytes=0-1,5-6", 1000), RangeReq::Full);
+        assert_eq!(parse_range("items=0-1", 1000), RangeReq::Full);
+        assert_eq!(parse_range("bytes=abc", 1000), RangeReq::Full);
+        assert_eq!(parse_range("bytes=50-10", 1000), RangeReq::Full);
+    }
 }

@@ -39,6 +39,20 @@ pub fn record_backup_result(ok: bool) {
     }
 }
 
+/// Blob scrubber totals (process-wide, like the backup status).
+static SCRUB_CHECKED: AtomicU64 = AtomicU64::new(0);
+static SCRUB_CHECKED_BYTES: AtomicU64 = AtomicU64::new(0);
+static SCRUB_CORRUPT: AtomicU64 = AtomicU64::new(0);
+static SCRUB_MISSING: AtomicU64 = AtomicU64::new(0);
+
+/// Add one scrub batch to `baper_blob_scrub_*` / `baper_blob_corrupt_total`.
+pub fn record_scrub(r: &crate::scrub::ScrubReport) {
+    SCRUB_CHECKED.fetch_add(r.checked as u64, Ordering::Relaxed);
+    SCRUB_CHECKED_BYTES.fetch_add(r.checked_bytes, Ordering::Relaxed);
+    SCRUB_CORRUPT.fetch_add(r.corrupt.len() as u64, Ordering::Relaxed);
+    SCRUB_MISSING.fetch_add(r.missing.len() as u64, Ordering::Relaxed);
+}
+
 /// Process-wide counters. Cheap atomics; shared through `AppState`.
 pub struct Metrics {
     requests: [[AtomicU64; 5]; 8],
@@ -113,7 +127,7 @@ impl Metrics {
                 }
             }
         }
-        let counters: [(&str, &str, &AtomicU64); 8] = [
+        let counters: [(&str, &str, &AtomicU64); 12] = [
             ("baper_http_rate_limited_total", "Responses with status 429.", &self.rate_limited),
             ("baper_http_request_bytes_total", "Request body bytes (from Content-Length).", &self.bytes_in),
             ("baper_http_response_bytes_total", "Response body bytes (when the size is known).", &self.bytes_out),
@@ -130,6 +144,10 @@ impl Metrics {
                 "Unix time of the last successful backup (0 = none).",
                 &BACKUP_LAST_SUCCESS,
             ),
+            ("baper_blob_scrub_checked_total", "Blobs re-hashed by the scrubber.", &SCRUB_CHECKED),
+            ("baper_blob_scrub_bytes_total", "Bytes re-hashed by the scrubber.", &SCRUB_CHECKED_BYTES),
+            ("baper_blob_corrupt_total", "Blobs whose content failed the scrub (quarantined).", &SCRUB_CORRUPT),
+            ("baper_blob_missing_total", "Blob rows whose file was missing during a scrub.", &SCRUB_MISSING),
         ];
         let _ = writeln!(
             out,

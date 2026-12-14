@@ -58,7 +58,71 @@ pub const SERVER_FEATURES: &[&str] = &[
     "client_meta",
     // `GET /v1/sync-rules` serves the hard-excluded path set (`rules::SyncRulesDocument`).
     "sync_rules",
+    // `GET .../blobs/{hash}` sends `Content-Length` and honours single `Range` / `If-Range`.
+    "blob_ranges",
+    // `POST .../commit?dry_run=true` answers a `CommitPreflightResponse` without writing.
+    "commit_preflight",
+    // `quota_exceeded` errors carry `scope`, `quota_bytes`, `used_bytes`, `needed_bytes`, `available_bytes`.
+    "quota_details",
+    // WebSocket: `hello` on connect, `resync` after missed events, server pings, and close
+    // code 4001 (session revoked) / 4002 (access token expired).
+    "ws_hello",
+    "ws_resync",
+    "ws_heartbeat",
+    // `GET .../manifest?at=<unix ms>` returns the vault as it was at that time (within retention).
+    "manifest_at",
 ];
+
+/// Close code sent when the device's session was revoked (sign out; do not reconnect).
+pub const WS_CLOSE_SESSION_REVOKED: u16 = 4001;
+/// Close code sent when the access token expired (refresh it, then reconnect).
+pub const WS_CLOSE_TOKEN_EXPIRED: u16 = 4002;
+
+/// Numbers behind a `quota_exceeded` error (feature `quota_details`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct QuotaInfo {
+    /// `vault` or `account`.
+    pub scope: String,
+    pub quota_bytes: i64,
+    /// Live bytes stored before the commit.
+    pub used_bytes: i64,
+    /// Net bytes the commit adds.
+    pub needed_bytes: i64,
+}
+
+impl QuotaInfo {
+    /// Bytes still free before the commit (never negative).
+    pub fn available_bytes(&self) -> i64 {
+        (self.quota_bytes - self.used_bytes).max(0)
+    }
+}
+
+/// `POST /v1/vaults/{id}/commit?dry_run=true` answer (feature `commit_preflight`): what the
+/// commit would do, checked inside the same transaction logic as a real commit and rolled
+/// back. Lets a client warn about conflicts or quota before uploading any blob.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CommitPreflightResponse {
+    pub vault_id: String,
+    pub latest_seq: i64,
+    /// True when the commit would succeed once `missing_blobs` are uploaded.
+    pub ok: bool,
+    /// Ops that would be applied (renames count as a delete plus a put).
+    pub would_commit: usize,
+    pub conflicts: Vec<ConflictDetail>,
+    /// Hashes the vault cannot use yet; upload them before the real commit.
+    pub missing_blobs: Vec<String>,
+    /// Set when the commit would exceed a quota.
+    pub quota: Option<QuotaInfo>,
+    /// Net change in live bytes the commit would make.
+    pub delta_bytes: i64,
+}
+
+/// One vault's position in the `hello` WebSocket message.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VaultSeq {
+    pub vault_id: String,
+    pub seq: i64,
+}
 
 /// Largest accepted `meta` string on a commit `put` op (bytes).
 pub const MAX_CLIENT_META_BYTES: usize = 512;
@@ -352,6 +416,18 @@ pub enum WsEvent {
         origin_device_id: Option<String>,
     },
     Pong,
+    /// First message on every connection (feature `ws_hello`): the current `seq` of every
+    /// vault the user can open, so a reconnecting client knows what is stale at once.
+    Hello {
+        vaults: Vec<VaultSeq>,
+        server_time: i64,
+    },
+    /// The server dropped events for this connection (it fell behind): compare every
+    /// vault's `seq` again (`HEAD /v1/vaults/{id}/seq`) instead of trusting missed pushes.
+    Resync {
+        reason: String,
+        vaults: Vec<VaultSeq>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

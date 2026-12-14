@@ -19,8 +19,7 @@ fn load_vault_info(conn: &Connection, vault_id: &str, role: VaultRole) -> AppRes
     conn.query_row(
         "SELECT v.id, v.name, v.e2ee, v.e2ee_salt, v.e2ee_check, v.archived, v.latest_seq,
                 v.quota_bytes, v.created_at, v.updated_at,
-                (SELECT COUNT(*) FROM files f WHERE f.vault_id = v.id AND f.deleted = 0),
-                (SELECT COALESCE(SUM(f.size), 0) FROM files f WHERE f.vault_id = v.id AND f.deleted = 0)
+                v.live_files, v.live_bytes
          FROM vaults v
          WHERE v.id = ?1",
         [vault_id],
@@ -60,8 +59,7 @@ pub async fn list_vaults(
                         CASE WHEN v.user_id = ?1 THEN 'owner' ELSE COALESCE(m.role, 'viewer') END AS role,
                         v.e2ee, v.e2ee_salt, v.e2ee_check, v.archived, v.latest_seq,
                         v.quota_bytes, v.created_at, v.updated_at,
-                        (SELECT COUNT(*) FROM files f WHERE f.vault_id = v.id AND f.deleted = 0),
-                        (SELECT COALESCE(SUM(f.size), 0) FROM files f WHERE f.vault_id = v.id AND f.deleted = 0)
+                        v.live_files, v.live_bytes
                  FROM vaults v
                  LEFT JOIN vault_members m ON m.vault_id = v.id AND m.user_id = ?1
                  WHERE v.user_id = ?1 OR m.user_id = ?1
@@ -71,8 +69,7 @@ pub async fn list_vaults(
                         CASE WHEN v.user_id = ?1 THEN 'owner' ELSE COALESCE(m.role, 'viewer') END AS role,
                         v.e2ee, v.e2ee_salt, v.e2ee_check, v.archived, v.latest_seq,
                         v.quota_bytes, v.created_at, v.updated_at,
-                        (SELECT COUNT(*) FROM files f WHERE f.vault_id = v.id AND f.deleted = 0),
-                        (SELECT COALESCE(SUM(f.size), 0) FROM files f WHERE f.vault_id = v.id AND f.deleted = 0)
+                        v.live_files, v.live_bytes
                  FROM vaults v
                  LEFT JOIN vault_members m ON m.vault_id = v.id AND m.user_id = ?1
                  WHERE (v.user_id = ?1 OR m.user_id = ?1) AND v.archived = 0

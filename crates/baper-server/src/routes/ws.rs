@@ -1,13 +1,27 @@
-use crate::auth::authenticate_access_token;
+use crate::auth::{authenticate_access_token, AuthContext};
+use crate::db::{now_secs, Db};
 use crate::error::{AppError, AppResult};
 use crate::state::AppState;
-use axum::extract::ws::{Message, WebSocket};
+use crate::ws_hub::HubMessage;
+use axum::extract::ws::{CloseFrame, Message, WebSocket};
 use axum::extract::{Query, State, WebSocketUpgrade};
 use axum::http::header::AUTHORIZATION;
 use axum::http::HeaderMap;
 use axum::response::Response;
-use baper_sync_proto::WsEvent;
+use baper_sync_proto::{VaultSeq, WsEvent, WS_CLOSE_SESSION_REVOKED, WS_CLOSE_TOKEN_EXPIRED};
+use rusqlite::OptionalExtension;
 use serde::Deserialize;
+use std::time::{Duration, Instant};
+use tokio::sync::broadcast::error::RecvError;
+
+/// Server → client ping interval; also how often the session is re-checked.
+const PING_EVERY: Duration = Duration::from_secs(30);
+/// Close a connection that sent nothing (not even a pong) for this long: a half-open TCP
+/// connection (sleeping laptop, NAT drop) would otherwise live forever.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(75);
+/// A peer that does not drain its socket within this time is dropped instead of
+/// blocking its task (and its subscription) forever.
+const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Deserialize)]
 pub struct WsQuery {
@@ -33,43 +47,141 @@ pub async fn ws_handler(
         .ok_or_else(|| AppError::Unauthorized("missing WebSocket access token".into()))?;
 
     let auth = authenticate_access_token(&state.db, &bearer).await?;
-    let hub = state.ws.clone();
-    Ok(ws.on_upgrade(move |socket| handle_socket(socket, hub, auth.user_id, auth.device_id)))
+    Ok(ws.on_upgrade(move |socket| handle_socket(socket, state, auth)))
 }
 
-async fn handle_socket(mut socket: WebSocket, hub: crate::ws_hub::WsHub, user_id: String, device_id: String) {
-    let mut rx = hub.subscribe(&user_id);
+/// Current `seq` of every non-archived vault the user owns or is a member of.
+pub(crate) async fn vault_seqs(db: &Db, user_id: &str) -> AppResult<Vec<VaultSeq>> {
+    let uid = user_id.to_string();
+    db.run_read(move |conn| {
+        let mut stmt = conn.prepare(
+            "SELECT v.id, v.latest_seq FROM vaults v
+             LEFT JOIN vault_members m ON m.vault_id = v.id AND m.user_id = ?1
+             WHERE (v.user_id = ?1 OR m.user_id = ?1) AND v.archived = 0
+             ORDER BY v.id",
+        )?;
+        let rows = stmt
+            .query_map([&uid], |r| Ok(VaultSeq { vault_id: r.get(0)?, seq: r.get(1)? }))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    })
+    .await
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Session {
+    Active,
+    Revoked,
+    Expired,
+}
+
+/// Re-check the device behind a socket: revocation (also by the CLI, from another process)
+/// and access-token expiry end the connection.
+async fn session_state(db: &Db, device_id: &str) -> AppResult<Session> {
+    let id = device_id.to_string();
+    db.run_read(move |conn| {
+        let row: Option<(Option<i64>, i64)> = conn
+            .query_row("SELECT revoked_at, access_expires_at FROM devices WHERE id = ?1", [&id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()?;
+        Ok(match row {
+            None | Some((Some(_), _)) => Session::Revoked,
+            Some((None, exp)) if exp <= now_secs() => Session::Expired,
+            Some(_) => Session::Active,
+        })
+    })
+    .await
+}
+
+async fn send(socket: &mut WebSocket, msg: Message) -> bool {
+    matches!(tokio::time::timeout(SEND_TIMEOUT, socket.send(msg)).await, Ok(Ok(())))
+}
+
+async fn send_event(socket: &mut WebSocket, ev: &WsEvent) -> bool {
+    match serde_json::to_string(ev) {
+        Ok(json) => send(socket, Message::Text(json.into())).await,
+        Err(_) => true,
+    }
+}
+
+async fn close(socket: &mut WebSocket, code: u16, reason: &'static str) {
+    let _ = send(socket, Message::Close(Some(CloseFrame { code, reason: reason.into() }))).await;
+}
+
+async fn handle_socket(mut socket: WebSocket, state: AppState, auth: AuthContext) {
+    let AuthContext { user_id, device_id, .. } = auth;
+    // Subscribe before reading seqs so no change between the two is missed.
+    let mut sub = state.ws.subscribe(&user_id);
     tracing::debug!(%user_id, %device_id, "ws client connected");
+
+    if let Ok(vaults) = vault_seqs(&state.db, &user_id).await {
+        if !send_event(&mut socket, &WsEvent::Hello { vaults, server_time: crate::db::now_ms() }).await {
+            return;
+        }
+    }
+
+    let mut ping = tokio::time::interval_at(tokio::time::Instant::now() + PING_EVERY, PING_EVERY);
+    ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut last_seen = Instant::now();
 
     loop {
         tokio::select! {
-            recv = rx.recv() => {
+            recv = sub.recv() => {
                 match recv {
-                    Ok(ev) => {
-                        if let Ok(json) = serde_json::to_string(&ev) {
-                            if socket.send(Message::Text(json.into())).await.is_err() {
-                                break;
-                            }
+                    Ok(HubMessage::Event(ev)) => {
+                        if !send_event(&mut socket, &ev).await {
+                            break;
                         }
                     }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                        tracing::warn!(%user_id, %device_id, skipped, "ws client lagged");
+                    Ok(HubMessage::Disconnect { device_id: target, code, reason }) => {
+                        if target.as_deref().is_none_or(|d| d == device_id) {
+                            close(&mut socket, code, reason).await;
+                            break;
+                        }
                     }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    Err(RecvError::Lagged(skipped)) => {
+                        tracing::warn!(%user_id, %device_id, skipped, "ws client lagged; asking it to resync");
+                        let vaults = vault_seqs(&state.db, &user_id).await.unwrap_or_default();
+                        let ev = WsEvent::Resync { reason: format!("{skipped} events dropped"), vaults };
+                        if !send_event(&mut socket, &ev).await {
+                            break;
+                        }
+                    }
+                    Err(RecvError::Closed) => break,
+                }
+            }
+            _ = ping.tick() => {
+                if last_seen.elapsed() > IDLE_TIMEOUT {
+                    tracing::debug!(%user_id, %device_id, "ws client idle; closing");
+                    break;
+                }
+                match session_state(&state.db, &device_id).await {
+                    Ok(Session::Revoked) => {
+                        close(&mut socket, WS_CLOSE_SESSION_REVOKED, "session_revoked").await;
+                        break;
+                    }
+                    Ok(Session::Expired) => {
+                        close(&mut socket, WS_CLOSE_TOKEN_EXPIRED, "token_expired").await;
+                        break;
+                    }
+                    Ok(Session::Active) | Err(_) => {}
+                }
+                if !send(&mut socket, Message::Ping(Default::default())).await {
+                    break;
                 }
             }
             incoming = socket.recv() => {
+                last_seen = Instant::now();
                 match incoming {
                     Some(Ok(Message::Ping(payload))) => {
-                        if socket.send(Message::Pong(payload)).await.is_err() {
+                        if !send(&mut socket, Message::Pong(payload)).await {
                             break;
                         }
                     }
                     Some(Ok(Message::Text(txt))) if txt.trim() == "ping" => {
-                        if let Ok(json) = serde_json::to_string(&WsEvent::Pong) {
-                            if socket.send(Message::Text(json.into())).await.is_err() {
-                                break;
-                            }
+                        if !send_event(&mut socket, &WsEvent::Pong).await {
+                            break;
                         }
                     }
                     Some(Ok(Message::Close(_))) | None => break,

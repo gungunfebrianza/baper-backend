@@ -10,6 +10,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ("002_platform", include_str!("../migrations/002_platform.sql")),
     ("003_vault_blobs_uploads", include_str!("../migrations/003_vault_blobs_uploads.sql")),
     ("004_account_security", include_str!("../migrations/004_account_security.sql")),
+    ("005_live_bytes", include_str!("../migrations/005_live_bytes.sql")),
 ];
 
 /// SQLite WAL database handle with 1 dedicated writer connection and a pool of
@@ -118,14 +119,30 @@ impl Db {
         F: FnOnce(&Connection) -> AppResult<T> + Send + 'static,
         T: Send + 'static,
     {
-        let readers = self.readers.clone();
-        let idx = self.next_reader.fetch_add(1, Ordering::Relaxed) % readers.len();
-        tokio::task::spawn_blocking(move || {
-            let guard = readers[idx].lock().map_err(|_| AppError::Internal("db reader lock poisoned".into()))?;
-            f(&guard)
-        })
-        .await
-        .map_err(AppError::internal)?
+        let db = self.clone();
+        tokio::task::spawn_blocking(move || db.with_read_conn(f)).await.map_err(AppError::internal)?
+    }
+
+    /// Synchronous access to a pooled read-only connection. Takes the first idle reader
+    /// (starting at a rotating index), and only waits on a busy one when all are busy, so a
+    /// slow query never stalls requests while other readers sit idle.
+    pub fn with_read_conn<F, T>(&self, f: F) -> AppResult<T>
+    where
+        F: FnOnce(&Connection) -> AppResult<T>,
+    {
+        let n = self.readers.len();
+        let start = self.next_reader.fetch_add(1, Ordering::Relaxed) % n;
+        for i in 0..n {
+            match self.readers[(start + i) % n].try_lock() {
+                Ok(guard) => return f(&guard),
+                Err(std::sync::TryLockError::WouldBlock) => {}
+                Err(std::sync::TryLockError::Poisoned(_)) => {
+                    return Err(AppError::Internal("db reader lock poisoned".into()))
+                }
+            }
+        }
+        let guard = self.readers[start].lock().map_err(|_| AppError::Internal("db reader lock poisoned".into()))?;
+        f(&guard)
     }
 
     /// Synchronous access to writer connection for CLI commands (`user`, `gc`, `backup`).
@@ -148,16 +165,33 @@ impl Db {
     }
 
     /// Perform an online SQLite backup to `dest` using SQLite's native backup API.
+    ///
+    /// The source is a dedicated read-only connection, copied in a single step: in WAL mode
+    /// that is one consistent read snapshot and never takes the writer lock, so commits keep
+    /// flowing during a backup of any size. (Stepping page batches would restart the copy
+    /// whenever another connection writes, and holding the writer would stall every commit.)
     pub fn backup_to(&self, dest: &Path) -> AppResult<()> {
         if let Some(parent) = dest.parent() {
             std::fs::create_dir_all(parent)?;
         }
+        let src = Connection::open_with_flags(
+            &self.path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        src.busy_timeout(Duration::from_secs(10))?;
         let mut dst = Connection::open(dest)?;
-        self.with_conn(|src| {
-            let backup = rusqlite::backup::Backup::new(src, &mut dst)?;
-            backup.run_to_completion(100, Duration::from_millis(10), None)?;
-            Ok(())
-        })
+        let backup = rusqlite::backup::Backup::new(&src, &mut dst)?;
+        loop {
+            match backup.step(-1)? {
+                rusqlite::backup::StepResult::Done => break,
+                rusqlite::backup::StepResult::More => {}
+                rusqlite::backup::StepResult::Busy | rusqlite::backup::StepResult::Locked => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                _ => std::thread::sleep(Duration::from_millis(50)),
+            }
+        }
+        Ok(())
     }
 }
 
@@ -194,6 +228,53 @@ mod tests {
         let bak = dir.path().join("backup.db");
         db.backup_to(&bak).unwrap();
         assert!(bak.is_file());
+    }
+
+    /// Backups read from their own connection: a long-held writer does not delay them.
+    #[test]
+    fn backup_does_not_wait_for_the_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("baper.db")).unwrap();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let db_w = db.clone();
+        let writer = std::thread::spawn(move || {
+            db_w.with_conn(|c| {
+                c.execute_batch("CREATE TABLE t (x); INSERT INTO t VALUES (1);")?;
+                started_tx.send(()).unwrap();
+                std::thread::sleep(Duration::from_millis(800));
+                Ok(())
+            })
+            .unwrap();
+        });
+        started_rx.recv().unwrap();
+        let t0 = std::time::Instant::now();
+        db.backup_to(&dir.path().join("b.db")).unwrap();
+        assert!(t0.elapsed() < Duration::from_millis(600), "backup waited for the writer: {:?}", t0.elapsed());
+        writer.join().unwrap();
+    }
+
+    /// A slow query on one reader does not stall reads that could use another.
+    #[test]
+    fn busy_reader_is_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open_with_readers(&dir.path().join("baper.db"), 2).unwrap();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let db_r = db.clone();
+        let slow = std::thread::spawn(move || {
+            db_r.with_read_conn(|_| {
+                started_tx.send(()).unwrap();
+                std::thread::sleep(Duration::from_millis(800));
+                Ok(())
+            })
+            .unwrap();
+        });
+        started_rx.recv().unwrap();
+        let t0 = std::time::Instant::now();
+        for _ in 0..6 {
+            db.with_read_conn(|c| Ok(c.query_row("SELECT 1", [], |r| r.get::<_, i64>(0))?)).unwrap();
+        }
+        assert!(t0.elapsed() < Duration::from_millis(400), "reads queued behind the busy reader");
+        slow.join().unwrap();
     }
 
     #[test]

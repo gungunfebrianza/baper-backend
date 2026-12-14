@@ -7,6 +7,7 @@ use crate::state::AppState;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
+use baper_sync_proto::WS_CLOSE_SESSION_REVOKED;
 use baper_sync_proto::{
     AuthTokensResponse, ChangePasswordRequest, DeviceInfo, LoginRequest, RefreshRequest, RegisterInviteRequest,
     RenameDeviceRequest,
@@ -274,6 +275,7 @@ pub async fn revoke_device(
 ) -> AppResult<StatusCode> {
     let now = now_ms();
     let user_id = auth.user_id.clone();
+    let revoked_id = device_id.clone();
     let revoked_name = state
         .db
         .run(move |conn| {
@@ -297,6 +299,8 @@ pub async fn revoke_device(
     // `device_name` names the revoked device; the origin is the device that revoked it.
     let ctx = EventCtx::from_request(&headers, &ip).device(Some(&auth.device_id), Some(&revoked_name));
     security::record_event(&state, &auth.user_id, kind::DEVICE_REVOKED, ctx).await;
+    // Open sockets of the revoked device stop receiving anything right away.
+    state.ws.disconnect_device(&auth.user_id, &revoked_id, WS_CLOSE_SESSION_REVOKED, "session_revoked");
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -350,6 +354,7 @@ pub async fn rename_device(
 /// `POST /v1/auth/logout` — revoke the current device session.
 pub async fn logout(State(state): State<AppState>, auth: AuthContext) -> AppResult<StatusCode> {
     let now = now_ms();
+    let (user_id, device_id) = (auth.user_id.clone(), auth.device_id.clone());
     state
         .db
         .run(move |conn| {
@@ -360,6 +365,7 @@ pub async fn logout(State(state): State<AppState>, auth: AuthContext) -> AppResu
             Ok(())
         })
         .await?;
+    state.ws.disconnect_device(&user_id, &device_id, WS_CLOSE_SESSION_REVOKED, "signed_out");
     Ok(StatusCode::NO_CONTENT)
 }
 

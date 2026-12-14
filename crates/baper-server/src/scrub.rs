@@ -1,0 +1,154 @@
+//! Continuous blob scrubbing: re-hash a rotating slice of the blob store so bit rot or a
+//! torn write is found long before a restore needs the file.
+//!
+//! A blob whose content no longer matches its SHA-256 (or its recorded size) is moved to
+//! `<blobs>/.quarantine/`. It then counts as missing, so `POST .../blobs/missing` asks
+//! clients to upload it again, and the next upload of the same content heals the store.
+//! Read errors are only reported (they may be transient); nothing is quarantined for them.
+
+use crate::blobs::{hash_blob_file, BlobStore};
+use crate::db::Db;
+use crate::error::AppResult;
+use serde::Serialize;
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ScrubReport {
+    pub checked: usize,
+    pub checked_bytes: u64,
+    /// Content did not match the hash or size: quarantined (unless `dry_run`).
+    pub corrupt: Vec<String>,
+    /// Row exists but the file is gone.
+    pub missing: Vec<String>,
+    /// Could not be read (I/O error); left in place.
+    pub unreadable: Vec<String>,
+    /// The rotation reached the end of the store and starts over next time.
+    pub wrapped: bool,
+}
+
+/// Verify up to `limit` blobs after `cursor` (hash order), advancing `cursor`; an empty
+/// cursor starts from the beginning. With `quarantine`, corrupt files are moved away.
+pub fn scrub_batch(
+    db: &Db,
+    blobs: &BlobStore,
+    cursor: &mut String,
+    limit: usize,
+    quarantine: bool,
+) -> AppResult<ScrubReport> {
+    let after = cursor.clone();
+    let rows: Vec<(String, i64)> = db.with_read_conn(|c| {
+        let mut s = c.prepare("SELECT hash, raw_size FROM blobs WHERE hash > ?1 ORDER BY hash LIMIT ?2")?;
+        let rows = s
+            .query_map(rusqlite::params![after, limit as i64], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    })?;
+    let mut report = ScrubReport { wrapped: rows.len() < limit, ..Default::default() };
+    *cursor = if report.wrapped { String::new() } else { rows.last().map(|r| r.0.clone()).unwrap_or_default() };
+
+    // A row GC removed after the listing above is not "missing"; re-check before reporting.
+    let still_recorded = |hash: &str| -> bool {
+        db.with_read_conn(|c| {
+            Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM blobs WHERE hash = ?1)", [hash], |r| r.get(0))?)
+        })
+        .unwrap_or(true)
+    };
+    for (hash, raw_size) in rows {
+        let path = blobs.blob_path(&hash)?;
+        if !path.is_file() {
+            if still_recorded(&hash) {
+                report.missing.push(hash);
+            }
+            continue;
+        }
+        match hash_blob_file(&path) {
+            Ok((actual, len)) => {
+                report.checked += 1;
+                report.checked_bytes += len;
+                if actual != hash || len as i64 != raw_size {
+                    tracing::error!(%hash, %actual, len, raw_size, "blob failed scrub: content does not match");
+                    if quarantine {
+                        match blobs.quarantine(&hash) {
+                            Ok(dest) => tracing::warn!(%hash, dest = %dest.display(), "corrupt blob quarantined"),
+                            Err(e) => tracing::error!(%hash, error = %e, "could not quarantine corrupt blob"),
+                        }
+                    }
+                    report.corrupt.push(hash);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if still_recorded(&hash) {
+                    report.missing.push(hash);
+                }
+            }
+            Err(e) => {
+                // zstd frame errors surface as InvalidData/Other: the stored file is damaged.
+                if matches!(e.kind(), std::io::ErrorKind::InvalidData | std::io::ErrorKind::UnexpectedEof) {
+                    tracing::error!(%hash, error = %e, "blob failed scrub: cannot be decoded");
+                    if quarantine {
+                        let _ = blobs.quarantine(&hash);
+                    }
+                    report.corrupt.push(hash);
+                } else {
+                    tracing::warn!(%hash, error = %e, "blob could not be read during scrub");
+                    report.unreadable.push(hash);
+                }
+            }
+        }
+    }
+    crate::metrics::record_scrub(&report);
+    Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use baper_sync_proto::sha256_hex;
+    use rusqlite::params;
+
+    #[tokio::test]
+    async fn detects_and_quarantines_corrupt_blobs_and_rotates() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("baper.db")).unwrap();
+        let blobs = BlobStore::open(&dir.path().join("blobs"), 1 << 20, 3).unwrap();
+        let mut hashes = Vec::new();
+        for i in 0..3 {
+            let data = format!("blob number {i} with some text in it").into_bytes();
+            let h = sha256_hex(&data);
+            let st = blobs.put_bytes(&h, bytes::Bytes::from(data)).await.unwrap();
+            db.with_conn(|c| {
+                c.execute(
+                    "INSERT INTO blobs (hash, raw_size, stored_size, compressed, created_at) VALUES (?1, ?2, ?3, 0, 0)",
+                    params![h, st.raw_size, st.stored_size],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+            hashes.push(h);
+        }
+        hashes.sort();
+        // Flip a byte in the middle blob (stored raw: BRAW header + bytes).
+        let victim = hashes[1].clone();
+        let p = blobs.blob_path(&victim).unwrap();
+        let mut bytes = std::fs::read(&p).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xff;
+        std::fs::write(&p, bytes).unwrap();
+
+        let mut cursor = String::new();
+        let first = scrub_batch(&db, &blobs, &mut cursor, 2, true).unwrap();
+        assert_eq!(first.checked, 2);
+        assert_eq!(first.corrupt, vec![victim.clone()]);
+        assert!(!first.wrapped);
+        assert!(!blobs.exists(&victim), "corrupt blob moved out of the store");
+        assert_eq!(std::fs::read_dir(blobs.root().join(".quarantine")).unwrap().count(), 1);
+
+        let second = scrub_batch(&db, &blobs, &mut cursor, 2, true).unwrap();
+        assert_eq!(second.checked, 1);
+        assert!(second.wrapped && cursor.is_empty());
+
+        // Next rotation reports the quarantined blob as missing (clients will re-upload it).
+        let third = scrub_batch(&db, &blobs, &mut cursor, 10, true).unwrap();
+        assert_eq!(third.missing, vec![victim]);
+        assert!(third.corrupt.is_empty());
+    }
+}

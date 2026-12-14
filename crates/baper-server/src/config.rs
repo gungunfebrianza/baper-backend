@@ -73,6 +73,9 @@ pub struct ServerConfig {
     pub mail_command: Option<String>,
     /// `From:` header of emails sent through `mail_command`.
     pub mail_from: String,
+    /// Blobs re-hashed per hour by the background scrubber (0 = off, default: 360).
+    /// Corrupt blobs are quarantined so clients re-upload them.
+    pub scrub_blobs_per_hour: u64,
 }
 
 impl Default for ServerConfig {
@@ -109,6 +112,7 @@ impl Default for ServerConfig {
             metrics_allow: String::new(),
             mail_command: None,
             mail_from: "Baper <baper@localhost>".into(),
+            scrub_blobs_per_hour: 360,
         }
     }
 }
@@ -155,6 +159,11 @@ impl ServerConfig {
         if let Ok(v) = std::env::var("BAPER_AUTO_GC_HOURS") {
             if let Ok(n) = v.parse() {
                 cfg.auto_gc_hours = n;
+            }
+        }
+        if let Ok(v) = std::env::var("BAPER_SCRUB_BLOBS_PER_HOUR") {
+            if let Ok(n) = v.trim().parse() {
+                cfg.scrub_blobs_per_hour = n;
             }
         }
         if let Ok(v) = std::env::var("BAPER_AUTO_BACKUP_HOURS") {

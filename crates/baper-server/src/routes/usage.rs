@@ -20,7 +20,7 @@ pub struct UsageSummary {
 pub async fn get_usage(State(state): State<AppState>, auth: AuthContext) -> AppResult<Json<UsageSummary>> {
     let summary = state
         .db
-        .run(move |conn| {
+        .run_read(move |conn| {
             let quota_bytes: Option<i64> =
                 conn.query_row("SELECT quota_bytes FROM users WHERE id = ?1", [&auth.user_id], |r| r.get(0))?;
             let vault_count: i64 = conn.query_row(
@@ -29,10 +29,7 @@ pub async fn get_usage(State(state): State<AppState>, auth: AuthContext) -> AppR
                 |r| r.get(0),
             )?;
             let (file_count, total_bytes): (i64, i64) = conn.query_row(
-                "SELECT COUNT(*), COALESCE(SUM(f.size), 0)
-                 FROM files f
-                 JOIN vaults v ON v.id = f.vault_id
-                 WHERE v.user_id = ?1 AND f.deleted = 0",
+                "SELECT COALESCE(SUM(live_files), 0), COALESCE(SUM(live_bytes), 0) FROM vaults WHERE user_id = ?1",
                 [&auth.user_id],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?;

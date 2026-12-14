@@ -126,6 +126,16 @@ enum BlobsAction {
         #[arg(long)]
         apply: bool,
     },
+    /// Re-hash stored blobs against their SHA-256 and recorded size; corrupt ones are moved
+    /// to `<blobs>/.quarantine/` (clients then re-upload them) unless --dry-run
+    Scrub {
+        /// Only report corrupt blobs; move nothing
+        #[arg(long)]
+        dry_run: bool,
+        /// Stop after this many blobs (default: all)
+        #[arg(long)]
+        limit: Option<usize>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -212,7 +222,59 @@ async fn run(command: Command, cfg: ServerConfig) -> Result<(), Box<dyn std::err
             let max_blocking_threads = cfg.max_blocking_threads;
             let metrics_enabled = cfg.metrics_token.is_some();
 
+            let scrub_per_hour = cfg.scrub_blobs_per_hour;
             let state = AppState::open(cfg)?;
+
+            // Uploads in flight when the previous process died left files in `.tmp/`.
+            let (swept, swept_bytes) = state.blobs.sweep_tmp(Duration::from_secs(300), false);
+            if swept > 0 {
+                tracing::info!(files = swept, bytes = swept_bytes, "removed leftover temp files");
+            }
+
+            // Background blob scrubber: a rotating slice every 5 minutes.
+            if scrub_per_hour > 0 {
+                let db = state.db.clone();
+                let blobs = state.blobs.clone();
+                let webhook = alert_webhook.clone();
+                let per_tick = scrub_per_hour.div_ceil(12).max(1) as usize;
+                tokio::spawn(async move {
+                    let mut interval = tokio::time::interval(Duration::from_secs(300));
+                    interval.tick().await;
+                    let mut cursor = String::new();
+                    loop {
+                        interval.tick().await;
+                        let (db_c, blobs_c, mut cur) = (db.clone(), blobs.clone(), std::mem::take(&mut cursor));
+                        let res = tokio::task::spawn_blocking(move || {
+                            baper_server::scrub::scrub_batch(&db_c, &blobs_c, &mut cur, per_tick, true)
+                                .map(|r| (r, cur))
+                        })
+                        .await;
+                        match res {
+                            Ok(Ok((rep, cur))) => {
+                                cursor = cur;
+                                if !rep.corrupt.is_empty() || !rep.missing.is_empty() {
+                                    let msg = format!(
+                                        "blob scrub found {} corrupt (quarantined) and {} missing blob(s): {}",
+                                        rep.corrupt.len(),
+                                        rep.missing.len(),
+                                        rep.corrupt
+                                            .iter()
+                                            .chain(&rep.missing)
+                                            .take(10)
+                                            .cloned()
+                                            .collect::<Vec<_>>()
+                                            .join(", ")
+                                    );
+                                    tracing::error!("{msg}");
+                                    ops::alert_if_configured(webhook.as_deref(), "blob_corrupt", &msg).await;
+                                }
+                            }
+                            Ok(Err(e)) => tracing::error!(error = %e, "blob scrub failed"),
+                            Err(e) => tracing::error!(error = %e, "blob scrub join error"),
+                        }
+                    }
+                });
+            }
 
             // Scheduled background GC task
             if auto_gc_hours > 0 {
@@ -508,6 +570,38 @@ async fn run(command: Command, cfg: ServerConfig) -> Result<(), Box<dyn std::err
             }
             if !report.failed.is_empty() {
                 return Err(format!("{} blob(s) could not be read or rewritten", report.failed.len()).into());
+            }
+        }
+        Command::Blobs { action: BlobsAction::Scrub { dry_run, limit } } => {
+            let state = AppState::open(cfg)?;
+            let (mut cursor, mut left) = (String::new(), limit.unwrap_or(usize::MAX));
+            let (mut checked, mut bytes) = (0usize, 0u64);
+            let (mut corrupt, mut missing, mut unreadable) = (Vec::new(), Vec::new(), Vec::new());
+            while left > 0 {
+                let batch = left.min(500);
+                let r = baper_server::scrub::scrub_batch(&state.db, &state.blobs, &mut cursor, batch, !dry_run)?;
+                checked += r.checked;
+                bytes += r.checked_bytes;
+                left -= batch.min(left);
+                corrupt.extend(r.corrupt);
+                missing.extend(r.missing);
+                unreadable.extend(r.unreadable);
+                if r.wrapped {
+                    break;
+                }
+            }
+            println!("{checked} blob(s) verified ({bytes} bytes)");
+            for h in &corrupt {
+                println!("CORRUPT {h}{}", if dry_run { "" } else { " (quarantined)" });
+            }
+            for h in &missing {
+                println!("MISSING {h}");
+            }
+            for h in &unreadable {
+                println!("UNREADABLE {h}");
+            }
+            if !corrupt.is_empty() || !missing.is_empty() {
+                return Err(format!("{} corrupt and {} missing blob(s)", corrupt.len(), missing.len()).into());
             }
         }
         Command::PurgeExcluded { vault, dry_run } => {

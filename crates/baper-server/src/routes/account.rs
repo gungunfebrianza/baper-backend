@@ -230,6 +230,9 @@ pub async fn password_reset_confirm(
     let done = res?;
     tracing::info!(revoked_devices = done.revoked_devices, "password reset completed");
     security::record_event(&state, &done.user_id, kind::PASSWORD_RESET, ctx).await;
+    // Every session was revoked: close all of the user's sockets (after the event above,
+    // so devices can tell the user why they were signed out).
+    state.ws.disconnect_user(&done.user_id, baper_sync_proto::WS_CLOSE_SESSION_REVOKED, "password_reset");
     Ok(StatusCode::NO_CONTENT)
 }
 

@@ -138,7 +138,9 @@ pub async fn restore_revision(
     let (committed, members) = state
         .db
         .run(move |conn| {
-            let tx = conn.transaction()?;
+            // IMMEDIATE: the blob check below and the write happen under SQLite's write
+            // lock, which excludes a garbage collector in another process (CLI `gc`).
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             verify_vault_role(&tx, &vault_id, &auth.user_id, VaultRole::Editor)?;
             let path = normalize_path_for(&req.path, vault_is_e2ee(&tx, &vault_id)?)?;
 
@@ -181,12 +183,7 @@ pub async fn restore_revision(
                 return Err(AppError::NotFound(format!("blob {hash} for revision {} was already pruned", req.rev)));
             }
 
-            let cur_rev: i64 = tx
-                .query_row("SELECT rev FROM files WHERE vault_id = ?1 AND path = ?2", params![&vault_id, &path], |r| {
-                    r.get(0)
-                })
-                .optional()?
-                .unwrap_or(0);
+            let cur_rev: i64 = crate::routes::sync::fetch_file_or_purged(&tx, &vault_id, &path)?.map_or(0, |c| c.rev);
             let latest_seq: i64 =
                 tx.query_row("SELECT latest_seq FROM vaults WHERE id = ?1", [&vault_id], |r| r.get(0))?;
 

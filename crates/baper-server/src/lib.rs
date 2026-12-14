@@ -9,6 +9,7 @@ pub mod metrics;
 pub mod ops;
 pub mod rate_limit;
 pub mod routes;
+pub mod scrub;
 pub mod security;
 pub mod state;
 pub mod totp;

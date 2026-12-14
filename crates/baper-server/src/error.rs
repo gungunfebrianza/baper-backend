@@ -23,6 +23,9 @@ pub enum AppError {
     PayloadTooLarge(String),
     #[error("{0}")]
     QuotaExceeded(String),
+    /// 507 `quota_exceeded` with the numbers a client needs to tell the user what to free.
+    #[error("{} storage quota of {} bytes exceeded", .0.scope, .0.quota_bytes)]
+    QuotaDetail(QuotaInfo),
     #[error("rate limit exceeded")]
     TooManyRequests,
     /// 429 with an explicit `Retry-After` (seconds, at least 1).
@@ -98,6 +101,18 @@ impl IntoResponse for AppError {
                 (StatusCode::PAYLOAD_TOO_LARGE, Json(ErrorBody { error: msg, code: "payload_too_large".into() }))
                     .into_response()
             }
+            Self::QuotaDetail(q) => {
+                let body = serde_json::json!({
+                    "error": format!("{} storage quota of {} bytes exceeded", q.scope, q.quota_bytes),
+                    "code": "quota_exceeded",
+                    "scope": q.scope,
+                    "quota_bytes": q.quota_bytes,
+                    "used_bytes": q.used_bytes,
+                    "needed_bytes": q.needed_bytes,
+                    "available_bytes": q.available_bytes(),
+                });
+                (StatusCode::INSUFFICIENT_STORAGE, Json(body)).into_response()
+            }
             Self::QuotaExceeded(msg) => {
                 (StatusCode::INSUFFICIENT_STORAGE, Json(ErrorBody { error: msg, code: "quota_exceeded".into() }))
                     .into_response()
@@ -136,6 +151,8 @@ fn rate_limited_response(message: String, retry_after_secs: u64) -> Response {
 }
 
 pub type AppResult<T> = Result<T, AppError>;
+
+pub use baper_sync_proto::QuotaInfo;
 
 #[cfg(test)]
 mod tests {

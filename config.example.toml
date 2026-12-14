@@ -29,8 +29,13 @@ backup_keep = 7
 # Copy new blob files into <backup_dir>/blobs/ with each backup (incremental; the folder then
 # restores the whole server). Each backup DB is checked with PRAGMA integrity_check.
 backup_blobs = true
-# JSON POST when a backup / integrity check fails (Slack/Discord/ntfy-style `text`/`content`)
+# JSON POST when a backup / integrity check fails or the scrubber finds a corrupt blob
+# (Slack/Discord/ntfy-style `text`/`content`)
 # alert_webhook = "https://hooks.example.com/..."
+
+# Background blob scrubber: blobs re-hashed per hour (a rotating slice every 5 minutes; 0 = off).
+# Corrupt blobs move to <data_dir>/blobs/.quarantine/ and clients are asked to upload them again.
+scrub_blobs_per_hour = 360
 
 # Prometheus metrics at GET /metrics: requests with "Authorization: Bearer <token>", plus direct
 # (non-proxied) requests from loopback or from the CIDRs in metrics_allow.

@@ -379,7 +379,12 @@ async fn security_events_new_device_login_revoke_and_ws_push() {
     assert_eq!(r.status, StatusCode::OK);
     let new_dev = r.body["device_id"].as_str().unwrap().to_string();
     match rx.recv().await.unwrap() {
-        WsEvent::SecurityEvent { kind, device_name, created_at, origin_device_id } => {
+        baper_server::ws_hub::HubMessage::Event(WsEvent::SecurityEvent {
+            kind,
+            device_name,
+            created_at,
+            origin_device_id,
+        }) => {
             assert_eq!(kind, "login_new_device");
             assert_eq!(device_name.as_deref(), Some("Travel laptop"));
             assert!(created_at > 0);
