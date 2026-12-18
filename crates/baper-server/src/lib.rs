@@ -215,9 +215,14 @@ async fn healthz(State(state): State<AppState>) -> Json<HealthResponse> {
     Json(build_health(&state).await)
 }
 
-/// Readiness probe for Docker/orchestrators: 200 when DB and blob storage are healthy,
-/// 503 `service_unavailable` when either is degraded.
+/// Readiness probe for Docker/orchestrators: 200 when DB and blob storage are healthy and
+/// the server is not draining; 503 `service_unavailable` when degraded or shutting down.
 async fn readyz(State(state): State<AppState>) -> error::AppResult<Json<HealthResponse>> {
+    if state.shutting_down.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err(error::AppError::new(error::ErrorCode::ServiceUnavailable, "server is shutting down")
+            .retry_after(5)
+            .with("shutting_down", true));
+    }
     let health = build_health(&state).await;
     if health.db_ok && health.blobs_ok {
         Ok(Json(health))

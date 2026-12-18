@@ -6,7 +6,8 @@ use crate::routes::blobs::blob_available;
 use crate::routes::coded;
 use crate::state::AppState;
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::header::{ETAG, IF_NONE_MATCH};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use baper_sync_proto::paths::{case_fold_key, normalize_e2ee_vault_path, normalize_vault_path};
@@ -19,6 +20,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::Deserialize;
 
 const MAX_COMMIT_OPS: usize = 500;
+const MAX_MANIFEST_PAGE_LIMIT: usize = 5_000;
 
 #[derive(Debug, Deserialize)]
 pub struct ManifestQuery {
@@ -27,15 +29,29 @@ pub struct ManifestQuery {
     /// Unix ms: return the vault as it was at that moment (feature `manifest_at`). Must be
     /// within the `retention_days` window, whose starting state GC always keeps.
     pub at: Option<i64>,
+    /// Optional path cursor for paginated manifest reads (feature `manifest_pagination`).
+    pub after: Option<String>,
+    /// Optional page size (1..=5000); when omitted, the full manifest is returned as before.
+    pub limit: Option<usize>,
 }
 
-/// `GET /v1/vaults/{id}/manifest` — full vault snapshot at current `seq` for initial clone.
+fn etag_matches(if_none_match: &str, etag: &str) -> bool {
+    let target = etag.trim().strip_prefix("W/").unwrap_or(etag.trim());
+    if_none_match.split(',').any(|part| {
+        let p = part.trim();
+        p == "*" || p.strip_prefix("W/").unwrap_or(p) == target
+    })
+}
+
+/// `GET /v1/vaults/{id}/manifest` — full (or cursor-paginated) vault snapshot at current `seq`.
+/// Sends `ETag: "seq-<N>"` and honours `If-None-Match` (`304 Not Modified`, zero row scan).
 pub async fn get_manifest(
     State(state): State<AppState>,
     auth: AuthContext,
     Path(vault_id): Path<String>,
     Query(q): Query<ManifestQuery>,
-) -> AppResult<Json<ManifestResponse>> {
+    headers: HeaderMap,
+) -> AppResult<Response> {
     if let Some(at) = q.at {
         let oldest = now_ms() - (state.config.retention_days as i64) * 24 * 3600 * 1000;
         if at < oldest {
@@ -51,41 +67,104 @@ pub async fn get_manifest(
                 verify_vault_role(conn, &vault_id, &auth.user_id, VaultRole::Viewer)?;
                 manifest_at(conn, vault_id, at, include_deleted)
             })
-            .await?;
-        return Ok(Json(resp));
+            .await
+            .context("get_manifest: load historical manifest")?;
+        return Ok(Json(resp).into_response());
     }
-    let resp = state
+
+    let if_none_match = headers.get(IF_NONE_MATCH).and_then(|v| v.to_str().ok()).map(str::to_string);
+    let paginated = q.limit.is_some() || q.after.is_some();
+    let page_limit = q.limit.map(|l| l.clamp(1, MAX_MANIFEST_PAGE_LIMIT));
+    let after = q.after.unwrap_or_default();
+    let include_deleted = q.include_deleted;
+
+    enum ManifestOutcome {
+        NotModified(String),
+        Full(ManifestResponse, Option<String>),
+    }
+
+    let outcome = state
         .db
-        .run_read(move |conn| {
+        .run_read(move |conn| -> AppResult<ManifestOutcome> {
             verify_vault_role(conn, &vault_id, &auth.user_id, VaultRole::Viewer)?;
             let seq: i64 = conn.query_row("SELECT latest_seq FROM vaults WHERE id = ?1", [&vault_id], |r| r.get(0))?;
-            let sql = if q.include_deleted {
-                "SELECT path, rev, hash, size, mtime_ms, deleted, updated_by, updated_at, meta
-                 FROM files WHERE vault_id = ?1 ORDER BY path ASC"
+            let etag = if !paginated {
+                let tag = format!("\"seq-{seq}{}\"", if include_deleted { "-all" } else { "" });
+                if if_none_match.as_deref().is_some_and(|inm| etag_matches(inm, &tag)) {
+                    return Ok(ManifestOutcome::NotModified(tag));
+                }
+                Some(tag)
             } else {
-                "SELECT path, rev, hash, size, mtime_ms, deleted, updated_by, updated_at, meta
-                 FROM files WHERE vault_id = ?1 AND deleted = 0 ORDER BY path ASC"
+                None
             };
-            let mut stmt = conn.prepare(sql)?;
-            let files = stmt
-                .query_map([&vault_id], |r| {
-                    Ok(FileEntry {
-                        path: r.get(0)?,
-                        rev: r.get(1)?,
-                        hash: r.get(2)?,
-                        size: r.get(3)?,
-                        mtime_ms: r.get(4)?,
-                        deleted: r.get::<_, i64>(5)? != 0,
-                        updated_by: r.get(6)?,
-                        updated_at: r.get(7)?,
-                        meta: r.get(8)?,
-                    })
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(ManifestResponse { vault_id, seq, files })
+
+            let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<FileEntry> {
+                Ok(FileEntry {
+                    path: r.get(0)?,
+                    rev: r.get(1)?,
+                    hash: r.get(2)?,
+                    size: r.get(3)?,
+                    mtime_ms: r.get(4)?,
+                    deleted: r.get::<_, i64>(5)? != 0,
+                    updated_by: r.get(6)?,
+                    updated_at: r.get(7)?,
+                    meta: r.get(8)?,
+                })
+            };
+
+            let (files, has_more, next_cursor) = if let Some(limit) = page_limit {
+                let sql = if include_deleted {
+                    "SELECT path, rev, hash, size, mtime_ms, deleted, updated_by, updated_at, meta
+                     FROM files WHERE vault_id = ?1 AND path > ?2 ORDER BY path ASC LIMIT ?3"
+                } else {
+                    "SELECT path, rev, hash, size, mtime_ms, deleted, updated_by, updated_at, meta
+                     FROM files WHERE vault_id = ?1 AND deleted = 0 AND path > ?2 ORDER BY path ASC LIMIT ?3"
+                };
+                let mut stmt = conn.prepare(sql)?;
+                let mut rows = stmt
+                    .query_map(params![&vault_id, &after, (limit + 1) as i64], map_row)?
+                    .collect::<Result<Vec<_>, _>>()?;
+                let more = rows.len() > limit;
+                if more {
+                    rows.truncate(limit);
+                }
+                let cursor = if more { rows.last().map(|f| f.path.clone()) } else { None };
+                (rows, Some(more), cursor)
+            } else {
+                let sql = if include_deleted {
+                    "SELECT path, rev, hash, size, mtime_ms, deleted, updated_by, updated_at, meta
+                     FROM files WHERE vault_id = ?1 AND path > ?2 ORDER BY path ASC"
+                } else {
+                    "SELECT path, rev, hash, size, mtime_ms, deleted, updated_by, updated_at, meta
+                     FROM files WHERE vault_id = ?1 AND deleted = 0 AND path > ?2 ORDER BY path ASC"
+                };
+                let mut stmt = conn.prepare(sql)?;
+                let rows = stmt.query_map(params![&vault_id, &after], map_row)?.collect::<Result<Vec<_>, _>>()?;
+                (rows, None, None)
+            };
+            Ok(ManifestOutcome::Full(ManifestResponse { vault_id, seq, files, has_more, next_cursor }, etag))
         })
-        .await?;
-    Ok(Json(resp))
+        .await
+        .context("get_manifest: load manifest")?;
+
+    match outcome {
+        ManifestOutcome::NotModified(tag) => {
+            let mut resp = StatusCode::NOT_MODIFIED.into_response();
+            if let Ok(v) = HeaderValue::from_str(&tag) {
+                resp.headers_mut().insert(ETAG, v);
+            }
+            Ok(resp)
+        }
+        ManifestOutcome::Full(body, etag) => {
+            let mut resp = Json(body).into_response();
+            if let Some(tag) = etag {
+                if let Ok(v) = HeaderValue::from_str(&tag) {
+                    resp.headers_mut().insert(ETAG, v);
+                }
+            }
+            Ok(resp)
+        }
+    }
 }
 
 /// The vault as it was at `at` (Unix ms): for every path its newest revision recorded at or
@@ -127,7 +206,7 @@ fn manifest_at(conn: &Connection, vault_id: String, at: i64, include_deleted: bo
         })?
         .filter(|e| include_deleted || e.as_ref().map_or(true, |f| !f.deleted))
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(ManifestResponse { vault_id, seq, files })
+    Ok(ManifestResponse { vault_id, seq, files, has_more: None, next_cursor: None })
 }
 
 /// Whether `vault_id` is an E2EE vault (its paths are cipher text).
@@ -385,6 +464,10 @@ fn apply_ops(
                     "INSERT INTO revisions (vault_id, path, rev, hash, size, mtime_ms, deleted, device_id, created_at, meta)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8, ?9)",
                     params![vault_id, path, next_rev, hash, size, mtime_ms, device_id, now, meta],
+                )?;
+                tx.execute(
+                    "UPDATE vault_blobs SET committed = 1 WHERE vault_id = ?1 AND hash = ?2 AND committed = 0",
+                    params![vault_id, hash],
                 )?;
                 out.committed.push(CommittedFile { path, rev: next_rev, seq: latest_seq, deleted: false });
             }

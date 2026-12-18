@@ -32,10 +32,7 @@ pub fn prepare<T: Serialize>(headers: &HeaderMap, payload: &T) -> AppResult<Opti
     let Some(raw) = headers.get(IDEMPOTENCY_KEY_HEADER) else {
         return Ok(None);
     };
-    let key = raw
-        .to_str()
-        .map(str::trim)
-        .map_err(|_| AppError::bad_request("Idempotency-Key must be valid ASCII"))?;
+    let key = raw.to_str().map(str::trim).map_err(|_| AppError::bad_request("Idempotency-Key must be valid ASCII"))?;
     if key.is_empty() || key.len() > MAX_KEY_LEN || !key.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
         return Err(AppError::bad_request(format!(
             "Idempotency-Key must be 1..={MAX_KEY_LEN} printable ASCII characters without spaces"

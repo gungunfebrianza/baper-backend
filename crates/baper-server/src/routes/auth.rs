@@ -105,51 +105,54 @@ async fn login_inner(state: &AppState, email: String, req: LoginRequest) -> AppR
     let password = req.password;
     let totp_code = req.totp.filter(|c| !c.trim().is_empty());
 
-    tokio::task::spawn_blocking(move || -> AppResult<(AuthTokensResponse, bool)> {
-        let user: Option<(String, String, String, Option<String>)> = db.with_conn(|conn| {
-            conn.query_row("SELECT id, email, password_hash, totp_secret FROM users WHERE email = ?1", [&email], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-            })
-            .optional()
-            .map_err(AppError::from)
-        })?;
+    state
+        .run_argon2(move || -> AppResult<(AuthTokensResponse, bool)> {
+            let user: Option<(String, String, String, Option<String>)> = db.with_conn(|conn| {
+                conn.query_row(
+                    "SELECT id, email, password_hash, totp_secret FROM users WHERE email = ?1",
+                    [&email],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()
+                .map_err(AppError::from)
+            })?;
 
-        let Some((user_id, email_db, pw_hash, totp_secret)) = user else {
-            return Err(AppError::unauthorized("invalid email or password"));
-        };
-        if !verify_password(&password, &pw_hash) {
-            return Err(AppError::unauthorized("invalid email or password"));
-        }
-        if let Some(secret) = totp_secret {
-            let Some(code) = totp_code else {
-                return Err(security::totp_required_error());
+            let Some((user_id, email_db, pw_hash, totp_secret)) = user else {
+                return Err(AppError::unauthorized("invalid email or password"));
             };
-            db.with_conn(|conn| security::verify_second_factor(conn, &user_id, &secret, &code))?;
-        }
+            if !verify_password(&password, &pw_hash) {
+                return Err(AppError::unauthorized("invalid email or password"));
+            }
+            if let Some(secret) = totp_secret {
+                let Some(code) = totp_code else {
+                    return Err(security::totp_required_error());
+                };
+                db.with_conn(|conn| security::verify_second_factor(conn, &user_id, &secret, &code))?;
+            }
 
-        let known_device: bool = db.with_conn(|conn| {
-            Ok(conn.query_row(
+            let known_device: bool = db.with_conn(|conn| {
+                Ok(conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM devices WHERE user_id = ?1 AND lower(name) = lower(?2) AND platform = ?3)",
                 params![&user_id, &device_name, &platform],
                 |r| r.get(0),
             )?)
-        })?;
-        let issued = issue_device_sync(&db, &user_id, &device_name, &platform, access_ttl, refresh_ttl)?;
-        Ok((
-            AuthTokensResponse {
-                user_id,
-                email: email_db,
-                device_id: issued.device_id,
-                device_name,
-                access_token: issued.access_token,
-                refresh_token: issued.refresh_token,
-                access_expires_at: issued.access_expires_at,
-                refresh_expires_at: issued.refresh_expires_at,
-            },
-            !known_device,
-        ))
-    })
-    .await?
+            })?;
+            let issued = issue_device_sync(&db, &user_id, &device_name, &platform, access_ttl, refresh_ttl)?;
+            Ok((
+                AuthTokensResponse {
+                    user_id,
+                    email: email_db,
+                    device_id: issued.device_id,
+                    device_name,
+                    access_token: issued.access_token,
+                    refresh_token: issued.refresh_token,
+                    access_expires_at: issued.access_expires_at,
+                    refresh_expires_at: issued.refresh_expires_at,
+                },
+                !known_device,
+            ))
+        })
+        .await
 }
 
 /// `POST /v1/auth/refresh` — rotate access & refresh tokens for an active non-revoked device.
@@ -406,82 +409,83 @@ async fn register_inner(state: &AppState, email: String, req: RegisterInviteRequ
     let db = state.db.clone();
     let password = req.password;
 
-    tokio::task::spawn_blocking(move || -> AppResult<AuthTokensResponse> {
-        let pw_hash = hash_password(&password)?;
-        let now_s = now_secs();
-        let now_m = now_ms();
-        let user_id = uuid::Uuid::new_v4().to_string();
+    state
+        .run_argon2(move || -> AppResult<AuthTokensResponse> {
+            let pw_hash = hash_password(&password)?;
+            let now_s = now_secs();
+            let now_m = now_ms();
+            let user_id = uuid::Uuid::new_v4().to_string();
 
-        db.with_conn(|conn| {
-            let tx = conn.transaction()?;
-            struct InviteRow {
-                email: Option<String>,
-                quota_bytes: Option<i64>,
-                expires_at: i64,
-                used_at: Option<i64>,
-            }
-            let invite = tx
-                .query_row(
-                    "SELECT email, quota_bytes, expires_at, used_at FROM invites WHERE token_hash = ?1",
-                    [&invite_hash],
-                    |r| {
-                        Ok(InviteRow {
-                            email: r.get(0)?,
-                            quota_bytes: r.get(1)?,
-                            expires_at: r.get(2)?,
-                            used_at: r.get(3)?,
-                        })
-                    },
-                )
-                .optional()?;
-            let Some(InviteRow { email: bound_email, quota_bytes, expires_at, used_at }) = invite else {
-                return Err(AppError::unauthorized("invalid invite token"));
-            };
-            if used_at.is_some() {
-                return Err(AppError::unauthorized("invite token was already used"));
-            }
-            if expires_at <= now_s {
-                return Err(AppError::unauthorized("invite token has expired"));
-            }
-            if let Some(ref want) = bound_email {
-                if want != &email {
-                    return Err(AppError::forbidden("invite token is bound to a different email address"));
+            db.with_conn(|conn| {
+                let tx = conn.transaction()?;
+                struct InviteRow {
+                    email: Option<String>,
+                    quota_bytes: Option<i64>,
+                    expires_at: i64,
+                    used_at: Option<i64>,
                 }
-            }
-            tx.execute(
-                "INSERT INTO users (id, email, password_hash, quota_bytes, created_at, updated_at)
+                let invite = tx
+                    .query_row(
+                        "SELECT email, quota_bytes, expires_at, used_at FROM invites WHERE token_hash = ?1",
+                        [&invite_hash],
+                        |r| {
+                            Ok(InviteRow {
+                                email: r.get(0)?,
+                                quota_bytes: r.get(1)?,
+                                expires_at: r.get(2)?,
+                                used_at: r.get(3)?,
+                            })
+                        },
+                    )
+                    .optional()?;
+                let Some(InviteRow { email: bound_email, quota_bytes, expires_at, used_at }) = invite else {
+                    return Err(AppError::unauthorized("invalid invite token"));
+                };
+                if used_at.is_some() {
+                    return Err(AppError::unauthorized("invite token was already used"));
+                }
+                if expires_at <= now_s {
+                    return Err(AppError::unauthorized("invite token has expired"));
+                }
+                if let Some(ref want) = bound_email {
+                    if want != &email {
+                        return Err(AppError::forbidden("invite token is bound to a different email address"));
+                    }
+                }
+                tx.execute(
+                    "INSERT INTO users (id, email, password_hash, quota_bytes, created_at, updated_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
-                params![&user_id, &email, &pw_hash, quota_bytes, now_m],
-            )
-            .map_err(|e| match e {
-                rusqlite::Error::SqliteFailure(err, _)
-                    if err.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE =>
-                {
-                    AppError::conflict(format!("user {email} already exists"))
-                }
-                other => AppError::from(other),
+                    params![&user_id, &email, &pw_hash, quota_bytes, now_m],
+                )
+                .map_err(|e| match e {
+                    rusqlite::Error::SqliteFailure(err, _)
+                        if err.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE =>
+                    {
+                        AppError::conflict(format!("user {email} already exists"))
+                    }
+                    other => AppError::from(other),
+                })?;
+                tx.execute(
+                    "UPDATE invites SET used_at = ?1, used_by = ?2 WHERE token_hash = ?3",
+                    params![now_m, &user_id, &invite_hash],
+                )?;
+                tx.commit()?;
+                Ok(())
             })?;
-            tx.execute(
-                "UPDATE invites SET used_at = ?1, used_by = ?2 WHERE token_hash = ?3",
-                params![now_m, &user_id, &invite_hash],
-            )?;
-            tx.commit()?;
-            Ok(())
-        })?;
 
-        let issued = issue_device_sync(&db, &user_id, &device_name, &platform, access_ttl, refresh_ttl)?;
-        Ok(AuthTokensResponse {
-            user_id,
-            email,
-            device_id: issued.device_id,
-            device_name,
-            access_token: issued.access_token,
-            refresh_token: issued.refresh_token,
-            access_expires_at: issued.access_expires_at,
-            refresh_expires_at: issued.refresh_expires_at,
+            let issued = issue_device_sync(&db, &user_id, &device_name, &platform, access_ttl, refresh_ttl)?;
+            Ok(AuthTokensResponse {
+                user_id,
+                email,
+                device_id: issued.device_id,
+                device_name,
+                access_token: issued.access_token,
+                refresh_token: issued.refresh_token,
+                access_expires_at: issued.access_expires_at,
+                refresh_expires_at: issued.refresh_expires_at,
+            })
         })
-    })
-    .await?
+        .await
 }
 
 /// `POST /v1/auth/password` — rotate the authenticated user's password after verifying current password.
@@ -497,28 +501,27 @@ pub async fn change_password(
     guard_check(&state, &email, &ip)?;
     let db = state.db.clone();
     let user_id = auth.user_id.clone();
-    let res = tokio::task::spawn_blocking(move || -> AppResult<()> {
-        let cur_hash: String = db.with_conn(|conn| {
-            conn.query_row("SELECT password_hash FROM users WHERE id = ?1", [&auth.user_id], |r| r.get(0))
-                .map_err(AppError::from)
-        })?;
-        if !verify_password(&req.current_password, &cur_hash) {
-            return Err(AppError::unauthorized("current password is incorrect"));
-        }
-        let next_hash = hash_password(&req.new_password)?;
-        let now = now_ms();
-        db.with_conn(|conn| {
-            conn.execute(
-                "UPDATE users SET password_hash = ?1, updated_at = ?2 WHERE id = ?3",
-                params![next_hash, now, &auth.user_id],
-            )?;
+    let res = state
+        .run_argon2(move || -> AppResult<()> {
+            let cur_hash: String = db.with_conn(|conn| {
+                conn.query_row("SELECT password_hash FROM users WHERE id = ?1", [&auth.user_id], |r| r.get(0))
+                    .map_err(AppError::from)
+            })?;
+            if !verify_password(&req.current_password, &cur_hash) {
+                return Err(AppError::unauthorized("current password is incorrect"));
+            }
+            let next_hash = hash_password(&req.new_password)?;
+            let now = now_ms();
+            db.with_conn(|conn| {
+                conn.execute(
+                    "UPDATE users SET password_hash = ?1, updated_at = ?2 WHERE id = ?3",
+                    params![next_hash, now, &auth.user_id],
+                )?;
+                Ok(())
+            })?;
             Ok(())
-        })?;
-        Ok(())
-    })
-    .await
-    .map_err(AppError::from)
-    .and_then(|r| r);
+        })
+        .await;
     guard_record(&state, &email, &ip, &ctx, &res, credential_failure).await;
     res?;
     security::record_event(&state, &user_id, kind::PASSWORD_CHANGED, ctx).await;

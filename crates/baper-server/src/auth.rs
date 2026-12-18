@@ -49,6 +49,8 @@ fn queue_last_seen_touch(device_id: &str, now_ms: i64) {
 }
 
 /// Flush all buffered `devices.last_seen_at` updates in a single SQLite transaction.
+/// If the write fails transiently (e.g. `SQLITE_BUSY`), the batch is re-queued so timestamps
+/// are retried on the next tick instead of dropped.
 pub async fn flush_last_seen(db: &Db) -> AppResult<usize> {
     let updates: Vec<(String, i64)> = {
         let mut guard = last_seen_batch().lock().unwrap_or_else(|p| p.into_inner());
@@ -58,19 +60,31 @@ pub async fn flush_last_seen(db: &Db) -> AppResult<usize> {
         return Ok(0);
     }
     let count = updates.len();
-    db.run(move |conn| {
-        let tx = conn.transaction()?;
-        {
-            let mut stmt =
-                tx.prepare_cached("UPDATE devices SET last_seen_at = ?1 WHERE id = ?2 AND last_seen_at < ?1")?;
-            for (device_id, ts) in updates {
-                stmt.execute(params![ts, device_id])?;
+    let batch = updates.clone();
+    let res = db
+        .run(move |conn| {
+            let tx = conn.transaction()?;
+            {
+                let mut stmt =
+                    tx.prepare_cached("UPDATE devices SET last_seen_at = ?1 WHERE id = ?2 AND last_seen_at < ?1")?;
+                for (device_id, ts) in batch {
+                    stmt.execute(params![ts, device_id])?;
+                }
             }
+            tx.commit()?;
+            Ok(count)
+        })
+        .await;
+    if res.is_err() {
+        let mut guard = last_seen_batch().lock().unwrap_or_else(|p| p.into_inner());
+        for (device_id, ts) in updates {
+            if guard.dirty.len() >= LAST_SEEN_CACHE_CAP && !guard.dirty.contains_key(&device_id) {
+                break;
+            }
+            guard.dirty.entry(device_id).and_modify(|cur| *cur = (*cur).max(ts)).or_insert(ts);
         }
-        tx.commit()?;
-        Ok(count)
-    })
-    .await
+    }
+    res
 }
 
 /// Authenticated request identity extracted from `Authorization: Bearer <token>`.

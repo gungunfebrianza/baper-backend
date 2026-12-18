@@ -14,6 +14,8 @@ use rusqlite::params;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 use tracing_subscriber::EnvFilter;
 
@@ -51,10 +53,8 @@ impl CodedCliError {
 }
 
 fn exit_code_for(err: &anyhow::Error) -> ExitCode {
-    let code = err
-        .chain()
-        .find_map(|cause| cause.downcast_ref::<CodedCliError>().map(|e| e.exit))
-        .unwrap_or(CliExit::Runtime);
+    let code =
+        err.chain().find_map(|cause| cause.downcast_ref::<CodedCliError>().map(|e| e.exit)).unwrap_or(CliExit::Runtime);
     ExitCode::from(code as u8)
 }
 
@@ -285,6 +285,7 @@ async fn run(command: Command, cfg: ServerConfig) -> anyhow::Result<()> {
     match command {
         Command::Serve => {
             init_tracing(cfg.log_json);
+            warn_insecure_config(&cfg);
             let bind = cfg.bind.clone();
             let auto_gc_hours = cfg.auto_gc_hours;
             let auto_backup_hours = cfg.auto_backup_hours;
@@ -360,7 +361,10 @@ async fn run(command: Command, cfg: ServerConfig) -> anyhow::Result<()> {
                         match res {
                             Ok(Ok((rep, cur))) => {
                                 cursor = cur;
-                                if !rep.corrupt.is_empty() || !rep.missing.is_empty() || !rep.quarantine_failed.is_empty() {
+                                if !rep.corrupt.is_empty()
+                                    || !rep.missing.is_empty()
+                                    || !rep.quarantine_failed.is_empty()
+                                {
                                     let msg = format!(
                                         "blob scrub found {} corrupt ({} quarantine failed) and {} missing blob(s): {}",
                                         rep.corrupt.len(),
@@ -409,7 +413,10 @@ async fn run(command: Command, cfg: ServerConfig) -> anyhow::Result<()> {
                             Ok(Ok(rep)) => {
                                 metrics::record_gc_result(true, rep.delete_failures);
                                 if rep.delete_failures > 0 {
-                                    let msg = format!("scheduled gc could not remove {} blob file(s) from disk", rep.delete_failures);
+                                    let msg = format!(
+                                        "scheduled gc could not remove {} blob file(s) from disk",
+                                        rep.delete_failures
+                                    );
                                     tracing::error!(?rep, "{msg}");
                                     ops::alert_if_configured(webhook.as_deref(), "gc_delete_failed", &msg).await;
                                 } else {
@@ -476,9 +483,11 @@ async fn run(command: Command, cfg: ServerConfig) -> anyhow::Result<()> {
             }
 
             let ws_hub = state.ws.clone();
+            let shutting_down = state.shutting_down.clone();
             let app = baper_server::build_router(state);
-            let listener =
-                tokio::net::TcpListener::bind(&bind).await.with_context(|| format!("binding HTTP listener on {bind}"))?;
+            let listener = tokio::net::TcpListener::bind(&bind)
+                .await
+                .with_context(|| format!("binding HTTP listener on {bind}"))?;
             tracing::info!(
                 %bind,
                 auto_gc_hours,
@@ -491,7 +500,7 @@ async fn run(command: Command, cfg: ServerConfig) -> anyhow::Result<()> {
             );
             // Connect info gives the rate limiters a peer-address fallback when no proxy sets X-Forwarded-For.
             axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
-                .with_graceful_shutdown(shutdown_signal(ws_hub))
+                .with_graceful_shutdown(shutdown_signal(ws_hub, shutting_down))
                 .await
                 .context("HTTP server exited with error")?;
 
@@ -670,7 +679,9 @@ async fn run(command: Command, cfg: ServerConfig) -> anyhow::Result<()> {
                         let db_file = report.db_file.clone().unwrap_or_default();
                         ops::run_backup_hook(cmd, &db_file, report.manifest_file.as_deref(), BACKUP_HOOK_TIMEOUT)
                             .await
-                            .map_err(|e| CodedCliError::with_source(CliExit::Hook, "backup hook failed", anyhow!("{e}")))?;
+                            .map_err(|e| {
+                                CodedCliError::with_source(CliExit::Hook, "backup hook failed", anyhow!("{e}"))
+                            })?;
                         println!("Backup hook finished");
                     }
                     None => println!("--hook given but BAPER_BACKUP_COMMAND is not set; skipped"),
@@ -807,13 +818,16 @@ async fn run(command: Command, cfg: ServerConfig) -> anyhow::Result<()> {
         Command::Doctor { json } => {
             let backup_dir = cfg.resolved_backup_dir();
             let state = open_state(cfg)?;
-            let report = ops::run_doctor(&state.db, &state.blobs, Some(&backup_dir))
-                .context("running doctor diagnostics")?;
+            let report =
+                ops::run_doctor(&state.db, &state.blobs, Some(&backup_dir)).context("running doctor diagnostics")?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
                 println!("Doctor check for {}", report.db_path);
-                println!("  database:       {} bytes (WAL {} bytes, mode {})", report.db_bytes, report.wal_bytes, report.journal_mode);
+                println!(
+                    "  database:       {} bytes (WAL {} bytes, mode {})",
+                    report.db_bytes, report.wal_bytes, report.journal_mode
+                );
                 println!("  quick_check:    {}", report.quick_check);
                 println!("  foreign keys:   {} violation(s)", report.foreign_key_violations);
                 println!("  migrations:     {}", report.migrations.join(", "));
@@ -843,8 +857,8 @@ async fn run(command: Command, cfg: ServerConfig) -> anyhow::Result<()> {
         Command::Status { json } => {
             let backup_dir = cfg.resolved_backup_dir();
             let state = open_state(cfg)?;
-            let report = ops::run_status(&state.db, &state.blobs, Some(&backup_dir))
-                .context("collecting server status")?;
+            let report =
+                ops::run_status(&state.db, &state.blobs, Some(&backup_dir)).context("collecting server status")?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
@@ -944,7 +958,22 @@ fn init_tracing(json: bool) {
     }
 }
 
-async fn shutdown_signal(ws: WsHub) {
+fn warn_insecure_config(cfg: &ServerConfig) {
+    if cfg.cors_origins.trim() == "*" {
+        tracing::warn!("cors_origins is '*' (allows any browser origin); restrict to explicit origins in production");
+    }
+    if cfg.metrics_token.as_deref().is_some_and(|t| t.len() < 16) {
+        tracing::warn!("metrics_token is shorter than 16 characters; use a long random token");
+    }
+    if cfg.request_timeout_secs == 0 {
+        tracing::warn!("request_timeout_secs is 0 (JSON API request timeouts disabled)");
+    }
+    if cfg.trusted_proxies.trim().is_empty() && !cfg.bind.starts_with("127.0.0.1:") && !cfg.bind.starts_with("[::1]:") {
+        tracing::warn!("trusted_proxies is empty; X-Forwarded-For will be ignored from all peers");
+    }
+}
+
+async fn shutdown_signal(ws: WsHub, shutting_down: Arc<AtomicBool>) {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
     };
@@ -969,6 +998,8 @@ async fn shutdown_signal(ws: WsHub) {
         _ = ctrl_c => tracing::info!("SIGINT received; shutting down"),
         _ = terminate => tracing::info!("SIGTERM received; shutting down"),
     }
+    // Flip /readyz to 503 immediately so proxies stop routing new traffic during drain.
+    shutting_down.store(true, Ordering::Relaxed);
     let closed = ws.disconnect_all(WS_CLOSE_GOING_AWAY, "server_restarting");
     if closed > 0 {
         tracing::info!(ws_connections = closed, "sent 1001 Going Away to open WebSocket clients");

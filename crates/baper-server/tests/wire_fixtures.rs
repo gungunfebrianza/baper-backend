@@ -355,12 +355,14 @@ async fn server_responses_match_wire_fixtures() {
     out.push(("error_method_not_allowed", e));
 
     // Fine-grained client validation & idempotency error bodies.
-    let (st, e) = send(&app, Method::POST, "/v1/auth/password-reset/request", None, Some(json!({ "email": "bad" }))).await;
+    let (st, e) =
+        send(&app, Method::POST, "/v1/auth/password-reset/request", None, Some(json!({ "email": "bad" }))).await;
     assert_eq!(st, StatusCode::BAD_REQUEST, "{e}");
     assert_eq!(e["code"], "invalid_email");
     out.push(("error_invalid_email", e));
 
-    let (st, e) = send(&app, Method::PATCH, &format!("/v1/auth/devices/{laptop}"), t, Some(json!({ "name": " " }))).await;
+    let (st, e) =
+        send(&app, Method::PATCH, &format!("/v1/auth/devices/{laptop}"), t, Some(json!({ "name": " " }))).await;
     assert_eq!(st, StatusCode::BAD_REQUEST, "{e}");
     assert_eq!(e["code"], "invalid_device_name");
     out.push(("error_invalid_device_name", e));

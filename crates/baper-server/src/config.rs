@@ -86,6 +86,13 @@ pub struct ServerConfig {
     /// Maximum total bytes of uncommitted/pending uploads and unreferenced vault blobs per vault
     /// before new uploads are rejected with 507 `quota_exceeded` (0 = unlimited, default: 512 MiB).
     pub max_pending_blob_bytes: u64,
+    /// Maximum concurrent WebSocket connections per user (0 = unlimited, default: 32).
+    pub max_ws_per_user: usize,
+    /// Maximum concurrent WebSocket connections across the whole server (0 = unlimited, default: 2048).
+    pub max_ws_total: usize,
+    /// Maximum concurrent Argon2 password hash/verify operations so login bursts cannot starve
+    /// SQLite/blob blocking threads or spike container RAM (default: 4).
+    pub max_argon2_concurrent: usize,
 }
 
 impl Default for ServerConfig {
@@ -127,6 +134,9 @@ impl Default for ServerConfig {
             max_concurrent_requests: 256,
             trusted_proxies: "127.0.0.1/8,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16".into(),
             max_pending_blob_bytes: 512 * 1024 * 1024,
+            max_ws_per_user: 32,
+            max_ws_total: 2048,
+            max_argon2_concurrent: 4,
         }
     }
 }
@@ -248,6 +258,21 @@ impl ServerConfig {
                 cfg.max_pending_blob_bytes = n;
             }
         }
+        if let Ok(v) = std::env::var("BAPER_MAX_WS_PER_USER") {
+            if let Ok(n) = v.trim().parse() {
+                cfg.max_ws_per_user = n;
+            }
+        }
+        if let Ok(v) = std::env::var("BAPER_MAX_WS_TOTAL") {
+            if let Ok(n) = v.trim().parse() {
+                cfg.max_ws_total = n;
+            }
+        }
+        if let Ok(v) = std::env::var("BAPER_MAX_ARGON2_CONCURRENT") {
+            if let Ok(n) = v.trim().parse() {
+                cfg.max_argon2_concurrent = n;
+            }
+        }
         cfg.normalize();
         Ok(cfg)
     }
@@ -267,6 +292,7 @@ impl ServerConfig {
             *t = t.trim().to_string();
         }
         self.max_blocking_threads = self.max_blocking_threads.clamp(2, 512);
+        self.max_argon2_concurrent = self.max_argon2_concurrent.clamp(1, self.max_blocking_threads);
         self.login_max_failures = self.login_max_failures.max(1);
         self.login_ip_max_failures = self.login_ip_max_failures.max(self.login_max_failures);
         self.login_email_max_failures = self.login_email_max_failures.max(self.login_max_failures);

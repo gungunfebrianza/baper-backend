@@ -144,7 +144,9 @@ impl FromRequestParts<AppState> for ClientIp {
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Self::Rejection> {
         let peer = parts.extensions.get::<ConnectInfo<SocketAddr>>().map(|c| c.0);
-        Ok(Self(client_ip_from_trusted(&parts.headers, peer, &state.trusted_proxies).unwrap_or_else(|| "unknown".into())))
+        Ok(Self(
+            client_ip_from_trusted(&parts.headers, peer, &state.trusted_proxies).unwrap_or_else(|| "unknown".into()),
+        ))
     }
 }
 

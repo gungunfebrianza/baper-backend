@@ -87,6 +87,11 @@ max_concurrent_requests = 256
 trusted_proxies = "127.0.0.1/8,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
 # Max uncommitted/pending upload bytes per vault before rejecting new uploads with 507 (0 = unlimited)
 max_pending_blob_bytes = 536870912
+# Max concurrent WebSocket connections per user / server-wide (0 = unlimited)
+max_ws_per_user = 32
+max_ws_total = 2048
+# Max concurrent Argon2 password hash/verify jobs (keeps SQLite/blob blocking pool responsive)
+max_argon2_concurrent = 4
 
 # Structured JSON logs (great for systemd/Docker log collectors)
 log_json = true

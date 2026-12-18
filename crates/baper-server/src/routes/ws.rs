@@ -1,6 +1,6 @@
 use crate::auth::{authenticate_access_token, AuthContext};
 use crate::db::{now_secs, Db};
-use crate::error::{AppError, AppResult};
+use crate::error::{AppError, AppResult, ErrorCode};
 use crate::state::AppState;
 use crate::ws_hub::HubMessage;
 use axum::extract::ws::{CloseFrame, Message, WebSocket};
@@ -47,6 +47,15 @@ pub async fn ws_handler(
         .ok_or_else(|| AppError::unauthorized("missing WebSocket access token"))?;
 
     let auth = authenticate_access_token(&state.db, &bearer).await?;
+    let max_per_user = state.config.max_ws_per_user;
+    if max_per_user > 0 && state.ws.active_subscribers(&auth.user_id) >= max_per_user {
+        return Err(AppError::rate_limited("too many open WebSocket connections for this account", 5));
+    }
+    let max_total = state.config.max_ws_total;
+    if max_total > 0 && state.ws.total_subscribers() >= max_total {
+        return Err(AppError::new(ErrorCode::ServiceUnavailable, "WebSocket connection limit reached; retry shortly")
+            .retry_after(5));
+    }
     Ok(ws.on_upgrade(move |socket| handle_socket(socket, state, auth)))
 }
 

@@ -1,12 +1,18 @@
 use crate::blobs::BlobStore;
 use crate::config::ServerConfig;
 use crate::db::Db;
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult, ErrorCode};
 use crate::metrics::{parse_cidr, Metrics};
 use crate::rate_limit::{LoginGuard, LoginGuardConfig};
 use crate::ws_hub::WsHub;
 use std::net::IpAddr;
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::Semaphore;
+
+/// Maximum time an auth endpoint waits for an Argon2 concurrency slot before shedding load.
+const ARGON2_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone)]
 pub struct AppState {
@@ -21,6 +27,10 @@ pub struct AppState {
     pub reset_guard: LoginGuard,
     /// Parsed `config.trusted_proxies` CIDRs permitted to supply `X-Forwarded-For`.
     pub trusted_proxies: Arc<Vec<(IpAddr, u8)>>,
+    /// Bounds concurrent Argon2id hashes so auth bursts cannot starve SQLite/blob blocking threads.
+    pub argon2_sem: Arc<Semaphore>,
+    /// Set to `true` as soon as `SIGINT`/`SIGTERM` arrives so `/readyz` flips to 503 during drain.
+    pub shutting_down: Arc<AtomicBool>,
 }
 
 impl AppState {
@@ -30,6 +40,7 @@ impl AppState {
         let blobs = BlobStore::open(&config.blobs_dir(), config.max_blob_bytes, config.zstd_level)?;
         let login_guard = LoginGuard::new(LoginGuardConfig::from_server(&config));
         let trusted_proxies: Vec<(IpAddr, u8)> = config.trusted_proxies.split(',').filter_map(parse_cidr).collect();
+        let argon2_slots = config.max_argon2_concurrent.max(1);
         Ok(Self {
             config: Arc::new(config),
             db,
@@ -39,6 +50,33 @@ impl AppState {
             metrics: Arc::new(Metrics::default()),
             reset_guard: crate::rate_limit::password_reset_guard(),
             trusted_proxies: Arc::new(trusted_proxies),
+            argon2_sem: Arc::new(Semaphore::new(argon2_slots)),
+            shutting_down: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    /// Run a CPU/memory-heavy Argon2 operation on the blocking pool under the dedicated
+    /// `argon2_sem` cap, answering `503 service_unavailable` if all slots stay busy.
+    pub async fn run_argon2<F, T>(&self, f: F) -> AppResult<T>
+    where
+        F: FnOnce() -> AppResult<T> + Send + 'static,
+        T: Send + 'static,
+    {
+        let permit = match tokio::time::timeout(ARGON2_ACQUIRE_TIMEOUT, self.argon2_sem.clone().acquire_owned()).await {
+            Ok(Ok(p)) => p,
+            _ => {
+                return Err(AppError::new(
+                    ErrorCode::ServiceUnavailable,
+                    "authentication service is busy; retry shortly",
+                )
+                .retry_after(1));
+            }
+        };
+        let res = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            f()
+        })
+        .await?;
+        res
     }
 }

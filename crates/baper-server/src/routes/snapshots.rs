@@ -106,6 +106,10 @@ pub async fn put_snapshot(
                     now
                 ],
             )?;
+            conn.execute(
+                "UPDATE vault_blobs SET committed = 1 WHERE vault_id = ?1 AND hash = ?2 AND committed = 0",
+                params![&vault_id, &blob_hash],
+            )?;
             Ok(SnapshotInfo {
                 vault_id,
                 kind: kind.to_string(),

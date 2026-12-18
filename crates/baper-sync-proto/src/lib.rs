@@ -78,6 +78,10 @@ pub const SERVER_FEATURES: &[&str] = &[
     // Mutating endpoints (`POST /v1/vaults`, `POST .../commit`, `POST .../uploads`) honour
     // `Idempotency-Key` so retries after transient failures do not duplicate work.
     "idempotency_keys",
+    // `GET .../manifest` sends `ETag: "seq-<N>"` (honouring `If-None-Match` -> 304) and
+    // accepts optional cursor pagination (`?after=<path>&limit=<N>`).
+    "manifest_etag",
+    "manifest_pagination",
 ];
 
 /// Close code sent when the server is restarting / shutting down (reconnect with jittered backoff).
@@ -511,6 +515,12 @@ pub struct ManifestResponse {
     pub vault_id: String,
     pub seq: i64,
     pub files: Vec<FileEntry>,
+    /// Present only when the caller passed `?limit=...` (`manifest_pagination`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_more: Option<bool>,
+    /// Last path in this page; pass as `?after=...` to fetch the next page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

@@ -101,3 +101,35 @@ fn error_bodies_round_trip_and_parse_codes() {
     let e: ErrorBody = serde_json::from_value(v).unwrap();
     assert_eq!(e.error_code(), ErrorCode::PathExcluded);
 }
+
+#[test]
+fn every_error_code_is_covered_by_fixture_or_explicitly_classified() {
+    // Transient, synthetic, or size-limit codes without standalone wire fixtures; every other
+    // client-facing code must have a real `fixtures/wire/error_<name>.json` checked above.
+    const NO_FIXTURE: &[ErrorCode] = &[
+        ErrorCode::WeakPassword,
+        ErrorCode::TotpNotEnabled,
+        ErrorCode::TotpAlreadyEnabled,
+        ErrorCode::Forbidden,
+        ErrorCode::PayloadTooLarge,
+        ErrorCode::QuotaExceeded,
+        ErrorCode::RateLimited,
+        ErrorCode::Internal,
+        ErrorCode::RetryUpload,
+        ErrorCode::DbBusy,
+        ErrorCode::ServiceUnavailable,
+        ErrorCode::RequestTimeout,
+    ];
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/wire");
+    for &code in ErrorCode::ALL {
+        let path = dir.join(format!("error_{}.json", code.as_str()));
+        if !path.is_file() {
+            assert!(
+                NO_FIXTURE.contains(&code),
+                "ErrorCode::{code:?} ({}) lacks a wire fixture at {} and is not in NO_FIXTURE",
+                code.as_str(),
+                path.display()
+            );
+        }
+    }
+}

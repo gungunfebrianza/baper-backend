@@ -275,7 +275,8 @@ impl Metrics {
                 let _ = writeln!(out, "baper_http_errors_total{{code=\"{code}\"}} {v}");
             }
         }
-        let internal = ErrorCode::ALL.iter().position(|c| *c == ErrorCode::Internal).map_or(0, |i| load(&self.errors[i]));
+        let internal =
+            ErrorCode::ALL.iter().position(|c| *c == ErrorCode::Internal).map_or(0, |i| load(&self.errors[i]));
         let _ = writeln!(
             out,
             "# HELP baper_http_internal_errors_total Responses with code internal (alert on its rate).\n# TYPE baper_http_internal_errors_total counter\nbaper_http_internal_errors_total {internal}"
@@ -317,7 +318,11 @@ impl Metrics {
                 "Orphan blob files GC failed to remove from disk (DB rows kept for retry).",
                 &GC_DELETE_FAILURES,
             ),
-            ("baper_ws_lagged_total", "WebSocket broadcast lag events that triggered a client resync.", &WS_LAGGED_TOTAL),
+            (
+                "baper_ws_lagged_total",
+                "WebSocket broadcast lag events that triggered a client resync.",
+                &WS_LAGGED_TOTAL,
+            ),
         ];
         let _ = writeln!(
             out,

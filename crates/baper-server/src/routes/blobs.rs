@@ -33,8 +33,11 @@ pub(crate) fn blob_visible(conn: &Connection, vault_id: &str, hash: &str) -> App
 /// 503 `retry_upload`: the blob file vanished (garbage collection removed it) between the
 /// upload and its bookkeeping; uploading again stores it afresh.
 pub(crate) fn retry_upload_error(hash: &str) -> AppError {
-    AppError::new(ErrorCode::RetryUpload, format!("blob {hash} was removed while it was being uploaded; upload it again"))
-        .retry_after(1)
+    AppError::new(
+        ErrorCode::RetryUpload,
+        format!("blob {hash} was removed while it was being uploaded; upload it again"),
+    )
+    .retry_after(1)
 }
 
 /// Record a stored blob's metadata and make it visible to `vault_id`. Re-uploads refresh
@@ -122,26 +125,25 @@ pub async fn check_missing_blobs(
 
 /// Enforce `max_pending_blob_bytes` (active partial uploads + uncommitted vault blobs)
 /// before writing new blob data to disk so an over-quota/misbehaving client cannot exhaust
-/// disk space during the GC grace window.
+/// disk space during the GC grace window. Returns the current pending byte count so
+/// streaming uploads can also enforce the ceiling when `Content-Length` is omitted.
 pub(crate) fn check_pending_upload_quota(
     conn: &Connection,
     vault_id: &str,
     incoming_bytes: i64,
     limit: u64,
-) -> AppResult<()> {
+) -> AppResult<i64> {
     if limit == 0 {
-        return Ok(());
+        return Ok(0);
     }
     let active_uploads: i64 =
         conn.query_row("SELECT COALESCE(SUM(size), 0) FROM uploads WHERE vault_id = ?1", [vault_id], |r| r.get(0))?;
+    // Uses partial index `idx_vault_blobs_uncommitted` (O(uncommitted) instead of O(all blobs)).
     let uncommitted_blobs: i64 = conn.query_row(
         "SELECT COALESCE(SUM(b.raw_size), 0)
          FROM vault_blobs vb
          JOIN blobs b ON b.hash = vb.hash
-         WHERE vb.vault_id = ?1
-           AND NOT EXISTS (SELECT 1 FROM files f WHERE f.vault_id = vb.vault_id AND f.hash = vb.hash)
-           AND NOT EXISTS (SELECT 1 FROM revisions r WHERE r.vault_id = vb.vault_id AND r.hash = vb.hash)
-           AND NOT EXISTS (SELECT 1 FROM vault_snapshots s WHERE s.vault_id = vb.vault_id AND s.blob_hash = vb.hash)",
+         WHERE vb.vault_id = ?1 AND vb.committed = 0",
         [vault_id],
         |r| r.get(0),
     )?;
@@ -155,7 +157,7 @@ pub(crate) fn check_pending_upload_quota(
             needed_bytes: needed,
         }));
     }
-    Ok(())
+    Ok(used)
 }
 
 /// `PUT /v1/vaults/{id}/blobs/{hash}` — stream upload into CAS store, verify SHA-256,
@@ -176,25 +178,26 @@ pub async fn upload_blob(
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.trim().parse::<i64>().ok())
         .unwrap_or(0);
-    // Verify caller may write and has pending-upload headroom before accepting upload bytes.
+    // Verify caller may write and compute pending-upload headroom before accepting bytes.
     let v_id = vault_id.clone();
     let u_id = auth.user_id.clone();
     let h_c = hash.clone();
     let store_c = state.blobs.clone();
     let pending_limit = state.config.max_pending_blob_bytes;
-    state
+    let pending_quota: Option<(i64, i64)> = state
         .db
         .run_read(move |conn| {
             verify_vault_role(conn, &v_id, &u_id, VaultRole::Editor)?;
-            if !blob_available(conn, &store_c, &v_id, &h_c)? {
-                check_pending_upload_quota(conn, &v_id, declared_len, pending_limit)?;
+            if blob_available(conn, &store_c, &v_id, &h_c)? || pending_limit == 0 {
+                return Ok(None);
             }
-            Ok(())
+            let used = check_pending_upload_quota(conn, &v_id, declared_len, pending_limit)?;
+            Ok(Some((used, pending_limit as i64)))
         })
         .await
         .context("upload_blob: precheck")?;
 
-    let stored = state.blobs.put_stream(&hash, body.into_data_stream()).await?;
+    let stored = state.blobs.put_stream_with_pending_quota(&hash, body.into_data_stream(), pending_quota).await?;
     let now = now_ms();
     let rec = stored.clone();
     let store = state.blobs.clone();

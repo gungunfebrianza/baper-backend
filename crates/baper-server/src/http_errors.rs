@@ -73,11 +73,8 @@ pub async fn json_errors_middleware(req: Request<Body>, next: Next) -> Response 
     let Some(code) = code_for(status, &text) else {
         return Response::from_parts(parts, Body::from(text));
     };
-    let message = if text.is_empty() {
-        status.canonical_reason().unwrap_or("error").to_ascii_lowercase()
-    } else {
-        text
-    };
+    let message =
+        if text.is_empty() { status.canonical_reason().unwrap_or("error").to_ascii_lowercase() } else { text };
     let mut out = AppError::new(code, message).with_status(status).into_response();
     // Keep headers such as `Allow` (405) or `Retry-After`, but not the old body's framing.
     for (name, value) in parts.headers.iter() {
@@ -117,9 +114,9 @@ pub async fn record_matched_route(req: Request<Body>, next: Next) -> Response {
 pub async fn timeout_middleware(State(limit): State<Duration>, req: Request<Body>, next: Next) -> Response {
     match tokio::time::timeout(limit, next.run(req)).await {
         Ok(resp) => resp,
-        Err(_) => AppError::new(ErrorCode::RequestTimeout, "request timed out; retry shortly")
-            .retry_after(1)
-            .into_response(),
+        Err(_) => {
+            AppError::new(ErrorCode::RequestTimeout, "request timed out; retry shortly").retry_after(1).into_response()
+        }
     }
 }
 
@@ -143,7 +140,10 @@ mod tests {
 
     #[test]
     fn statuses_map_to_codes() {
-        assert_eq!(code_for(StatusCode::BAD_REQUEST, "Failed to parse the request body as JSON"), Some(ErrorCode::InvalidBody));
+        assert_eq!(
+            code_for(StatusCode::BAD_REQUEST, "Failed to parse the request body as JSON"),
+            Some(ErrorCode::InvalidBody)
+        );
         assert_eq!(code_for(StatusCode::BAD_REQUEST, "Invalid URL"), Some(ErrorCode::BadRequest));
         assert_eq!(code_for(StatusCode::UNPROCESSABLE_ENTITY, ""), Some(ErrorCode::InvalidBody));
         assert_eq!(code_for(StatusCode::UNSUPPORTED_MEDIA_TYPE, ""), Some(ErrorCode::UnsupportedMediaType));

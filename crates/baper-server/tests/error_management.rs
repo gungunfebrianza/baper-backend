@@ -61,7 +61,11 @@ async fn send(app: &Router, req: Request<Body>) -> (StatusCode, axum::http::Head
 
 fn parse_error(headers: &axum::http::HeaderMap, bytes: &[u8]) -> ErrorBody {
     let ct = headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
-    assert!(ct.starts_with("application/json"), "expected JSON content-type, got '{ct}'; body={:?}", String::from_utf8_lossy(bytes));
+    assert!(
+        ct.starts_with("application/json"),
+        "expected JSON content-type, got '{ct}'; body={:?}",
+        String::from_utf8_lossy(bytes)
+    );
     let body: ErrorBody = serde_json::from_slice(bytes)
         .unwrap_or_else(|e| panic!("not a valid ErrorBody ({e}): {}", String::from_utf8_lossy(bytes)));
     assert!(!body.error.is_empty(), "empty error message");
@@ -273,7 +277,8 @@ async fn poisoned_db_lock_marks_healthz_degraded_and_readyz_503() {
     let ctx = setup();
 
     // Healthy: /readyz returns 200 OK
-    let (st, _, _) = send(&ctx.app, Request::builder().method(Method::GET).uri("/readyz").body(Body::empty()).unwrap()).await;
+    let (st, _, _) =
+        send(&ctx.app, Request::builder().method(Method::GET).uri("/readyz").body(Body::empty()).unwrap()).await;
     assert_eq!(st, StatusCode::OK);
 
     let db = ctx.state.db.clone();
@@ -589,10 +594,7 @@ fn cli_exits_with_distinct_codes_and_contextual_messages() {
     assert!(stderr.contains("1 corrupt"), "stderr={stderr}");
 
     // 4. `baper-backend doctor --json` on a healthy store -> exit 0 with ok=true
-    let out = Command::new(bin)
-        .args(["--config", cfg_path.to_str().unwrap(), "doctor", "--json"])
-        .output()
-        .unwrap();
+    let out = Command::new(bin).args(["--config", cfg_path.to_str().unwrap(), "doctor", "--json"]).output().unwrap();
     assert_eq!(out.status.code(), Some(0), "stderr={}", String::from_utf8_lossy(&out.stderr));
     let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(doc["ok"], true, "{doc}");
@@ -601,10 +603,7 @@ fn cli_exits_with_distinct_codes_and_contextual_messages() {
     assert_eq!(doc["blobs_writable"], true);
 
     // 5. `baper-backend status --json` -> exit 0 with operational summary
-    let out = Command::new(bin)
-        .args(["--config", cfg_path.to_str().unwrap(), "status", "--json"])
-        .output()
-        .unwrap();
+    let out = Command::new(bin).args(["--config", cfg_path.to_str().unwrap(), "status", "--json"]).output().unwrap();
     assert_eq!(out.status.code(), Some(0), "stderr={}", String::from_utf8_lossy(&out.stderr));
     let st: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(st["blobs_count"], 1, "{st}");
@@ -749,11 +748,7 @@ fn trusted_proxy_blocks_xff_spoofing_and_ws_disconnect_all_sends_going_away() {
 #[tokio::test]
 async fn pending_upload_quota_blocks_uncommitted_blob_flood() {
     let dir = tempfile::tempdir().unwrap();
-    let cfg = ServerConfig {
-        data_dir: dir.path().to_path_buf(),
-        max_pending_blob_bytes: 64,
-        ..Default::default()
-    };
+    let cfg = ServerConfig { data_dir: dir.path().to_path_buf(), max_pending_blob_bytes: 64, ..Default::default() };
     let state = AppState::open(cfg).unwrap();
     let uid = create_user_sync(&state.db, "flood@baper.app", "strongpass123", None).unwrap();
     let dev = issue_device_sync(&state.db, &uid, "Dev", "linux", 3600, 7200).unwrap();
@@ -853,4 +848,190 @@ async fn pending_upload_quota_blocks_uncommitted_blob_flood() {
     )
     .await;
     assert_eq!(st, StatusCode::OK);
+
+    // Chunked stream WITHOUT Content-Length exceeding remaining pending quota (24 bytes left) -> 507!
+    let b3 = vec![b'c'; 32];
+    let h3 = sha256_hex(&b3);
+    let chunked_body = Body::from_stream(futures_util::stream::iter(vec![
+        Ok::<_, std::io::Error>(bytes::Bytes::from(b3[..16].to_vec())),
+        Ok::<_, std::io::Error>(bytes::Bytes::from(b3[16..].to_vec())),
+    ]));
+    let (st, hdrs, bytes) = send(
+        &app,
+        Request::builder()
+            .method(Method::PUT)
+            .uri(format!("/v1/vaults/{vid}/blobs/{h3}"))
+            .header(AUTHORIZATION, format!("Bearer {}", dev.access_token))
+            .body(chunked_body)
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::INSUFFICIENT_STORAGE);
+    assert_eq!(parse_error(&hdrs, &bytes).error_code(), ErrorCode::QuotaExceeded);
+}
+
+#[tokio::test]
+async fn manifest_etag_304_and_cursor_pagination() {
+    use axum::http::header::{ETAG, IF_NONE_MATCH};
+    use baper_sync_proto::ManifestResponse;
+
+    let ctx = setup();
+    let (_, _, vb) = send(
+        &ctx.app,
+        Request::builder()
+            .method(Method::POST)
+            .uri("/v1/vaults")
+            .header(AUTHORIZATION, format!("Bearer {}", ctx.token))
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({ "name": "Paged", "e2ee": false }).to_string()))
+            .unwrap(),
+    )
+    .await;
+    let vid = serde_json::from_slice::<VaultInfo>(&vb).unwrap().id;
+
+    let blob = b"same content".to_vec();
+    let hash = sha256_hex(&blob);
+    let (st, _, _) = send(
+        &ctx.app,
+        Request::builder()
+            .method(Method::PUT)
+            .uri(format!("/v1/vaults/{vid}/blobs/{hash}"))
+            .header(AUTHORIZATION, format!("Bearer {}", ctx.token))
+            .body(Body::from(blob.clone()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _, _) = send(
+        &ctx.app,
+        Request::builder()
+            .method(Method::POST)
+            .uri(format!("/v1/vaults/{vid}/commit"))
+            .header(AUTHORIZATION, format!("Bearer {}", ctx.token))
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({ "ops": [
+                    { "op": "put", "path": "a.md", "base_rev": 0, "hash": hash, "size": blob.len(), "mtime_ms": 1 },
+                    { "op": "put", "path": "b.md", "base_rev": 0, "hash": hash, "size": blob.len(), "mtime_ms": 1 },
+                    { "op": "put", "path": "c.md", "base_rev": 0, "hash": hash, "size": blob.len(), "mtime_ms": 1 },
+                ] })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Full manifest carries ETag; conditional request returns 304 Not Modified.
+    let (st, hdrs, bytes) = send(
+        &ctx.app,
+        Request::builder()
+            .uri(format!("/v1/vaults/{vid}/manifest"))
+            .header(AUTHORIZATION, format!("Bearer {}", ctx.token))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let etag = hdrs.get(ETAG).unwrap().to_str().unwrap().to_string();
+    let full: ManifestResponse = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(full.files.len(), 3);
+    assert!(full.has_more.is_none());
+
+    let (st, hdrs304, body304) = send(
+        &ctx.app,
+        Request::builder()
+            .uri(format!("/v1/vaults/{vid}/manifest"))
+            .header(AUTHORIZATION, format!("Bearer {}", ctx.token))
+            .header(IF_NONE_MATCH, &etag)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_MODIFIED);
+    assert_eq!(hdrs304.get(ETAG).unwrap().to_str().unwrap(), etag);
+    assert!(body304.is_empty());
+
+    // Paginated manifest: limit=2 -> page 1 (a.md, b.md, has_more=true), page 2 (c.md, has_more=false).
+    let (st, _, p1_bytes) = send(
+        &ctx.app,
+        Request::builder()
+            .uri(format!("/v1/vaults/{vid}/manifest?limit=2"))
+            .header(AUTHORIZATION, format!("Bearer {}", ctx.token))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let p1: ManifestResponse = serde_json::from_slice(&p1_bytes).unwrap();
+    assert_eq!(p1.files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), vec!["a.md", "b.md"]);
+    assert_eq!(p1.has_more, Some(true));
+    assert_eq!(p1.next_cursor.as_deref(), Some("b.md"));
+
+    let (st, _, p2_bytes) = send(
+        &ctx.app,
+        Request::builder()
+            .uri(format!("/v1/vaults/{vid}/manifest?after=b.md&limit=2"))
+            .header(AUTHORIZATION, format!("Bearer {}", ctx.token))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let p2: ManifestResponse = serde_json::from_slice(&p2_bytes).unwrap();
+    assert_eq!(p2.files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), vec!["c.md"]);
+    assert_eq!(p2.has_more, Some(false));
+    assert!(p2.next_cursor.is_none());
+}
+
+#[tokio::test]
+async fn ws_connection_cap_and_shutdown_readiness_flip() {
+    use std::net::SocketAddr;
+    use std::sync::atomic::Ordering;
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::tungstenite::Error as WsErr;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = ServerConfig {
+        data_dir: dir.path().to_path_buf(),
+        max_ws_per_user: 1,
+        max_argon2_concurrent: 1,
+        ..Default::default()
+    };
+    let state = AppState::open(cfg).unwrap();
+    let uid = create_user_sync(&state.db, "cap@baper.app", "strongpass123", None).unwrap();
+    let dev = issue_device_sync(&state.db, &uid, "CapDev", "linux", 3600, 7200).unwrap();
+    let app = baper_server::build_router(state.clone());
+
+    // 1. Occupy the user's 1 WS slot -> real WS upgrade returns 429 rate_limited + Retry-After: 5.
+    let _sub = state.ws.subscribe(&uid);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app_serve = app.clone();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app_serve.into_make_service_with_connect_info::<SocketAddr>()).await;
+    });
+
+    let ws_url = format!("ws://{addr}/v1/ws?token={}", dev.access_token);
+    let err = tokio_tungstenite::connect_async(&ws_url).await.unwrap_err();
+    match err {
+        WsErr::Http(resp) => {
+            assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(resp.headers()[RETRY_AFTER], "5");
+            let body: ErrorBody = serde_json::from_slice(resp.body().as_deref().unwrap()).unwrap();
+            assert_eq!(body.error_code(), ErrorCode::RateLimited);
+        }
+        other => panic!("expected HTTP 429 from ws cap, got {other:?}"),
+    }
+    server.abort();
+
+    // 2. Flipping shutting_down makes /readyz return 503 with Retry-After while /healthz stays 200.
+    state.shutting_down.store(true, Ordering::Relaxed);
+    let (st, hdrs, bytes) = send(&app, Request::builder().uri("/readyz").body(Body::empty()).unwrap()).await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(hdrs[RETRY_AFTER], "5");
+    assert_eq!(parse_error(&hdrs, &bytes).error_code(), ErrorCode::ServiceUnavailable);
+    let v: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(v["shutting_down"], true);
 }

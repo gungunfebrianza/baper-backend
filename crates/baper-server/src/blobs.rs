@@ -1,4 +1,4 @@
-use crate::error::{AppError, AppResult, ErrorCode};
+use crate::error::{AppError, AppResult, ErrorCode, QuotaInfo};
 use baper_sync_proto::is_valid_sha256;
 use futures_util::Stream;
 use sha2::{Digest, Sha256};
@@ -276,7 +276,22 @@ impl BlobStore {
     /// each batch is hashed/compressed/written in one short blocking burst: a slow client
     /// never pins a thread of the (capped) blocking pool for the length of its transfer.
     /// The file is fsynced before the rename and the directory after it.
-    pub async fn put_stream<S, E>(&self, expected_hash: &str, mut stream: S) -> AppResult<StoredBlob>
+    pub async fn put_stream<S, E>(&self, expected_hash: &str, stream: S) -> AppResult<StoredBlob>
+    where
+        S: Stream<Item = Result<bytes::Bytes, E>> + Unpin,
+        E: std::fmt::Display,
+    {
+        self.put_stream_with_pending_quota(expected_hash, stream, None).await
+    }
+
+    /// Stream upload into CAS while also enforcing an optional `(used_bytes, quota_bytes)`
+    /// pending-upload ceiling as chunks arrive (catches chunked streams without `Content-Length`).
+    pub async fn put_stream_with_pending_quota<S, E>(
+        &self,
+        expected_hash: &str,
+        mut stream: S,
+        pending_quota: Option<(i64, i64)>,
+    ) -> AppResult<StoredBlob>
     where
         S: Stream<Item = Result<bytes::Bytes, E>> + Unpin,
         E: std::fmt::Display,
@@ -285,7 +300,7 @@ impl BlobStore {
 
         let target = self.blob_path(expected_hash)?;
         let expected_owned = expected_hash.to_string();
-        let verify_only = target.is_file();
+        let verify_only = tokio::fs::try_exists(&target).await.unwrap_or(false);
 
         let tmp_path = self.root.join(".tmp").join(format!("{}.tmp", uuid::Uuid::new_v4()));
         let max_bytes = self.max_blob_bytes;
@@ -308,6 +323,16 @@ impl BlobStore {
                 raw_total = raw_total.saturating_add(chunk.len() as u64);
                 if raw_total > max_bytes {
                     return Err(AppError::payload_too_large(format!("blob exceeds maximum size of {max_bytes} bytes")));
+                }
+                if let Some((used, limit)) = pending_quota {
+                    if used.saturating_add(raw_total as i64) > limit {
+                        return Err(AppError::quota(QuotaInfo {
+                            scope: "pending_uploads".into(),
+                            quota_bytes: limit,
+                            used_bytes: used,
+                            needed_bytes: raw_total as i64,
+                        }));
+                    }
                 }
                 batch_len += chunk.len();
                 batch.push(chunk);
@@ -342,7 +367,9 @@ impl BlobStore {
                     tracing::warn!(path = %tmp_path.display(), error = %rm, "failed to remove mismatched blob temp file");
                 }
             }
-            return Err(AppError::bad_request(format!("sha256 mismatch: expected {expected_owned}, got {actual_hash}")));
+            return Err(AppError::bad_request(format!(
+                "sha256 mismatch: expected {expected_owned}, got {actual_hash}"
+            )));
         }
 
         let Some((written_size, written_compressed)) = written else {
@@ -458,7 +485,8 @@ impl BlobStore {
             let n = read_up_to(&mut file, &mut magic)?;
             if n == RAW_MAGIC.len() && &magic == RAW_MAGIC {
                 file.seek(SeekFrom::Start(RAW_MAGIC.len() as u64 + start))?;
-                let reader: Box<dyn Read + Send> = Box::new(std::io::BufReader::with_capacity(DOWNLOAD_CHUNK_BYTES, file));
+                let reader: Box<dyn Read + Send> =
+                    Box::new(std::io::BufReader::with_capacity(DOWNLOAD_CHUNK_BYTES, file));
                 return Ok((reader, 0));
             }
             file.seek(SeekFrom::Start(0))?;

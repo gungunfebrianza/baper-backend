@@ -519,11 +519,7 @@ pub fn run_doctor(db: &Db, blobs: &BlobStore, backup_dir: Option<&Path>) -> AppR
             .prepare("PRAGMA quick_check")?
             .query_map([], |r| r.get::<_, String>(0))?
             .collect::<Result<Vec<_>, _>>()?;
-        let qc_str = if qc.len() == 1 && qc[0].eq_ignore_ascii_case("ok") {
-            "ok".to_string()
-        } else {
-            qc.join("; ")
-        };
+        let qc_str = if qc.len() == 1 && qc[0].eq_ignore_ascii_case("ok") { "ok".to_string() } else { qc.join("; ") };
         let fk: usize = conn.prepare("PRAGMA foreign_key_check")?.query_map([], |_| Ok(()))?.count();
         let migs: Vec<String> = conn
             .prepare("SELECT version FROM schema_migrations ORDER BY version")?
@@ -552,7 +548,8 @@ pub fn run_doctor(db: &Db, blobs: &BlobStore, backup_dir: Option<&Path>) -> AppR
         warnings.push(format!("SQLite journal_mode is '{journal_mode}' instead of 'wal'"));
     }
     if wal_bytes > 256 * 1024 * 1024 {
-        warnings.push(format!("SQLite WAL file is large ({} MiB); check for stalled readers", wal_bytes / (1024 * 1024)));
+        warnings
+            .push(format!("SQLite WAL file is large ({} MiB); check for stalled readers", wal_bytes / (1024 * 1024)));
     }
     if quarantined_blobs > 0 {
         warnings.push(format!("{quarantined_blobs} corrupt blob(s) present in .quarantine/"));
@@ -565,11 +562,9 @@ pub fn run_doctor(db: &Db, blobs: &BlobStore, backup_dir: Option<&Path>) -> AppR
         let age = latest_backup_age_secs(dir);
         match age {
             None => warnings.push(format!("backup directory {} contains no baper-*.db backup", dir.display())),
-            Some(secs) if secs > 48 * 3600 => warnings.push(format!(
-                "latest backup in {} is {} h old",
-                dir.display(),
-                secs / 3600
-            )),
+            Some(secs) if secs > 48 * 3600 => {
+                warnings.push(format!("latest backup in {} is {} h old", dir.display(), secs / 3600))
+            }
             Some(_) => {}
         }
         age
@@ -624,50 +619,55 @@ pub fn run_status(db: &Db, blobs: &BlobStore, backup_dir: Option<&Path>) -> AppR
     let wal_bytes = std::fs::metadata(Path::new(&wal_os)).map(|m| m.len()).unwrap_or(0);
     let cutoff_24h = now_ms() - 24 * 3600 * 1000;
 
-    let (users, active_devices, vaults, live_files, live_bytes, blobs_count, blobs_stored_bytes, orphan_blobs, active_uploads, security_events_24h) =
-        db.with_read_conn(|c| {
-            let users: i64 = c.query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))?;
-            let active_devices: i64 =
-                c.query_row("SELECT COUNT(*) FROM devices WHERE revoked_at IS NULL", [], |r| r.get(0))?;
-            let vaults: i64 = c.query_row("SELECT COUNT(*) FROM vaults WHERE archived = 0", [], |r| r.get(0))?;
-            let (live_files, live_bytes): (i64, i64) = c.query_row(
-                "SELECT COALESCE(SUM(live_files), 0), COALESCE(SUM(live_bytes), 0) FROM vaults",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )?;
-            let (blobs_count, blobs_stored_bytes): (i64, i64) = c.query_row(
-                "SELECT COUNT(*), COALESCE(SUM(stored_size), 0) FROM blobs",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )?;
-            let orphan_blobs: i64 = c.query_row(
-                "SELECT COUNT(*) FROM blobs b
+    let (
+        users,
+        active_devices,
+        vaults,
+        live_files,
+        live_bytes,
+        blobs_count,
+        blobs_stored_bytes,
+        orphan_blobs,
+        active_uploads,
+        security_events_24h,
+    ) = db.with_read_conn(|c| {
+        let users: i64 = c.query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))?;
+        let active_devices: i64 =
+            c.query_row("SELECT COUNT(*) FROM devices WHERE revoked_at IS NULL", [], |r| r.get(0))?;
+        let vaults: i64 = c.query_row("SELECT COUNT(*) FROM vaults WHERE archived = 0", [], |r| r.get(0))?;
+        let (live_files, live_bytes): (i64, i64) =
+            c.query_row("SELECT COALESCE(SUM(live_files), 0), COALESCE(SUM(live_bytes), 0) FROM vaults", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?;
+        let (blobs_count, blobs_stored_bytes): (i64, i64) =
+            c.query_row("SELECT COUNT(*), COALESCE(SUM(stored_size), 0) FROM blobs", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?;
+        let orphan_blobs: i64 = c.query_row(
+            "SELECT COUNT(*) FROM blobs b
                  WHERE NOT EXISTS (SELECT 1 FROM files f WHERE f.hash = b.hash)
                    AND NOT EXISTS (SELECT 1 FROM revisions r WHERE r.hash = b.hash)
                    AND NOT EXISTS (SELECT 1 FROM vault_snapshots s WHERE s.blob_hash = b.hash)
                    AND NOT EXISTS (SELECT 1 FROM blob_chunks bc WHERE bc.chunk_hash = b.hash)",
-                [],
-                |r| r.get(0),
-            )?;
-            let active_uploads: i64 = c.query_row("SELECT COUNT(*) FROM uploads", [], |r| r.get(0))?;
-            let security_events_24h: i64 = c.query_row(
-                "SELECT COUNT(*) FROM security_events WHERE created_at >= ?1",
-                [cutoff_24h],
-                |r| r.get(0),
-            )?;
-            Ok((
-                users,
-                active_devices,
-                vaults,
-                live_files,
-                live_bytes,
-                blobs_count,
-                blobs_stored_bytes,
-                orphan_blobs,
-                active_uploads,
-                security_events_24h,
-            ))
-        })?;
+            [],
+            |r| r.get(0),
+        )?;
+        let active_uploads: i64 = c.query_row("SELECT COUNT(*) FROM uploads", [], |r| r.get(0))?;
+        let security_events_24h: i64 =
+            c.query_row("SELECT COUNT(*) FROM security_events WHERE created_at >= ?1", [cutoff_24h], |r| r.get(0))?;
+        Ok((
+            users,
+            active_devices,
+            vaults,
+            live_files,
+            live_bytes,
+            blobs_count,
+            blobs_stored_bytes,
+            orphan_blobs,
+            active_uploads,
+            security_events_24h,
+        ))
+    })?;
 
     Ok(StatusReport {
         version: env!("CARGO_PKG_VERSION").into(),

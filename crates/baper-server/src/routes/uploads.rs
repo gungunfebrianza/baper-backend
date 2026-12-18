@@ -173,6 +173,11 @@ pub async fn create_upload(
     }
 
     let upload_id = uuid::Uuid::new_v4().simple().to_string();
+    let path = upload_file(&state, &upload_id);
+    // Create the `.part` file *before* committing the DB/idempotency row so a concurrent
+    // idempotency replay never hands out an `upload_id` whose file does not exist yet.
+    tokio::fs::File::create(&path).await.context("create_upload: create partial file")?;
+
     let now = now_ms();
     let blobs_store = state.blobs.clone();
     let size = req.size;
@@ -187,7 +192,7 @@ pub async fn create_upload(
         Created { evicted: Vec<String>, body: CreateUploadResponse },
     }
 
-    let outcome = state
+    let db_res = state
         .db
         .run(move |conn| -> AppResult<UploadCreateOutcome> {
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -231,34 +236,28 @@ pub async fn create_upload(
             Ok(UploadCreateOutcome::Created { evicted, body })
         })
         .await
-        .context("create_upload: register upload")?;
+        .context("create_upload: register upload");
+
+    let outcome = match db_res {
+        Ok(o) => o,
+        Err(e) => {
+            remove_upload_file(&path).await;
+            return Err(e);
+        }
+    };
 
     match outcome {
-        UploadCreateOutcome::Replayed(replayed) => Ok(replayed),
-        UploadCreateOutcome::Deduplicated(body) => Ok((StatusCode::OK, Json(body)).into_response()),
+        UploadCreateOutcome::Replayed(replayed) => {
+            remove_upload_file(&path).await;
+            Ok(replayed)
+        }
+        UploadCreateOutcome::Deduplicated(body) => {
+            remove_upload_file(&path).await;
+            Ok((StatusCode::OK, Json(body)).into_response())
+        }
         UploadCreateOutcome::Created { evicted, body } => {
             for old in evicted {
                 remove_upload_file(&upload_file(&state, &old)).await;
-            }
-            let path = upload_file(&state, &upload_id);
-            if let Err(e) = tokio::fs::File::create(&path).await {
-                discard_upload(&state, &upload_id).await;
-                if let Some(check) = idem {
-                    let uid = auth.user_id.clone();
-                    let sc = idem_scope;
-                    state
-                        .db
-                        .run(move |conn| {
-                            conn.execute(
-                                "DELETE FROM idempotency_keys WHERE user_id = ?1 AND scope = ?2 AND key = ?3",
-                                params![uid, sc, check.key],
-                            )?;
-                            Ok(())
-                        })
-                        .await
-                        .log_warn("failed to clean up idempotency key after upload file creation error");
-                }
-                return Err(AppError::from(e).context("create_upload: create partial file"));
             }
             Ok((StatusCode::CREATED, Json(body)).into_response())
         }
@@ -301,7 +300,7 @@ pub async fn patch_upload(
     }
 
     let path = upload_file(&state, &upload_id);
-    let mut file = tokio::fs::OpenOptions::new().write(true).open(&path).await?;
+    let mut file = tokio::fs::OpenOptions::new().write(true).create(row.received == 0).open(&path).await?;
     // Drop any bytes past the recorded offset (an earlier request died mid-write).
     file.set_len(row.received as u64).await?;
     file.seek(std::io::SeekFrom::Start(row.received as u64)).await?;
@@ -320,14 +319,12 @@ pub async fn patch_upload(
         };
         let next = written + chunk.len() as u64;
         if next > remaining {
-            failure = Some(
-                AppError::payload_too_large(format!("upload exceeds its declared size of {} bytes", row.size)),
-            );
+            failure =
+                Some(AppError::payload_too_large(format!("upload exceeds its declared size of {} bytes", row.size)));
             break;
         }
         if next > MAX_PATCH_BYTES {
-            failure =
-                Some(AppError::payload_too_large(format!("one PATCH may carry at most {MAX_PATCH_BYTES} bytes")));
+            failure = Some(AppError::payload_too_large(format!("one PATCH may carry at most {MAX_PATCH_BYTES} bytes")));
             break;
         }
         if let Err(e) = file.write_all(&chunk).await {

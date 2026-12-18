@@ -221,6 +221,10 @@ pub async fn restore_revision(
                 params![&vault_id, &path, next_rev, &hash, size, now, &auth.device_id, &meta],
             )?;
             tx.execute(
+                "UPDATE vault_blobs SET committed = 1 WHERE vault_id = ?1 AND hash = ?2 AND committed = 0",
+                params![&vault_id, &hash],
+            )?;
+            tx.execute(
                 "UPDATE vaults SET latest_seq = ?1, updated_at = ?2 WHERE id = ?3",
                 params![next_seq, now, &vault_id],
             )?;

@@ -155,9 +155,18 @@ mod tests {
         assert_eq!(p.decide(ErrorCode::DbBusy, None, 3, 0.5), RetryDecision::GiveUp);
 
         // Server `Retry-After: 5` overrides smaller exponential backoff.
-        assert_eq!(p.decide(ErrorCode::RateLimited, Some(5), 0, 0.5), RetryDecision::RetryAfter(Duration::from_secs(5)));
-        assert_eq!(p.decide(ErrorCode::RequestTimeout, None, 0, 0.5), RetryDecision::RetryAfter(Duration::from_millis(200)));
-        assert_eq!(p.decide(ErrorCode::RetryUpload, Some(1), 0, 0.5), RetryDecision::RetryAfter(Duration::from_secs(1)));
+        assert_eq!(
+            p.decide(ErrorCode::RateLimited, Some(5), 0, 0.5),
+            RetryDecision::RetryAfter(Duration::from_secs(5))
+        );
+        assert_eq!(
+            p.decide(ErrorCode::RequestTimeout, None, 0, 0.5),
+            RetryDecision::RetryAfter(Duration::from_millis(200))
+        );
+        assert_eq!(
+            p.decide(ErrorCode::RetryUpload, Some(1), 0, 0.5),
+            RetryDecision::RetryAfter(Duration::from_secs(1))
+        );
     }
 
     #[test]
