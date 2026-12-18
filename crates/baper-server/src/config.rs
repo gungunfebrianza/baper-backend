@@ -76,6 +76,16 @@ pub struct ServerConfig {
     /// Blobs re-hashed per hour by the background scrubber (0 = off, default: 360).
     /// Corrupt blobs are quarantined so clients re-upload them.
     pub scrub_blobs_per_hour: u64,
+    /// Per-request timeout on JSON API routes in seconds (0 = disabled, default: 30).
+    pub request_timeout_secs: u64,
+    /// Maximum concurrent in-flight HTTP requests before shedding load with 503 (0 = unlimited, default: 256).
+    pub max_concurrent_requests: usize,
+    /// Comma-separated proxy CIDRs allowed to supply `X-Forwarded-For` for client IP extraction.
+    /// Untrusted direct peers cannot spoof `X-Forwarded-For` to bypass rate limits or lockouts.
+    pub trusted_proxies: String,
+    /// Maximum total bytes of uncommitted/pending uploads and unreferenced vault blobs per vault
+    /// before new uploads are rejected with 507 `quota_exceeded` (0 = unlimited, default: 512 MiB).
+    pub max_pending_blob_bytes: u64,
 }
 
 impl Default for ServerConfig {
@@ -113,6 +123,10 @@ impl Default for ServerConfig {
             mail_command: None,
             mail_from: "Baper <baper@localhost>".into(),
             scrub_blobs_per_hour: 360,
+            request_timeout_secs: 30,
+            max_concurrent_requests: 256,
+            trusted_proxies: "127.0.0.1/8,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16".into(),
+            max_pending_blob_bytes: 512 * 1024 * 1024,
         }
     }
 }
@@ -214,6 +228,24 @@ impl ServerConfig {
         if let Ok(v) = std::env::var("BAPER_MAIL_FROM") {
             if !v.trim().is_empty() {
                 cfg.mail_from = v.trim().to_string();
+            }
+        }
+        if let Ok(v) = std::env::var("BAPER_REQUEST_TIMEOUT_SECS") {
+            if let Ok(n) = v.trim().parse() {
+                cfg.request_timeout_secs = n;
+            }
+        }
+        if let Ok(v) = std::env::var("BAPER_MAX_CONCURRENT_REQUESTS") {
+            if let Ok(n) = v.trim().parse() {
+                cfg.max_concurrent_requests = n;
+            }
+        }
+        if let Ok(v) = std::env::var("BAPER_TRUSTED_PROXIES") {
+            cfg.trusted_proxies = v;
+        }
+        if let Ok(v) = std::env::var("BAPER_MAX_PENDING_BLOB_BYTES") {
+            if let Ok(n) = v.trim().parse() {
+                cfg.max_pending_blob_bytes = n;
             }
         }
         cfg.normalize();

@@ -38,7 +38,7 @@ services:
       # sudo mkdir -p /opt/baper/staging-backups && sudo chown 999 /opt/baper/staging-backups
       - /opt/baper/staging-backups:/backups
     healthcheck:
-      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:4100/healthz || exit 1"]
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:4100/readyz || exit 1"]
       interval: 30s
       timeout: 5s
       start_period: 15s

@@ -1,10 +1,12 @@
 use crate::auth::{vault_member_user_ids, verify_vault_role, AuthContext};
 use crate::db::now_ms;
-use crate::error::{AppError, AppResult};
+use crate::error::{AppError, AppResult, ErrorCode, ResultExt};
+use crate::idempotency;
 use crate::routes::blobs::blob_available;
-use crate::routes::coded::{ApiResult, CodedError};
+use crate::routes::coded;
 use crate::state::AppState;
 use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use baper_sync_proto::paths::{case_fold_key, normalize_e2ee_vault_path, normalize_vault_path};
@@ -37,7 +39,7 @@ pub async fn get_manifest(
     if let Some(at) = q.at {
         let oldest = now_ms() - (state.config.retention_days as i64) * 24 * 3600 * 1000;
         if at < oldest {
-            return Err(AppError::BadRequest(format!(
+            return Err(AppError::bad_request(format!(
                 "`at` is older than the {}-day history retention; the vault cannot be reconstructed that far back",
                 state.config.retention_days
             )));
@@ -132,22 +134,22 @@ fn manifest_at(conn: &Connection, vault_id: String, at: i64, include_deleted: bo
 pub(crate) fn vault_is_e2ee(conn: &Connection, vault_id: &str) -> AppResult<bool> {
     conn.query_row("SELECT e2ee != 0 FROM vaults WHERE id = ?1", [vault_id], |r| r.get(0))
         .optional()?
-        .ok_or_else(|| AppError::NotFound(format!("vault {vault_id} not found")))
+        .ok_or_else(|| AppError::not_found(format!("vault {vault_id} not found")))
 }
 
 /// Normalize a vault path with the limits for the vault kind: E2EE vaults accept
 /// 1024-byte segments and 4096-byte paths (encrypted names are long).
 pub(crate) fn normalize_path_for(raw: &str, e2ee: bool) -> AppResult<String> {
     let res = if e2ee { normalize_e2ee_vault_path(raw) } else { normalize_vault_path(raw) };
-    res.map_err(|e| AppError::BadRequest(e.to_string()))
+    res.map_err(|e| AppError::bad_request(e.to_string()))
 }
 
 /// Normalize a path that a commit writes to; on plaintext vaults also refuse the
 /// hard-excluded set (`.git/`, `.baper/cache/`, ...) that no client ever syncs.
-fn validate_write_path(raw: &str, e2ee: bool) -> ApiResult<String> {
+fn validate_write_path(raw: &str, e2ee: bool) -> AppResult<String> {
     let path = normalize_path_for(raw, e2ee)?;
     if !e2ee && is_always_excluded(&path) {
-        return Err(CodedError::path_excluded(&path).into());
+        return Err(coded::path_excluded(&path));
     }
     Ok(path)
 }
@@ -168,7 +170,7 @@ fn base_rev_matches(cur: Option<&CurrentRow>, base_rev: i64, recreate_ok: bool) 
 fn validate_meta(meta: Option<String>, path: &str) -> AppResult<Option<String>> {
     match meta {
         Some(m) if m.len() > MAX_CLIENT_META_BYTES => {
-            Err(AppError::BadRequest(format!("meta for {path} exceeds {MAX_CLIENT_META_BYTES} bytes")))
+            Err(AppError::bad_request(format!("meta for {path} exceeds {MAX_CLIENT_META_BYTES} bytes")))
         }
         Some(m) if m.is_empty() => Ok(None),
         other => Ok(other),
@@ -290,9 +292,10 @@ fn apply_ops(
                 // Blob must be uploaded to (or already referenced by) this vault.
                 if !blob_available(tx, blobs_store, vault_id, &hash)? {
                     if !preflight {
-                        return Err(AppError::BadRequest(format!(
-                            "blob {hash} for {path} must be uploaded before commit"
-                        )));
+                        return Err(AppError::new(
+                            ErrorCode::BlobNotUploaded,
+                            format!("blob {hash} for {path} must be uploaded before commit"),
+                        ));
                     }
                     if !out.missing_blobs.contains(&hash) {
                         out.missing_blobs.push(hash.clone());
@@ -346,7 +349,7 @@ fn apply_ops(
                     };
                     if let Some(info) = over {
                         if !preflight {
-                            return Err(AppError::QuotaDetail(info));
+                            return Err(AppError::quota(info));
                         }
                         out.quota = Some(info);
                     }
@@ -449,13 +452,22 @@ pub async fn commit_changes(
     auth: AuthContext,
     Path(vault_id): Path<String>,
     Query(cq): Query<CommitQuery>,
+    headers: HeaderMap,
     Json(req): Json<CommitRequest>,
-) -> ApiResult<Response> {
+) -> AppResult<Response> {
     if req.ops.is_empty() {
-        return Err(AppError::BadRequest("commit ops cannot be empty".into()).into());
+        return Err(AppError::bad_request("commit ops cannot be empty"));
     }
     if req.ops.len() > MAX_COMMIT_OPS {
-        return Err(AppError::BadRequest(format!("too many ops in one commit (max {MAX_COMMIT_OPS})")).into());
+        return Err(AppError::bad_request(format!("too many ops in one commit (max {MAX_COMMIT_OPS})")));
+    }
+
+    let idem_scope = format!("commit:{vault_id}");
+    let idem = if cq.dry_run { None } else { idempotency::prepare(&headers, &req)? };
+    if let Some(check) = &idem {
+        if let Some(replayed) = idempotency::lookup(&state.db, &auth.user_id, &idem_scope, check).await? {
+            return Ok(replayed);
+        }
     }
 
     // The vault kind decides path limits and whether sync rules apply (it never changes).
@@ -480,10 +492,10 @@ pub async fn commit_changes(
                 let meta = validate_meta(meta, &path)?;
                 let hash = hash.trim().to_lowercase();
                 if !is_valid_sha256(&hash) {
-                    return Err(AppError::BadRequest(format!("invalid sha256 for {path}")).into());
+                    return Err(AppError::bad_request(format!("invalid sha256 for {path}")));
                 }
                 if size < 0 || size > max_blob {
-                    return Err(AppError::PayloadTooLarge(format!("invalid size for {path}")).into());
+                    return Err(AppError::payload_too_large(format!("invalid size for {path}")));
                 }
                 flat.push(FlatOp::Put { path, base_rev, hash, size, mtime_ms, meta });
             }
@@ -497,10 +509,10 @@ pub async fn commit_changes(
                 let meta = validate_meta(meta, &to_path)?;
                 let hash = hash.trim().to_lowercase();
                 if !is_valid_sha256(&hash) {
-                    return Err(AppError::BadRequest(format!("invalid sha256 for {to_path}")).into());
+                    return Err(AppError::bad_request(format!("invalid sha256 for {to_path}")));
                 }
                 if size < 0 || size > max_blob {
-                    return Err(AppError::PayloadTooLarge(format!("invalid size for {to_path}")).into());
+                    return Err(AppError::payload_too_large(format!("invalid size for {to_path}")));
                 }
                 flat.push(FlatOp::Delete { path: from_path, base_rev: from_base_rev });
                 flat.push(FlatOp::Put { path: to_path, base_rev: to_base_rev, hash, size, mtime_ms, meta });
@@ -539,25 +551,45 @@ pub async fn commit_changes(
         return Ok(Json(resp).into_response());
     }
 
-    let (resp, notify_users) = state
+    enum CommitOutcome {
+        Committed(CommitResponse, Vec<String>),
+        Replayed(Response),
+    }
+
+    let outcome = state
         .db
-        .run(move |conn| {
+        .run(move |conn| -> AppResult<CommitOutcome> {
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            if let Some(check) = &idem {
+                if let Some(replayed) = idempotency::lookup_in_tx(&tx, &auth.user_id, &idem_scope, check, now)? {
+                    return Ok(CommitOutcome::Replayed(replayed));
+                }
+            }
             verify_vault_role(&tx, &vault_id, &auth.user_id, VaultRole::Editor)?;
             let applied = apply_ops(&tx, &blobs_store, &vault_id, &device_id, flat, now, false)?;
             if !applied.conflicts.is_empty() {
                 // Transaction drops and rolls back atomically.
-                return Err(AppError::Conflict(applied.conflicts));
+                return Err(AppError::sync_conflict(applied.conflicts));
             }
             tx.execute(
                 "UPDATE vaults SET latest_seq = ?1, updated_at = ?2 WHERE id = ?3",
                 params![applied.latest_seq, now, vault_id],
             )?;
             let members = vault_member_user_ids(&tx, &vault_id)?;
+            let body = CommitResponse { vault_id, latest_seq: applied.latest_seq, committed: applied.committed };
+            if let Some(check) = &idem {
+                idempotency::save_in_tx(&tx, &auth.user_id, &idem_scope, check, StatusCode::OK, &body, now)?;
+            }
             tx.commit()?;
-            Ok((CommitResponse { vault_id, latest_seq: applied.latest_seq, committed: applied.committed }, members))
+            Ok(CommitOutcome::Committed(body, members))
         })
-        .await?;
+        .await
+        .context("commit: apply batch")?;
+
+    let (resp, notify_users) = match outcome {
+        CommitOutcome::Replayed(replayed) => return Ok(replayed),
+        CommitOutcome::Committed(resp, members) => (resp, members),
+    };
 
     let ev = WsEvent::VaultChanged {
         vault_id: resp.vault_id.clone(),

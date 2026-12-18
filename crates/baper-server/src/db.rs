@@ -12,6 +12,8 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ("004_account_security", include_str!("../migrations/004_account_security.sql")),
     ("005_live_bytes", include_str!("../migrations/005_live_bytes.sql")),
     ("006_blob_chunks", include_str!("../migrations/006_blob_chunks.sql")),
+    ("007_idempotency_keys", include_str!("../migrations/007_idempotency_keys.sql")),
+    ("008_indexes", include_str!("../migrations/008_indexes.sql")),
 ];
 
 /// SQLite WAL database handle with 1 dedicated writer connection and a pool of
@@ -48,6 +50,8 @@ impl Db {
             rc.busy_timeout(Duration::from_secs(10))?;
             rc.pragma_update(None, "query_only", "ON")?;
             rc.pragma_update(None, "temp_store", "MEMORY")?;
+            rc.pragma_update(None, "cache_size", -4000)?;
+            rc.pragma_update(None, "mmap_size", 67_108_864)?;
             readers.push(Mutex::new(rc));
         }
 
@@ -65,6 +69,9 @@ impl Db {
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.pragma_update(None, "temp_store", "MEMORY")?;
+        conn.pragma_update(None, "cache_size", -16000)?;
+        conn.pragma_update(None, "mmap_size", 67_108_864)?;
+        conn.pragma_update(None, "wal_autocheckpoint", 1000)?;
         Ok(())
     }
 
@@ -107,11 +114,15 @@ impl Db {
     {
         let conn = self.writer.clone();
         tokio::task::spawn_blocking(move || {
-            let mut guard = conn.lock().map_err(|_| AppError::Internal("db writer lock poisoned".into()))?;
+            let wait_start = std::time::Instant::now();
+            let mut guard = conn.lock().map_err(|_| {
+                tracing::error!("db writer lock poisoned");
+                AppError::internal("db writer lock poisoned")
+            })?;
+            crate::metrics::record_db_writer_wait(wait_start.elapsed());
             f(&mut guard)
         })
-        .await
-        .map_err(AppError::internal)?
+        .await?
     }
 
     /// Execute a read-only query concurrently on the SQLite WAL reader pool.
@@ -121,7 +132,7 @@ impl Db {
         T: Send + 'static,
     {
         let db = self.clone();
-        tokio::task::spawn_blocking(move || db.with_read_conn(f)).await.map_err(AppError::internal)?
+        tokio::task::spawn_blocking(move || db.with_read_conn(f)).await?
     }
 
     /// Synchronous access to a pooled read-only connection. Takes the first idle reader
@@ -138,11 +149,15 @@ impl Db {
                 Ok(guard) => return f(&guard),
                 Err(std::sync::TryLockError::WouldBlock) => {}
                 Err(std::sync::TryLockError::Poisoned(_)) => {
-                    return Err(AppError::Internal("db reader lock poisoned".into()))
+                    tracing::error!("db reader lock poisoned");
+                    return Err(AppError::internal("db reader lock poisoned"));
                 }
             }
         }
-        let guard = self.readers[start].lock().map_err(|_| AppError::Internal("db reader lock poisoned".into()))?;
+        let guard = self.readers[start].lock().map_err(|_| {
+            tracing::error!("db reader lock poisoned");
+            AppError::internal("db reader lock poisoned")
+        })?;
         f(&guard)
     }
 
@@ -151,12 +166,25 @@ impl Db {
     where
         F: FnOnce(&mut Connection) -> AppResult<T>,
     {
-        let mut guard = self.writer.lock().map_err(|_| AppError::Internal("db lock poisoned".into()))?;
+        let wait_start = std::time::Instant::now();
+        let mut guard = self.writer.lock().map_err(|_| {
+            tracing::error!("db lock poisoned");
+            AppError::internal("db lock poisoned")
+        })?;
+        crate::metrics::record_db_writer_wait(wait_start.elapsed());
         f(&mut guard)
+    }
+
+    /// Whether any connection mutex has been poisoned by a panic while holding it.
+    pub fn is_poisoned(&self) -> bool {
+        self.writer.is_poisoned() || self.readers.iter().any(|r| r.is_poisoned())
     }
 
     /// Quick health check query on a reader connection.
     pub async fn ping(&self) -> bool {
+        if self.is_poisoned() {
+            return false;
+        }
         self.run_read(|conn| {
             let one: i64 = conn.query_row("SELECT 1", [], |r| r.get(0))?;
             Ok(one == 1)

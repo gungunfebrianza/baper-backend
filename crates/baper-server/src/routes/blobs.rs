@@ -1,7 +1,7 @@
 use crate::auth::{verify_vault_role, AuthContext};
 use crate::blobs::{BlobStore, StoredBlob};
 use crate::db::now_ms;
-use crate::error::{AppError, AppResult};
+use crate::error::{AppError, AppResult, ErrorCode, QuotaInfo, ResultExt};
 use crate::state::AppState;
 use axum::body::Body;
 use axum::extract::{Path, State};
@@ -33,12 +33,8 @@ pub(crate) fn blob_visible(conn: &Connection, vault_id: &str, hash: &str) -> App
 /// 503 `retry_upload`: the blob file vanished (garbage collection removed it) between the
 /// upload and its bookkeeping; uploading again stores it afresh.
 pub(crate) fn retry_upload_error(hash: &str) -> AppError {
-    AppError::Coded {
-        status: StatusCode::SERVICE_UNAVAILABLE,
-        code: "retry_upload",
-        message: format!("blob {hash} was removed while it was being uploaded; upload it again"),
-        retry_after_secs: Some(1),
-    }
+    AppError::new(ErrorCode::RetryUpload, format!("blob {hash} was removed while it was being uploaded; upload it again"))
+        .retry_after(1)
 }
 
 /// Record a stored blob's metadata and make it visible to `vault_id`. Re-uploads refresh
@@ -87,14 +83,14 @@ pub async fn check_missing_blobs(
     Json(req): Json<MissingBlobsRequest>,
 ) -> AppResult<Json<MissingBlobsResponse>> {
     if req.hashes.len() > MAX_MISSING_CHECK_BATCH {
-        return Err(AppError::BadRequest(format!("too many hashes in one batch (max {MAX_MISSING_CHECK_BATCH})")));
+        return Err(AppError::bad_request(format!("too many hashes in one batch (max {MAX_MISSING_CHECK_BATCH})")));
     }
     let mut unique = Vec::with_capacity(req.hashes.len());
     let mut seen = HashSet::new();
     for h in req.hashes {
         let low = h.trim().to_lowercase();
         if !is_valid_sha256(&low) {
-            return Err(AppError::BadRequest(format!("invalid sha256 hash: {h}")));
+            return Err(AppError::bad_request(format!("invalid sha256 hash: {h}")));
         }
         if seen.insert(low.clone()) {
             unique.push(low);
@@ -124,22 +120,79 @@ pub async fn check_missing_blobs(
     Ok(Json(MissingBlobsResponse { missing }))
 }
 
+/// Enforce `max_pending_blob_bytes` (active partial uploads + uncommitted vault blobs)
+/// before writing new blob data to disk so an over-quota/misbehaving client cannot exhaust
+/// disk space during the GC grace window.
+pub(crate) fn check_pending_upload_quota(
+    conn: &Connection,
+    vault_id: &str,
+    incoming_bytes: i64,
+    limit: u64,
+) -> AppResult<()> {
+    if limit == 0 {
+        return Ok(());
+    }
+    let active_uploads: i64 =
+        conn.query_row("SELECT COALESCE(SUM(size), 0) FROM uploads WHERE vault_id = ?1", [vault_id], |r| r.get(0))?;
+    let uncommitted_blobs: i64 = conn.query_row(
+        "SELECT COALESCE(SUM(b.raw_size), 0)
+         FROM vault_blobs vb
+         JOIN blobs b ON b.hash = vb.hash
+         WHERE vb.vault_id = ?1
+           AND NOT EXISTS (SELECT 1 FROM files f WHERE f.vault_id = vb.vault_id AND f.hash = vb.hash)
+           AND NOT EXISTS (SELECT 1 FROM revisions r WHERE r.vault_id = vb.vault_id AND r.hash = vb.hash)
+           AND NOT EXISTS (SELECT 1 FROM vault_snapshots s WHERE s.vault_id = vb.vault_id AND s.blob_hash = vb.hash)",
+        [vault_id],
+        |r| r.get(0),
+    )?;
+    let used = active_uploads.saturating_add(uncommitted_blobs);
+    let needed = incoming_bytes.max(0);
+    if used.saturating_add(needed) > limit as i64 {
+        return Err(AppError::quota(QuotaInfo {
+            scope: "pending_uploads".into(),
+            quota_bytes: limit as i64,
+            used_bytes: used,
+            needed_bytes: needed,
+        }));
+    }
+    Ok(())
+}
+
 /// `PUT /v1/vaults/{id}/blobs/{hash}` — stream upload into CAS store, verify SHA-256,
 /// record metadata and make the blob visible to the vault.
 pub async fn upload_blob(
     State(state): State<AppState>,
     auth: AuthContext,
     Path((vault_id, hash)): Path<(String, String)>,
+    headers: HeaderMap,
     body: Body,
 ) -> AppResult<Json<BlobUploadResponse>> {
     let hash = hash.trim().to_lowercase();
     if !is_valid_sha256(&hash) {
-        return Err(AppError::BadRequest("invalid sha256 hash".into()));
+        return Err(AppError::bad_request("invalid sha256 hash"));
     }
-    // Verify caller may write to the vault before accepting upload bytes.
+    let declared_len: i64 = headers
+        .get(CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .unwrap_or(0);
+    // Verify caller may write and has pending-upload headroom before accepting upload bytes.
     let v_id = vault_id.clone();
     let u_id = auth.user_id.clone();
-    state.db.run_read(move |conn| verify_vault_role(conn, &v_id, &u_id, VaultRole::Editor).map(|_| ())).await?;
+    let h_c = hash.clone();
+    let store_c = state.blobs.clone();
+    let pending_limit = state.config.max_pending_blob_bytes;
+    state
+        .db
+        .run_read(move |conn| {
+            verify_vault_role(conn, &v_id, &u_id, VaultRole::Editor)?;
+            if !blob_available(conn, &store_c, &v_id, &h_c)? {
+                check_pending_upload_quota(conn, &v_id, declared_len, pending_limit)?;
+            }
+            Ok(())
+        })
+        .await
+        .context("upload_blob: precheck")?;
 
     let stored = state.blobs.put_stream(&hash, body.into_data_stream()).await?;
     let now = now_ms();
@@ -153,7 +206,8 @@ pub async fn upload_blob(
             tx.commit()?;
             Ok(())
         })
-        .await?;
+        .await
+        .context("upload_blob: record blob")?;
 
     Ok(Json(BlobUploadResponse {
         hash: stored.hash,
@@ -219,7 +273,7 @@ pub async fn download_blob(
 ) -> AppResult<Response> {
     let hash = hash.trim().to_lowercase();
     if !is_valid_sha256(&hash) {
-        return Err(AppError::BadRequest("invalid sha256 hash".into()));
+        return Err(AppError::bad_request("invalid sha256 hash"));
     }
     let v_id = vault_id.clone();
     let u_id = auth.user_id.clone();
@@ -239,7 +293,7 @@ pub async fn download_blob(
         })
         .await?;
     let Some(raw_size) = raw_size else {
-        return Err(AppError::NotFound(format!("blob {hash} not found")));
+        return Err(AppError::not_found(format!("blob {hash} not found")));
     };
     let size = raw_size.max(0) as u64;
 
@@ -294,6 +348,7 @@ mod tests {
     use super::{blob_available, parse_range, record_blob, RangeReq};
     use crate::blobs::BlobStore;
     use crate::db::Db;
+    use crate::error::ErrorCode;
     use baper_sync_proto::sha256_hex;
 
     /// The GC/upload race, replayed step by step: an upload takes the deduplicated
@@ -325,7 +380,7 @@ mod tests {
         assert_eq!(rep.pruned_blobs, 1);
         // ...so recording fails with a retryable error, and the blob stays unusable.
         let err = db.with_conn(|c| record_blob(c, &store, "v", &again, 1)).unwrap_err();
-        assert_eq!(err.code(), Some("retry_upload"));
+        assert_eq!(err.code(), ErrorCode::RetryUpload);
         assert!(!db.with_conn(|c| blob_available(c, &store, "v", &h)).unwrap());
     }
 

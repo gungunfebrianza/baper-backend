@@ -1,0 +1,5 @@
+{
+  "code": "unsupported_media_type",
+  "error": "Expected request with `Content-Type: application/json`",
+  "request_id": "00000000000000000000000000000000"
+}

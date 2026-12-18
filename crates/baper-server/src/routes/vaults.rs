@@ -1,9 +1,11 @@
 use crate::auth::{verify_vault_owner, verify_vault_role, AuthContext};
 use crate::db::now_ms;
-use crate::error::{AppError, AppResult};
+use crate::error::{AppError, AppResult, ResultExt};
+use crate::idempotency;
 use crate::state::AppState;
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::Json;
 use baper_sync_proto::{CreateVaultRequest, UpdateVaultRequest, VaultInfo, VaultRole};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -106,23 +108,35 @@ pub async fn list_vaults(
 pub async fn create_vault(
     State(state): State<AppState>,
     auth: AuthContext,
+    headers: HeaderMap,
     Json(req): Json<CreateVaultRequest>,
-) -> AppResult<(StatusCode, Json<VaultInfo>)> {
+) -> AppResult<Response> {
     let name = req.name.trim().to_string();
     if name.is_empty() || name.len() > 200 {
-        return Err(AppError::BadRequest("vault name must be 1..=200 characters".into()));
+        return Err(AppError::bad_request("vault name must be 1..=200 characters"));
     }
     if req.e2ee && req.e2ee_salt.as_deref().unwrap_or("").trim().is_empty() {
-        return Err(AppError::BadRequest("e2ee vault requires e2ee_salt".into()));
+        return Err(AppError::bad_request("e2ee vault requires e2ee_salt"));
+    }
+    let idem = idempotency::prepare(&headers, &req)?;
+    if let Some(check) = &idem {
+        if let Some(replayed) = idempotency::lookup(&state.db, &auth.user_id, "create_vault", check).await? {
+            return Ok(replayed);
+        }
     }
     let id = uuid::Uuid::new_v4().to_string();
     let now = now_ms();
     let default_quota = state.config.default_vault_quota_bytes;
 
-    let info = state
+    let outcome = state
         .db
-        .run(move |conn| {
-            let tx = conn.transaction()?;
+        .run(move |conn| -> AppResult<Result<VaultInfo, Response>> {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            if let Some(check) = &idem {
+                if let Some(replayed) = idempotency::lookup_in_tx(&tx, &auth.user_id, "create_vault", check, now)? {
+                    return Ok(Err(replayed));
+                }
+            }
             tx.execute(
                 "INSERT INTO vaults (
                     id, user_id, name, e2ee, e2ee_salt, e2ee_check, archived,
@@ -144,13 +158,20 @@ pub async fn create_vault(
                 params![&id, &auth.user_id, now],
             )?;
             let info = load_vault_info(&tx, &id, VaultRole::Owner)?
-                .ok_or_else(|| AppError::Internal("created vault missing".into()))?;
+                .ok_or_else(|| AppError::internal("created vault missing"))?;
+            if let Some(check) = &idem {
+                idempotency::save_in_tx(&tx, &auth.user_id, "create_vault", check, StatusCode::CREATED, &info, now)?;
+            }
             tx.commit()?;
-            Ok(info)
+            Ok(Ok(info))
         })
-        .await?;
+        .await
+        .context("create_vault: insert vault")?;
 
-    Ok((StatusCode::CREATED, Json(info)))
+    match outcome {
+        Ok(info) => Ok((StatusCode::CREATED, Json(info)).into_response()),
+        Err(replayed) => Ok(replayed),
+    }
 }
 
 /// `GET /v1/vaults/{id}` — get single vault info & storage usage.
@@ -164,7 +185,7 @@ pub async fn get_vault(
         .run_read(move |conn| {
             let role = verify_vault_role(conn, &vault_id, &auth.user_id, VaultRole::Viewer)?;
             load_vault_info(conn, &vault_id, role)?
-                .ok_or_else(|| AppError::NotFound(format!("vault {vault_id} not found")))
+                .ok_or_else(|| AppError::not_found(format!("vault {vault_id} not found")))
         })
         .await?;
     Ok(Json(info))
@@ -185,7 +206,7 @@ pub async fn update_vault(
             if let Some(ref name) = req.name {
                 let trimmed = name.trim();
                 if trimmed.is_empty() || trimmed.len() > 200 {
-                    return Err(AppError::BadRequest("vault name must be 1..=200 characters".into()));
+                    return Err(AppError::bad_request("vault name must be 1..=200 characters"));
                 }
                 conn.execute(
                     "UPDATE vaults SET name = ?1, updated_at = ?2 WHERE id = ?3",
@@ -199,7 +220,7 @@ pub async fn update_vault(
                 )?;
             }
             load_vault_info(conn, &vault_id, VaultRole::Owner)?
-                .ok_or_else(|| AppError::NotFound(format!("vault {vault_id} not found")))
+                .ok_or_else(|| AppError::not_found(format!("vault {vault_id} not found")))
         })
         .await?;
     Ok(Json(info))

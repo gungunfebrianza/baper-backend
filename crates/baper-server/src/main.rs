@@ -1,17 +1,62 @@
-use baper_server::auth::{create_invite_sync, create_user_sync, hash_password};
+use anyhow::{anyhow, Context};
+use baper_server::auth::{create_invite_sync, create_user_sync, flush_last_seen, hash_password};
 use baper_server::backup::{self, BackupOptions, DrillOptions};
 use baper_server::config::ServerConfig;
 use baper_server::db::now_ms;
 use baper_server::gc::run_gc;
 use baper_server::security;
 use baper_server::state::AppState;
+use baper_server::ws_hub::WsHub;
 use baper_server::{metrics, ops};
+use baper_sync_proto::WS_CLOSE_GOING_AWAY;
 use clap::{Parser, Subcommand};
 use rusqlite::params;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 use std::time::Duration;
 use tracing_subscriber::EnvFilter;
+
+/// Distinct exit codes for ops scripts (`deploy/*.sh`):
+/// - `0`: success
+/// - `1`: runtime, database or I/O error
+/// - `2`: invalid CLI usage (clap) or configuration error
+/// - `3`: integrity or verification failure (`restore-drill`, `blobs scrub`, `blobs downgrade-raw`)
+/// - `4`: post-backup hook failed (the local backup itself succeeded)
+#[derive(Debug, Clone, Copy)]
+enum CliExit {
+    Runtime = 1,
+    Config = 2,
+    Integrity = 3,
+    Hook = 4,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("{message}")]
+struct CodedCliError {
+    exit: CliExit,
+    message: String,
+    #[source]
+    source: Option<anyhow::Error>,
+}
+
+impl CodedCliError {
+    fn err(exit: CliExit, message: impl Into<String>) -> anyhow::Error {
+        anyhow::Error::new(Self { exit, message: message.into(), source: None })
+    }
+
+    fn with_source(exit: CliExit, message: impl Into<String>, source: impl Into<anyhow::Error>) -> anyhow::Error {
+        anyhow::Error::new(Self { exit, message: message.into(), source: Some(source.into()) })
+    }
+}
+
+fn exit_code_for(err: &anyhow::Error) -> ExitCode {
+    let code = err
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<CodedCliError>().map(|e| e.exit))
+        .unwrap_or(CliExit::Runtime);
+    ExitCode::from(code as u8)
+}
 
 /// mimalloc returns freed memory to the OS; glibc malloc kept ~300 MB of arenas after uploads.
 #[cfg(feature = "mimalloc")]
@@ -111,6 +156,19 @@ enum Command {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Audit config, SQLite integrity/WAL/foreign keys, migrations, and blob store health.
+    /// Exits 0 when healthy, 3 when integrity/writability checks fail.
+    Doctor {
+        /// Print the report as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Read-only operational snapshot (users, vaults, live/orphan blobs, DB/WAL size, backups).
+    Status {
+        /// Print the report as JSON
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -194,19 +252,36 @@ enum InviteAction {
     },
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> ExitCode {
     let cli = Cli::parse();
-    let cfg = ServerConfig::load(cli.config.as_deref()).map_err(|e| format!("config error: {e}"))?;
+    match dispatch(cli) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("error: {err:#}");
+            exit_code_for(&err)
+        }
+    }
+}
+
+fn dispatch(cli: Cli) -> anyhow::Result<()> {
+    let cfg = ServerConfig::load(cli.config.as_deref())
+        .map_err(|e| CodedCliError::with_source(CliExit::Config, "invalid server configuration", anyhow!("{e}")))?;
     // Bounded blocking pool: each blocking thread costs stack + allocator caches, and the
     // container has a 512 MB limit. Excess blocking work queues instead of spawning threads.
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .max_blocking_threads(cfg.max_blocking_threads)
-        .build()?;
+        .build()
+        .context("building tokio runtime")?;
     runtime.block_on(run(cli.command.unwrap_or(Command::Serve), cfg))
 }
 
-async fn run(command: Command, cfg: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
+fn open_state(cfg: ServerConfig) -> anyhow::Result<AppState> {
+    let data_dir = cfg.data_dir.clone();
+    AppState::open(cfg).with_context(|| format!("opening server state in {}", data_dir.display()))
+}
+
+async fn run(command: Command, cfg: ServerConfig) -> anyhow::Result<()> {
     match command {
         Command::Serve => {
             init_tracing(cfg.log_json);
@@ -223,7 +298,7 @@ async fn run(command: Command, cfg: ServerConfig) -> Result<(), Box<dyn std::err
             let metrics_enabled = cfg.metrics_token.is_some();
 
             let scrub_per_hour = cfg.scrub_blobs_per_hour;
-            let state = AppState::open(cfg)?;
+            let state = open_state(cfg)?;
 
             // Uploads in flight when the previous process died left files in `.tmp/`.
             let (swept, swept_bytes) = state.blobs.sweep_tmp(Duration::from_secs(300), false);
@@ -231,18 +306,51 @@ async fn run(command: Command, cfg: ServerConfig) -> Result<(), Box<dyn std::err
                 tracing::info!(files = swept, bytes = swept_bytes, "removed leftover temp files");
             }
 
+            // Coordinated shutdown channel for background maintenance tasks.
+            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+            let mut bg_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+
+            // Periodic batched flush of `devices.last_seen_at` (keeps auth reads off the writer lock).
+            {
+                let db = state.db.clone();
+                let mut rx = shutdown_rx.clone();
+                bg_tasks.push(tokio::spawn(async move {
+                    let mut interval = tokio::time::interval(Duration::from_secs(20));
+                    interval.tick().await;
+                    loop {
+                        tokio::select! {
+                            _ = interval.tick() => {
+                                if let Err(e) = flush_last_seen(&db).await {
+                                    tracing::warn!(error = %e, "failed to flush batched device last_seen_at");
+                                }
+                            }
+                            _ = rx.changed() => {
+                                if let Err(e) = flush_last_seen(&db).await {
+                                    tracing::warn!(error = %e, "failed to flush device last_seen_at on shutdown");
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }));
+            }
+
             // Background blob scrubber: a rotating slice every 5 minutes.
             if scrub_per_hour > 0 {
                 let db = state.db.clone();
                 let blobs = state.blobs.clone();
                 let webhook = alert_webhook.clone();
+                let mut rx = shutdown_rx.clone();
                 let per_tick = scrub_per_hour.div_ceil(12).max(1) as usize;
-                tokio::spawn(async move {
+                bg_tasks.push(tokio::spawn(async move {
                     let mut interval = tokio::time::interval(Duration::from_secs(300));
                     interval.tick().await;
                     let mut cursor = String::new();
                     loop {
-                        interval.tick().await;
+                        tokio::select! {
+                            _ = interval.tick() => {}
+                            _ = rx.changed() => break,
+                        }
                         let (db_c, blobs_c, mut cur) = (db.clone(), blobs.clone(), std::mem::take(&mut cursor));
                         let res = tokio::task::spawn_blocking(move || {
                             baper_server::scrub::scrub_batch(&db_c, &blobs_c, &mut cur, per_tick, true)
@@ -252,10 +360,11 @@ async fn run(command: Command, cfg: ServerConfig) -> Result<(), Box<dyn std::err
                         match res {
                             Ok(Ok((rep, cur))) => {
                                 cursor = cur;
-                                if !rep.corrupt.is_empty() || !rep.missing.is_empty() {
+                                if !rep.corrupt.is_empty() || !rep.missing.is_empty() || !rep.quarantine_failed.is_empty() {
                                     let msg = format!(
-                                        "blob scrub found {} corrupt (quarantined) and {} missing blob(s): {}",
+                                        "blob scrub found {} corrupt ({} quarantine failed) and {} missing blob(s): {}",
                                         rep.corrupt.len(),
+                                        rep.quarantine_failed.len(),
                                         rep.missing.len(),
                                         rep.corrupt
                                             .iter()
@@ -269,43 +378,72 @@ async fn run(command: Command, cfg: ServerConfig) -> Result<(), Box<dyn std::err
                                     ops::alert_if_configured(webhook.as_deref(), "blob_corrupt", &msg).await;
                                 }
                             }
-                            Ok(Err(e)) => tracing::error!(error = %e, "blob scrub failed"),
+                            Ok(Err(e)) => {
+                                tracing::error!(error = %e, "blob scrub failed");
+                                ops::alert_if_configured(webhook.as_deref(), "scrub_failed", &e.to_string()).await;
+                            }
                             Err(e) => tracing::error!(error = %e, "blob scrub join error"),
                         }
                     }
-                });
+                }));
             }
 
             // Scheduled background GC task
             if auto_gc_hours > 0 {
                 let db = state.db.clone();
                 let blobs = state.blobs.clone();
-                tokio::spawn(async move {
+                let webhook = alert_webhook.clone();
+                let mut rx = shutdown_rx.clone();
+                bg_tasks.push(tokio::spawn(async move {
                     let mut interval = tokio::time::interval(Duration::from_secs(auto_gc_hours * 3600));
                     interval.tick().await; // skip immediate tick at boot
                     loop {
-                        interval.tick().await;
+                        tokio::select! {
+                            _ = interval.tick() => {}
+                            _ = rx.changed() => break,
+                        }
                         let db_c = db.clone();
                         let blobs_c = blobs.clone();
                         match tokio::task::spawn_blocking(move || run_gc(&db_c, &blobs_c, retention_days, false)).await
                         {
-                            Ok(Ok(rep)) => tracing::info!(?rep, "scheduled gc finished"),
-                            Ok(Err(e)) => tracing::error!(error = %e, "scheduled gc failed"),
-                            Err(e) => tracing::error!(error = %e, "scheduled gc join error"),
+                            Ok(Ok(rep)) => {
+                                metrics::record_gc_result(true, rep.delete_failures);
+                                if rep.delete_failures > 0 {
+                                    let msg = format!("scheduled gc could not remove {} blob file(s) from disk", rep.delete_failures);
+                                    tracing::error!(?rep, "{msg}");
+                                    ops::alert_if_configured(webhook.as_deref(), "gc_delete_failed", &msg).await;
+                                } else {
+                                    tracing::info!(?rep, "scheduled gc finished");
+                                }
+                            }
+                            Ok(Err(e)) => {
+                                metrics::record_gc_result(false, 0);
+                                tracing::error!(error = %e, "scheduled gc failed");
+                                ops::alert_if_configured(webhook.as_deref(), "gc_failed", &e.to_string()).await;
+                            }
+                            Err(e) => {
+                                metrics::record_gc_result(false, 0);
+                                tracing::error!(error = %e, "scheduled gc join error");
+                            }
                         }
                     }
-                });
+                }));
             }
 
             // Scheduled background online SQLite backup task
             if auto_backup_hours > 0 {
                 let db = state.db.clone();
                 let blobs = state.blobs.clone();
-                tokio::spawn(async move {
+                let webhook = alert_webhook.clone();
+                let mut rx = shutdown_rx.clone();
+                bg_tasks.push(tokio::spawn(async move {
                     let mut interval = tokio::time::interval(Duration::from_secs(auto_backup_hours * 3600));
                     interval.tick().await;
                     loop {
-                        interval.tick().await;
+                        tokio::select! {
+                            _ = interval.tick() => {}
+                            _ = rx.changed() => break,
+                        }
                         let db_c = db.clone();
                         let blobs_c = blobs.clone();
                         let out_c = backup_dir.clone();
@@ -330,15 +468,17 @@ async fn run(command: Command, cfg: ServerConfig) -> Result<(), Box<dyn std::err
                             Err(e) => {
                                 metrics::record_backup_result(false);
                                 tracing::error!(error = %e, "scheduled backup failed");
-                                ops::alert_if_configured(alert_webhook.as_deref(), "backup_failed", &e).await;
+                                ops::alert_if_configured(webhook.as_deref(), "backup_failed", &e).await;
                             }
                         }
                     }
-                });
+                }));
             }
 
+            let ws_hub = state.ws.clone();
             let app = baper_server::build_router(state);
-            let listener = tokio::net::TcpListener::bind(&bind).await?;
+            let listener =
+                tokio::net::TcpListener::bind(&bind).await.with_context(|| format!("binding HTTP listener on {bind}"))?;
             tracing::info!(
                 %bind,
                 auto_gc_hours,
@@ -351,15 +491,28 @@ async fn run(command: Command, cfg: ServerConfig) -> Result<(), Box<dyn std::err
             );
             // Connect info gives the rate limiters a peer-address fallback when no proxy sets X-Forwarded-For.
             axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
-                .with_graceful_shutdown(shutdown_signal())
-                .await?;
+                .with_graceful_shutdown(shutdown_signal(ws_hub))
+                .await
+                .context("HTTP server exited with error")?;
+
+            // Stop background loops and allow any active backup/GC/scrub tick to finish cleanly.
+            let _ = shutdown_tx.send(true);
+            let drain = async {
+                for handle in bg_tasks {
+                    let _ = handle.await;
+                }
+            };
+            if tokio::time::timeout(Duration::from_secs(15), drain).await.is_err() {
+                tracing::warn!("background tasks did not finish within 15 s shutdown drain");
+            }
         }
         Command::User { action } => {
-            let state = AppState::open(cfg)?;
+            let state = open_state(cfg)?;
             match action {
                 UserAction::Add { email, password, quota_mb } => {
                     let quota_bytes = quota_mb.map(|mb| mb * 1024 * 1024);
-                    let id = create_user_sync(&state.db, &email, &password, quota_bytes)?;
+                    let id = create_user_sync(&state.db, &email, &password, quota_bytes)
+                        .with_context(|| format!("creating user {email}"))?;
                     println!("Created user {email} (id: {id})");
                 }
                 UserAction::Passwd { email, password } => {
@@ -373,7 +526,7 @@ async fn run(command: Command, cfg: ServerConfig) -> Result<(), Box<dyn std::err
                         )?)
                     })?;
                     if updated == 0 {
-                        return Err(format!("user {email_norm} not found").into());
+                        return Err(anyhow!("user {email_norm} not found"));
                     }
                     println!("Updated password for {email_norm}");
                 }
@@ -419,7 +572,7 @@ async fn run(command: Command, cfg: ServerConfig) -> Result<(), Box<dyn std::err
                         let uid: String = conn
                             .query_row("SELECT id FROM users WHERE email = ?1", [&email_norm], |r| r.get(0))
                             .map_err(|_| {
-                                baper_server::error::AppError::NotFound(format!("user {email_norm} not found"))
+                                baper_server::error::AppError::not_found(format!("user {email_norm} not found"))
                             })?;
                         security::disable_totp_sync(conn, &uid)
                     })?;
@@ -430,7 +583,8 @@ async fn run(command: Command, cfg: ServerConfig) -> Result<(), Box<dyn std::err
                     }
                 }
                 UserAction::Delete { email, yes, purge_vaults } => {
-                    let report = ops::delete_user(&state.db, &email, purge_vaults, yes).map_err(|e| e.to_string())?;
+                    let report = ops::delete_user(&state.db, &email, purge_vaults, yes)
+                        .with_context(|| format!("deleting user {email}"))?;
                     let verb = if yes { "Deleted" } else { "Would delete" };
                     println!(
                         "{verb} user {} ({}): {} active device(s), {} shared-vault membership(s)",
@@ -453,7 +607,7 @@ async fn run(command: Command, cfg: ServerConfig) -> Result<(), Box<dyn std::err
             }
         }
         Command::Invite { action } => {
-            let state = AppState::open(cfg)?;
+            let state = open_state(cfg)?;
             match action {
                 InviteAction::Create { email, quota_mb, expires_hours } => {
                     let quota_bytes = quota_mb.map(|mb| mb * 1024 * 1024);
@@ -466,22 +620,25 @@ async fn run(command: Command, cfg: ServerConfig) -> Result<(), Box<dyn std::err
         }
         Command::Gc { retention_days, dry_run } => {
             let days = retention_days.unwrap_or(cfg.retention_days);
-            let state = AppState::open(cfg)?;
-            let report = run_gc(&state.db, &state.blobs, days, dry_run)?;
+            let state = open_state(cfg)?;
+            let report = run_gc(&state.db, &state.blobs, days, dry_run).context("running garbage collection")?;
             println!("{}", serde_json::to_string_pretty(&report)?);
+            if report.delete_failures > 0 {
+                return Err(anyhow!("{} blob file(s) could not be deleted from disk", report.delete_failures));
+            }
         }
         Command::Backup { out, keep, dry_run, no_blobs, hook } => {
             let webhook = cfg.alert_webhook.clone();
             let command = cfg.backup_command.clone();
             let copy_blobs = cfg.backup_blobs && !no_blobs;
-            let state = AppState::open(cfg)?;
+            let state = open_state(cfg)?;
             let opts = BackupOptions { copy_blobs, dry_run };
             let report = match backup::run_backup(&state.db, &state.blobs, &out, &opts) {
                 Ok(r) => r,
                 Err(e) => {
                     metrics::record_backup_result(false);
                     ops::alert_if_configured(webhook.as_deref(), "backup_failed", &e.to_string()).await;
-                    return Err(format!("backup failed: {e}").into());
+                    return Err(anyhow::Error::new(e).context(format!("writing backup to {}", out.display())));
                 }
             };
             if dry_run {
@@ -513,16 +670,18 @@ async fn run(command: Command, cfg: ServerConfig) -> Result<(), Box<dyn std::err
                         let db_file = report.db_file.clone().unwrap_or_default();
                         ops::run_backup_hook(cmd, &db_file, report.manifest_file.as_deref(), BACKUP_HOOK_TIMEOUT)
                             .await
-                            .map_err(|e| format!("backup hook failed: {e}"))?;
+                            .map_err(|e| CodedCliError::with_source(CliExit::Hook, "backup hook failed", anyhow!("{e}")))?;
                         println!("Backup hook finished");
                     }
                     None => println!("--hook given but BAPER_BACKUP_COMMAND is not set; skipped"),
                 }
             }
             if let Some(keep) = keep {
-                let removed = ops::prune_backups(&out, keep)?;
+                let removed = ops::prune_backups(&out, keep)
+                    .with_context(|| format!("pruning old backups in {}", out.display()))?;
                 println!("Removed {removed} old backup file(s) (keeping newest {keep})");
-                let blobs_removed = backup::prune_backup_blobs(&out)?;
+                let blobs_removed = backup::prune_backup_blobs(&out)
+                    .with_context(|| format!("pruning unreferenced backup blobs in {}", out.display()))?;
                 if blobs_removed > 0 {
                     println!("Removed {blobs_removed} blob file(s) no kept backup lists");
                 }
@@ -530,12 +689,16 @@ async fn run(command: Command, cfg: ServerConfig) -> Result<(), Box<dyn std::err
         }
         Command::RestoreDrill { from, verify_blobs, blobs_dir, work_dir, into, json } => {
             let opts = DrillOptions { verify_blobs, blobs_dir, work_dir, into };
-            let report = match tokio::task::spawn_blocking(move || backup::restore_drill(&from, &opts)).await? {
+            let from_display = from.display().to_string();
+            let report = match tokio::task::spawn_blocking(move || backup::restore_drill(&from, &opts))
+                .await
+                .context("restore drill task failed")?
+            {
                 Ok(r) => r,
                 Err(e) => {
                     ops::alert_if_configured(cfg.alert_webhook.as_deref(), "restore_drill_failed", &e.to_string())
                         .await;
-                    return Err(format!("restore drill failed: {e}").into());
+                    return Err(anyhow::Error::new(e).context(format!("restore drill of {from_display}")));
                 }
             };
             if json {
@@ -550,12 +713,12 @@ async fn run(command: Command, cfg: ServerConfig) -> Result<(), Box<dyn std::err
                     &format!("{}: {}", report.backup_db.display(), report.problems.join("; ")),
                 )
                 .await;
-                return Err("restore drill FAILED".into());
+                return Err(CodedCliError::err(CliExit::Integrity, "restore drill FAILED"));
             }
         }
         Command::Blobs { action: BlobsAction::DowngradeRaw { dry_run: _, apply } } => {
-            let state = AppState::open(cfg)?;
-            let report = ops::downgrade_raw_blobs(&state.db, &state.blobs, apply)?;
+            let state = open_state(cfg)?;
+            let report = ops::downgrade_raw_blobs(&state.db, &state.blobs, apply).context("downgrading raw blobs")?;
             println!(
                 "{} blob(s) scanned, {} stored raw (BRAW, {} bytes)",
                 report.scanned, report.raw, report.raw_bytes
@@ -569,30 +732,43 @@ async fn run(command: Command, cfg: ServerConfig) -> Result<(), Box<dyn std::err
                 eprintln!("FAILED {f}");
             }
             if !report.failed.is_empty() {
-                return Err(format!("{} blob(s) could not be read or rewritten", report.failed.len()).into());
+                return Err(CodedCliError::err(
+                    CliExit::Integrity,
+                    format!("{} blob(s) could not be read or rewritten", report.failed.len()),
+                ));
             }
         }
         Command::Blobs { action: BlobsAction::Scrub { dry_run, limit } } => {
-            let state = AppState::open(cfg)?;
+            let state = open_state(cfg)?;
             let (mut cursor, mut left) = (String::new(), limit.unwrap_or(usize::MAX));
             let (mut checked, mut bytes) = (0usize, 0u64);
-            let (mut corrupt, mut missing, mut unreadable) = (Vec::new(), Vec::new(), Vec::new());
+            let (mut corrupt, mut missing, mut unreadable, mut quarantine_failed) =
+                (Vec::new(), Vec::new(), Vec::new(), Vec::new());
             while left > 0 {
                 let batch = left.min(500);
-                let r = baper_server::scrub::scrub_batch(&state.db, &state.blobs, &mut cursor, batch, !dry_run)?;
+                let r = baper_server::scrub::scrub_batch(&state.db, &state.blobs, &mut cursor, batch, !dry_run)
+                    .context("scrubbing blob batch")?;
                 checked += r.checked;
                 bytes += r.checked_bytes;
                 left -= batch.min(left);
                 corrupt.extend(r.corrupt);
                 missing.extend(r.missing);
                 unreadable.extend(r.unreadable);
+                quarantine_failed.extend(r.quarantine_failed);
                 if r.wrapped {
                     break;
                 }
             }
             println!("{checked} blob(s) verified ({bytes} bytes)");
             for h in &corrupt {
-                println!("CORRUPT {h}{}", if dry_run { "" } else { " (quarantined)" });
+                let suffix = if dry_run {
+                    ""
+                } else if quarantine_failed.contains(h) {
+                    " (quarantine FAILED)"
+                } else {
+                    " (quarantined)"
+                };
+                println!("CORRUPT {h}{suffix}");
             }
             for h in &missing {
                 println!("MISSING {h}");
@@ -601,12 +777,15 @@ async fn run(command: Command, cfg: ServerConfig) -> Result<(), Box<dyn std::err
                 println!("UNREADABLE {h}");
             }
             if !corrupt.is_empty() || !missing.is_empty() {
-                return Err(format!("{} corrupt and {} missing blob(s)", corrupt.len(), missing.len()).into());
+                return Err(CodedCliError::err(
+                    CliExit::Integrity,
+                    format!("{} corrupt and {} missing blob(s)", corrupt.len(), missing.len()),
+                ));
             }
         }
         Command::PurgeExcluded { vault, dry_run } => {
-            let state = AppState::open(cfg)?;
-            let report = ops::purge_excluded(&state.db, vault.as_deref(), dry_run).map_err(|e| e.to_string())?;
+            let state = open_state(cfg)?;
+            let report = ops::purge_excluded(&state.db, vault.as_deref(), dry_run).context("purging excluded paths")?;
             let verb = if dry_run { "Would tombstone" } else { "Tombstoned" };
             for v in &report.vaults {
                 println!("vault {} ({}): {} path(s)", v.name, v.id, v.paths.len());
@@ -623,6 +802,71 @@ async fn run(command: Command, cfg: ServerConfig) -> Result<(), Box<dyn std::err
             );
             if !dry_run && report.tombstoned > 0 {
                 println!("They stay in history and the trash until `gc` removes them after the retention period.");
+            }
+        }
+        Command::Doctor { json } => {
+            let backup_dir = cfg.resolved_backup_dir();
+            let state = open_state(cfg)?;
+            let report = ops::run_doctor(&state.db, &state.blobs, Some(&backup_dir))
+                .context("running doctor diagnostics")?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!("Doctor check for {}", report.db_path);
+                println!("  database:       {} bytes (WAL {} bytes, mode {})", report.db_bytes, report.wal_bytes, report.journal_mode);
+                println!("  quick_check:    {}", report.quick_check);
+                println!("  foreign keys:   {} violation(s)", report.foreign_key_violations);
+                println!("  migrations:     {}", report.migrations.join(", "));
+                println!("  blobs writable: {}", report.blobs_writable);
+                println!(
+                    "  staging:        {} .tmp file(s), {} active upload(s), {} quarantined",
+                    report.tmp_files, report.active_uploads, report.quarantined_blobs
+                );
+                if let Some(age) = report.latest_backup_age_secs {
+                    println!("  latest backup:  {} h ago", age / 3600);
+                }
+                for w in &report.warnings {
+                    println!("  WARNING: {w}");
+                }
+                for p in &report.problems {
+                    println!("  PROBLEM: {p}");
+                }
+                println!("{}", if report.ok { "RESULT: OK" } else { "RESULT: FAILED" });
+            }
+            if !report.ok {
+                return Err(CodedCliError::err(
+                    CliExit::Integrity,
+                    format!("doctor found {} problem(s): {}", report.problems.len(), report.problems.join("; ")),
+                ));
+            }
+        }
+        Command::Status { json } => {
+            let backup_dir = cfg.resolved_backup_dir();
+            let state = open_state(cfg)?;
+            let report = ops::run_status(&state.db, &state.blobs, Some(&backup_dir))
+                .context("collecting server status")?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!("baper-backend {} ({})", report.version, report.db_path);
+                println!("  database:        {} bytes (WAL {} bytes)", report.db_bytes, report.wal_bytes);
+                println!("  accounts:        {} user(s), {} active device(s)", report.users, report.active_devices);
+                println!(
+                    "  vaults:          {} active, {} live file(s) ({} bytes)",
+                    report.vaults, report.live_files, report.live_bytes
+                );
+                println!(
+                    "  blobs:           {} stored ({} bytes), {} orphan(s), {} quarantined",
+                    report.blobs_count, report.blobs_stored_bytes, report.orphan_blobs, report.quarantined_blobs
+                );
+                println!(
+                    "  activity:        {} active upload(s), {} security event(s) in last 24 h",
+                    report.active_uploads, report.security_events_24h
+                );
+                match report.latest_backup_age_secs {
+                    Some(age) => println!("  latest backup:   {} h ago", age / 3600),
+                    None => println!("  latest backup:   none found in {}", backup_dir.display()),
+                }
             }
         }
     }
@@ -700,7 +944,33 @@ fn init_tracing(json: bool) {
     }
 }
 
-async fn shutdown_signal() {
-    let _ = tokio::signal::ctrl_c().await;
-    tracing::info!("shutdown signal received");
+async fn shutdown_signal(ws: WsHub) {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sig) => {
+                sig.recv().await;
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "failed to install SIGTERM handler");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => tracing::info!("SIGINT received; shutting down"),
+        _ = terminate => tracing::info!("SIGTERM received; shutting down"),
+    }
+    let closed = ws.disconnect_all(WS_CLOSE_GOING_AWAY, "server_restarting");
+    if closed > 0 {
+        tracing::info!(ws_connections = closed, "sent 1001 Going Away to open WebSocket clients");
+    }
 }

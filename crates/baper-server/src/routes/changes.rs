@@ -1,5 +1,5 @@
 use crate::auth::{verify_vault_role, AuthContext};
-use crate::error::AppResult;
+use crate::error::{AppResult, ResultExt};
 use crate::state::AppState;
 use axum::extract::{Path, Query, State};
 use axum::http::header::{ETAG, IF_NONE_MATCH};
@@ -36,7 +36,8 @@ pub async fn head_seq(
             let seq: i64 = conn.query_row("SELECT latest_seq FROM vaults WHERE id = ?1", [&vault_id], |r| r.get(0))?;
             Ok(seq)
         })
-        .await?;
+        .await
+        .context("head_seq: load latest seq")?;
 
     let etag = format!("\"seq-{latest_seq}\"");
     if headers.get(IF_NONE_MATCH).and_then(|v| v.to_str().ok()).is_some_and(|m| m.trim() == etag) {
@@ -102,7 +103,8 @@ pub async fn list_changes(
 
             Ok(ChangesResponse { vault_id, since, latest_seq, has_more, changes: rows })
         })
-        .await?;
+        .await
+        .context("list_changes: query changes")?;
 
     let etag = format!("\"seq-{}\"", resp.latest_seq);
     if resp.changes.is_empty()

@@ -1,6 +1,6 @@
 use crate::auth::AuthContext;
 use crate::db::now_ms;
-use crate::error::{AppError, AppResult};
+use crate::error::{AppError, AppResult, ResultExt};
 use crate::state::AppState;
 use axum::extract::State;
 use axum::Json;
@@ -32,7 +32,8 @@ pub async fn get_profile_settings(
                 None => Ok(ProfileSettings { rev: 0, settings: serde_json::json!({}), updated_at: 0 }),
             }
         })
-        .await?;
+        .await
+        .context("get_profile_settings: load profile")?;
     Ok(Json(got))
 }
 
@@ -43,11 +44,11 @@ pub async fn put_profile_settings(
     Json(req): Json<UpdateProfileSettingsRequest>,
 ) -> AppResult<Json<ProfileSettings>> {
     if !req.settings.is_object() {
-        return Err(AppError::BadRequest("settings must be a JSON object".into()));
+        return Err(AppError::bad_request("settings must be a JSON object"));
     }
-    let serialized = serde_json::to_string(&req.settings).map_err(AppError::internal)?;
+    let serialized = serde_json::to_string(&req.settings)?;
     if serialized.len() > MAX_PROFILE_SETTINGS_BYTES {
-        return Err(AppError::PayloadTooLarge("profile settings exceed 512 KiB".into()));
+        return Err(AppError::payload_too_large("profile settings exceed 512 KiB"));
     }
 
     let user_id_ws = auth.user_id.clone();
@@ -62,7 +63,7 @@ pub async fn put_profile_settings(
                 .optional()?;
             let cur_rev = current.unwrap_or(0);
             if req.base_rev != cur_rev {
-                return Err(AppError::SimpleConflict(format!(
+                return Err(AppError::conflict(format!(
                     "profile settings conflict: expected rev {}, current rev {}",
                     req.base_rev, cur_rev
                 )));
@@ -82,7 +83,8 @@ pub async fn put_profile_settings(
             tx.commit()?;
             Ok(ProfileSettings { rev: next_rev, settings: req.settings, updated_at: now })
         })
-        .await?;
+        .await
+        .context("put_profile_settings: save profile")?;
 
     state.ws.publish(&user_id_ws, WsEvent::ProfileChanged { rev: updated.rev, origin_device_id: Some(device_id_ws) });
 

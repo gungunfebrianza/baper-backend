@@ -9,5 +9,9 @@ sync.example.com {
 
     reverse_proxy baper-backend:8787 {
         flush_interval -1
+        # Forward client correlation ids (or fall back to Caddy's per-request uuid) so proxy
+        # and server logs can be joined on X-Request-Id.
+        header_up X-Request-Id {http.request.header.X-Request-Id}
+        header_up +X-Request-Id {http.request.uuid}
     }
 }

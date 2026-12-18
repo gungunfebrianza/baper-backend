@@ -1,5 +1,5 @@
 use crate::db::{now_ms, now_secs, Db};
-use crate::error::{AppError, AppResult};
+use crate::error::{AppError, AppResult, ErrorCode};
 use crate::state::AppState;
 use argon2::password_hash::SaltString;
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier};
@@ -9,6 +9,69 @@ use axum::http::request::Parts;
 use baper_sync_proto::sha256_hex;
 use rand::RngCore;
 use rusqlite::{params, OptionalExtension};
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+
+/// Throttle `devices.last_seen_at` writes to at most once per minute per device and batch
+/// them into a single writer transaction (flushed periodically and on shutdown) so
+/// reconnect waves never spawn hundreds of individual writer transactions.
+const LAST_SEEN_TOUCH_INTERVAL_MS: i64 = 60_000;
+const LAST_SEEN_CACHE_CAP: usize = 8_192;
+
+#[derive(Default)]
+struct LastSeenBatch {
+    last_queued: HashMap<String, i64>,
+    dirty: HashMap<String, i64>,
+}
+
+fn last_seen_batch() -> &'static Mutex<LastSeenBatch> {
+    static BATCH: OnceLock<Mutex<LastSeenBatch>> = OnceLock::new();
+    BATCH.get_or_init(|| Mutex::new(LastSeenBatch::default()))
+}
+
+fn queue_last_seen_touch(device_id: &str, now_ms: i64) {
+    let mut guard = last_seen_batch().lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(&prev) = guard.last_queued.get(device_id) {
+        if now_ms - prev < LAST_SEEN_TOUCH_INTERVAL_MS {
+            return;
+        }
+    }
+    if guard.last_queued.len() >= LAST_SEEN_CACHE_CAP {
+        guard.last_queued.retain(|_, &mut ts| now_ms - ts < LAST_SEEN_TOUCH_INTERVAL_MS);
+        if guard.last_queued.len() >= LAST_SEEN_CACHE_CAP {
+            guard.last_queued.clear();
+        }
+    }
+    guard.last_queued.insert(device_id.to_string(), now_ms);
+    if guard.dirty.len() < LAST_SEEN_CACHE_CAP {
+        guard.dirty.insert(device_id.to_string(), now_ms);
+    }
+}
+
+/// Flush all buffered `devices.last_seen_at` updates in a single SQLite transaction.
+pub async fn flush_last_seen(db: &Db) -> AppResult<usize> {
+    let updates: Vec<(String, i64)> = {
+        let mut guard = last_seen_batch().lock().unwrap_or_else(|p| p.into_inner());
+        guard.dirty.drain().collect()
+    };
+    if updates.is_empty() {
+        return Ok(0);
+    }
+    let count = updates.len();
+    db.run(move |conn| {
+        let tx = conn.transaction()?;
+        {
+            let mut stmt =
+                tx.prepare_cached("UPDATE devices SET last_seen_at = ?1 WHERE id = ?2 AND last_seen_at < ?1")?;
+            for (device_id, ts) in updates {
+                stmt.execute(params![ts, device_id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(count)
+    })
+    .await
+}
 
 /// Authenticated request identity extracted from `Authorization: Bearer <token>`.
 #[derive(Debug, Clone)]
@@ -27,16 +90,20 @@ impl FromRequestParts<AppState> for AuthContext {
             .headers
             .get(AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
-            .ok_or_else(|| AppError::Unauthorized("missing Authorization header".into()))?;
+            .ok_or_else(|| AppError::unauthorized("missing Authorization header"))?;
 
         let token = header
             .strip_prefix("Bearer ")
             .or_else(|| header.strip_prefix("bearer "))
             .map(str::trim)
             .filter(|t| !t.is_empty())
-            .ok_or_else(|| AppError::Unauthorized("invalid Authorization header".into()))?;
+            .ok_or_else(|| AppError::unauthorized("invalid Authorization header"))?;
 
-        authenticate_access_token(&state.db, token).await
+        let ctx = authenticate_access_token(&state.db, token).await?;
+        let span = tracing::Span::current();
+        span.record("user_id", ctx.user_id.as_str());
+        span.record("device_id", ctx.device_id.as_str());
+        Ok(ctx)
     }
 }
 
@@ -53,13 +120,13 @@ pub fn hash_token(token: &str) -> String {
 
 pub fn hash_password(password: &str) -> AppResult<String> {
     if password.len() < 8 {
-        return Err(AppError::BadRequest("password must be at least 8 characters".into()));
+        return Err(AppError::new(ErrorCode::WeakPassword, "password must be at least 8 characters"));
     }
     let salt = SaltString::generate(&mut rand::rngs::OsRng);
     Argon2::default()
         .hash_password(password.as_bytes(), &salt)
         .map(|h| h.to_string())
-        .map_err(|e| AppError::Internal(format!("password hash failed: {e}")))
+        .map_err(|e| AppError::internal(format!("password hash failed: {e}")))
 }
 
 pub fn verify_password(password: &str, hash: &str) -> bool {
@@ -73,7 +140,7 @@ pub fn verify_password(password: &str, hash: &str) -> bool {
 pub fn create_user_sync(db: &Db, email: &str, password: &str, quota_bytes: Option<i64>) -> AppResult<String> {
     let email = email.trim().to_lowercase();
     if email.is_empty() || !email.contains('@') {
-        return Err(AppError::BadRequest("invalid email address".into()));
+        return Err(AppError::new(ErrorCode::InvalidEmail, "invalid email address"));
     }
     let pw_hash = hash_password(password)?;
     let id = uuid::Uuid::new_v4().to_string();
@@ -86,7 +153,7 @@ pub fn create_user_sync(db: &Db, email: &str, password: &str, quota_bytes: Optio
         )
         .map_err(|e| match e {
             rusqlite::Error::SqliteFailure(err, _) if err.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE => {
-                AppError::SimpleConflict(format!("user {email} already exists"))
+                AppError::conflict(format!("user {email} already exists"))
             }
             other => AppError::from(other),
         })?;
@@ -150,31 +217,63 @@ pub async fn authenticate_access_token(db: &Db, token: &str) -> AppResult<AuthCo
     let token_hash = hash_token(token);
     let now_s = now_secs();
     let now_m = now_ms();
-    db.run(move |conn| {
-        let row: Option<(String, String, String, String, i64, Option<i64>)> = conn
-            .query_row(
-                "SELECT d.id, d.user_id, u.email, d.name, d.access_expires_at, d.revoked_at
-                 FROM devices d
-                 JOIN users u ON u.id = d.user_id
-                 WHERE d.access_token_hash = ?1",
-                [token_hash],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
-            )
-            .optional()?;
+    struct AuthRow {
+        device_id: String,
+        user_id: String,
+        email: String,
+        device_name: String,
+        expires_at: i64,
+        revoked_at: Option<i64>,
+        last_seen_at: i64,
+    }
+    let (ctx, db_last_seen) = db
+        .run_read(move |conn| {
+            let row = conn
+                .query_row(
+                    "SELECT d.id, d.user_id, u.email, d.name, d.access_expires_at, d.revoked_at, d.last_seen_at
+                     FROM devices d
+                     JOIN users u ON u.id = d.user_id
+                     WHERE d.access_token_hash = ?1",
+                    [token_hash],
+                    |r| {
+                        Ok(AuthRow {
+                            device_id: r.get(0)?,
+                            user_id: r.get(1)?,
+                            email: r.get(2)?,
+                            device_name: r.get(3)?,
+                            expires_at: r.get(4)?,
+                            revoked_at: r.get(5)?,
+                            last_seen_at: r.get(6)?,
+                        })
+                    },
+                )
+                .optional()?;
 
-        let Some((device_id, user_id, email, device_name, expires_at, revoked_at)) = row else {
-            return Err(AppError::Unauthorized("invalid access token".into()));
-        };
-        if revoked_at.is_some() {
-            return Err(AppError::Unauthorized("device has been revoked".into()));
-        }
-        if expires_at <= now_s {
-            return Err(AppError::Unauthorized("access token expired".into()));
-        }
-        let _ = conn.execute("UPDATE devices SET last_seen_at = ?1 WHERE id = ?2", params![now_m, device_id]);
-        Ok(AuthContext { user_id, email, device_id, device_name })
-    })
-    .await
+            let Some(row) = row else {
+                return Err(AppError::unauthorized("invalid access token"));
+            };
+            if row.revoked_at.is_some() {
+                return Err(AppError::unauthorized("device has been revoked"));
+            }
+            if row.expires_at <= now_s {
+                return Err(AppError::unauthorized("access token expired"));
+            }
+            Ok((
+                AuthContext {
+                    user_id: row.user_id,
+                    email: row.email,
+                    device_id: row.device_id,
+                    device_name: row.device_name,
+                },
+                row.last_seen_at,
+            ))
+        })
+        .await?;
+
+    if now_m - db_last_seen >= LAST_SEEN_TOUCH_INTERVAL_MS {
+        queue_last_seen_touch(&ctx.device_id, now_m);
+    }
+    Ok(ctx)
 }
 
 /// Ensure vault `vault_id` exists and `user_id` holds at least `min_role`.
@@ -187,7 +286,7 @@ pub fn verify_vault_role(
     let owner: Option<String> =
         conn.query_row("SELECT user_id FROM vaults WHERE id = ?1", [vault_id], |r| r.get(0)).optional()?;
     let Some(owner_id) = owner else {
-        return Err(AppError::NotFound(format!("vault {vault_id} not found")));
+        return Err(AppError::not_found(format!("vault {vault_id} not found")));
     };
     let actual = if owner_id == user_id {
         baper_sync_proto::VaultRole::Owner
@@ -201,11 +300,11 @@ pub fn verify_vault_role(
             .optional()?;
         match role_str.as_deref().and_then(baper_sync_proto::VaultRole::parse) {
             Some(r) => r,
-            None => return Err(AppError::Forbidden("you do not have access to this vault".into())),
+            None => return Err(AppError::forbidden("you do not have access to this vault")),
         }
     };
     if actual < min_role {
-        return Err(AppError::Forbidden(format!("requires '{}' role or higher", min_role.as_str())));
+        return Err(AppError::forbidden(format!("requires '{}' role or higher", min_role.as_str())));
     }
     Ok(actual)
 }

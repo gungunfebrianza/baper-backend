@@ -26,7 +26,7 @@ Usage: deploy.sh (--image REF | --build) [options]
   --compose-file FILE  compose file in DIR (default: docker-compose.yml)
   --env-file FILE      env file in DIR holding BAPER_IMAGE (default: .env)
   --service NAME       compose service (default: baper-backend)
-  --health-url URL     (default: http://127.0.0.1:4100/healthz)
+  --health-url URL     (default: http://127.0.0.1:4100/readyz)
   --health-timeout S   seconds to wait for a healthy server (default: 120)
   --backup-dir DIR     backup folder inside the container (default: /backups)
   --backup-keep N      backups to keep (default: 7)
@@ -41,7 +41,7 @@ DIR=/opt/baper
 COMPOSE_FILE=docker-compose.yml
 ENV_FILE=.env
 SERVICE=baper-backend
-HEALTH_URL=http://127.0.0.1:4100/healthz
+HEALTH_URL=http://127.0.0.1:4100/readyz
 HEALTH_TIMEOUT=120
 BACKUP_DIR=/backups
 BACKUP_KEEP=7

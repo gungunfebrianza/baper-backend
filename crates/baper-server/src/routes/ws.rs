@@ -44,7 +44,7 @@ pub async fn ws_handler(
         .filter(|s| !s.is_empty())
         .map(ToString::to_string)
         .or_else(|| q.token.map(|t| t.trim().to_string()).filter(|s| !s.is_empty()))
-        .ok_or_else(|| AppError::Unauthorized("missing WebSocket access token".into()))?;
+        .ok_or_else(|| AppError::unauthorized("missing WebSocket access token"))?;
 
     let auth = authenticate_access_token(&state.db, &bearer).await?;
     Ok(ws.on_upgrade(move |socket| handle_socket(socket, state, auth)))
@@ -98,10 +98,17 @@ async fn send(socket: &mut WebSocket, msg: Message) -> bool {
     matches!(tokio::time::timeout(SEND_TIMEOUT, socket.send(msg)).await, Ok(Ok(())))
 }
 
+/// Standard WebSocket close code (1011 = unexpected server condition); tells clients to
+/// reconnect and perform a full sync rather than acting on incomplete state.
+const WS_CLOSE_INTERNAL_ERROR: u16 = 1011;
+
 async fn send_event(socket: &mut WebSocket, ev: &WsEvent) -> bool {
     match serde_json::to_string(ev) {
         Ok(json) => send(socket, Message::Text(json.into())).await,
-        Err(_) => true,
+        Err(e) => {
+            tracing::error!(error = %e, "failed to serialize ws event");
+            true
+        }
     }
 }
 
@@ -115,8 +122,15 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, auth: AuthContext
     let mut sub = state.ws.subscribe(&user_id);
     tracing::debug!(%user_id, %device_id, "ws client connected");
 
-    if let Ok(vaults) = vault_seqs(&state.db, &user_id).await {
-        if !send_event(&mut socket, &WsEvent::Hello { vaults, server_time: crate::db::now_ms() }).await {
+    match vault_seqs(&state.db, &user_id).await {
+        Ok(vaults) => {
+            if !send_event(&mut socket, &WsEvent::Hello { vaults, server_time: crate::db::now_ms() }).await {
+                return;
+            }
+        }
+        Err(e) => {
+            tracing::warn!(%user_id, %device_id, error = %e, "ws failed to load initial vault seqs; closing for retry");
+            close(&mut socket, WS_CLOSE_INTERNAL_ERROR, "vault_seqs_unavailable").await;
             return;
         }
     }
@@ -141,11 +155,21 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, auth: AuthContext
                         }
                     }
                     Err(RecvError::Lagged(skipped)) => {
+                        crate::metrics::record_ws_lagged();
                         tracing::warn!(%user_id, %device_id, skipped, "ws client lagged; asking it to resync");
-                        let vaults = vault_seqs(&state.db, &user_id).await.unwrap_or_default();
-                        let ev = WsEvent::Resync { reason: format!("{skipped} events dropped"), vaults };
-                        if !send_event(&mut socket, &ev).await {
-                            break;
+                        match vault_seqs(&state.db, &user_id).await {
+                            Ok(vaults) => {
+                                let ev = WsEvent::Resync { reason: format!("{skipped} events dropped"), vaults };
+                                if !send_event(&mut socket, &ev).await {
+                                    break;
+                                }
+                            }
+                            Err(e) => {
+                                // Never send an empty vault list on DB error: clients could skip resyncing.
+                                tracing::warn!(%user_id, %device_id, error = %e, "ws failed to load vault seqs for resync; closing for retry");
+                                close(&mut socket, WS_CLOSE_INTERNAL_ERROR, "resync_unavailable").await;
+                                break;
+                            }
                         }
                     }
                     Err(RecvError::Closed) => break,
@@ -165,7 +189,10 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, auth: AuthContext
                         close(&mut socket, WS_CLOSE_TOKEN_EXPIRED, "token_expired").await;
                         break;
                     }
-                    Ok(Session::Active) | Err(_) => {}
+                    Ok(Session::Active) => {}
+                    Err(e) => {
+                        tracing::warn!(%user_id, %device_id, error = %e, "ws failed to re-check session state");
+                    }
                 }
                 if !send(&mut socket, Message::Ping(Default::default())).await {
                     break;

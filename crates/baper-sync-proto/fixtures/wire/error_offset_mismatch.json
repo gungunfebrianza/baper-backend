@@ -1,0 +1,6 @@
+{
+  "code": "offset_mismatch",
+  "error": "upload offset mismatch; the server has 0 bytes",
+  "offset": 0,
+  "request_id": "00000000000000000000000000000000"
+}

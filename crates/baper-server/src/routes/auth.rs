@@ -1,6 +1,6 @@
 use crate::auth::{generate_token, hash_password, hash_token, issue_device_sync, verify_password, AuthContext};
 use crate::db::{now_ms, now_secs};
-use crate::error::{AppError, AppResult};
+use crate::error::{AppError, AppResult, ErrorCode};
 use crate::rate_limit::{login_locked_error, ClientIp};
 use crate::security::{self, kind, EventCtx};
 use crate::state::AppState;
@@ -60,8 +60,8 @@ pub(crate) async fn guard_record<T>(
 /// Failure reasons for password + second-factor checks.
 pub(crate) fn credential_failure(e: &AppError) -> Option<&'static str> {
     match e {
-        AppError::Unauthorized(_) => Some("password"),
-        e if e.code() == Some("totp_invalid") => Some("totp"),
+        e if e.is(ErrorCode::Unauthorized) => Some("password"),
+        e if e.is(ErrorCode::TotpInvalid) => Some("totp"),
         _ => None,
     }
 }
@@ -76,7 +76,7 @@ pub async fn login(
 ) -> AppResult<Json<AuthTokensResponse>> {
     let email = req.email.trim().to_lowercase();
     if email.is_empty() || req.password.is_empty() {
-        return Err(AppError::BadRequest("email and password are required".into()));
+        return Err(AppError::bad_request("email and password are required"));
     }
     let ctx = EventCtx::from_request(&headers, &ip);
     guard_check(&state, &email, &ip)?;
@@ -115,10 +115,10 @@ async fn login_inner(state: &AppState, email: String, req: LoginRequest) -> AppR
         })?;
 
         let Some((user_id, email_db, pw_hash, totp_secret)) = user else {
-            return Err(AppError::Unauthorized("invalid email or password".into()));
+            return Err(AppError::unauthorized("invalid email or password"));
         };
         if !verify_password(&password, &pw_hash) {
-            return Err(AppError::Unauthorized("invalid email or password".into()));
+            return Err(AppError::unauthorized("invalid email or password"));
         }
         if let Some(secret) = totp_secret {
             let Some(code) = totp_code else {
@@ -149,8 +149,7 @@ async fn login_inner(state: &AppState, email: String, req: LoginRequest) -> AppR
             !known_device,
         ))
     })
-    .await
-    .map_err(AppError::internal)?
+    .await?
 }
 
 /// `POST /v1/auth/refresh` — rotate access & refresh tokens for an active non-revoked device.
@@ -160,7 +159,7 @@ pub async fn refresh(
 ) -> AppResult<Json<AuthTokensResponse>> {
     let raw = req.refresh_token.trim();
     if raw.is_empty() {
-        return Err(AppError::Unauthorized("missing refresh token".into()));
+        return Err(AppError::unauthorized("missing refresh token"));
     }
     let old_hash = hash_token(raw);
     let now_s = now_secs();
@@ -184,13 +183,13 @@ pub async fn refresh(
                 .optional()?;
 
             let Some((device_id, user_id, email, device_name, refresh_exp, revoked_at)) = row else {
-                return Err(AppError::Unauthorized("invalid refresh token".into()));
+                return Err(AppError::unauthorized("invalid refresh token"));
             };
             if revoked_at.is_some() {
-                return Err(AppError::Unauthorized("device has been revoked".into()));
+                return Err(AppError::unauthorized("device has been revoked"));
             }
             if refresh_exp <= now_s {
-                return Err(AppError::Unauthorized("refresh token expired; please sign in again".into()));
+                return Err(AppError::unauthorized("refresh token expired; please sign in again"));
             }
 
             let new_access = generate_token("bpa");
@@ -287,7 +286,7 @@ pub async fn revoke_device(
                 )
                 .optional()?;
             let Some(name) = name else {
-                return Err(AppError::NotFound("device not found or already revoked".into()));
+                return Err(AppError::not_found("device not found or already revoked"));
             };
             conn.execute(
                 "UPDATE devices SET revoked_at = ?1 WHERE id = ?2 AND user_id = ?3 AND revoked_at IS NULL",
@@ -314,10 +313,13 @@ pub async fn rename_device(
     let name = req.name.trim().to_string();
     let len = name.chars().count();
     if len == 0 || len > MAX_DEVICE_NAME_CHARS {
-        return Err(AppError::BadRequest(format!("device name must be 1 to {MAX_DEVICE_NAME_CHARS} characters")));
+        return Err(AppError::new(
+            ErrorCode::InvalidDeviceName,
+            format!("device name must be 1 to {MAX_DEVICE_NAME_CHARS} characters"),
+        ));
     }
     if name.chars().any(char::is_control) {
-        return Err(AppError::BadRequest("device name must not contain control characters".into()));
+        return Err(AppError::new(ErrorCode::InvalidDeviceName, "device name must not contain control characters"));
     }
     let cur_id = auth.device_id.clone();
     let info = state
@@ -328,7 +330,7 @@ pub async fn rename_device(
                 params![&name, &device_id, &auth.user_id],
             )?;
             if n == 0 {
-                return Err(AppError::NotFound("device not found".into()));
+                return Err(AppError::not_found("device not found"));
             }
             Ok(conn.query_row(
                 "SELECT id, name, platform, created_at, last_seen_at FROM devices WHERE id = ?1",
@@ -378,14 +380,14 @@ pub async fn register_invite(
 ) -> AppResult<(StatusCode, Json<AuthTokensResponse>)> {
     let email = req.email.trim().to_lowercase();
     if email.is_empty() || !email.contains('@') {
-        return Err(AppError::BadRequest("valid email address is required".into()));
+        return Err(AppError::new(ErrorCode::InvalidEmail, "valid email address is required"));
     }
     let ctx = EventCtx::from_request(&headers, &ip);
     guard_check(&state, &email, &ip)?;
     let res = register_inner(&state, email.clone(), req).await;
     // Invalid / used / expired / mis-bound invite tokens count as failures (token guessing).
     guard_record(&state, &email, &ip, &ctx, &res, |e| {
-        matches!(e, AppError::Unauthorized(_) | AppError::Forbidden(_)).then_some("invite")
+        (e.is(ErrorCode::Unauthorized) || e.is(ErrorCode::Forbidden)).then_some("invite")
     })
     .await;
     res.map(|r| (StatusCode::CREATED, Json(r)))
@@ -433,17 +435,17 @@ async fn register_inner(state: &AppState, email: String, req: RegisterInviteRequ
                 )
                 .optional()?;
             let Some(InviteRow { email: bound_email, quota_bytes, expires_at, used_at }) = invite else {
-                return Err(AppError::Unauthorized("invalid invite token".into()));
+                return Err(AppError::unauthorized("invalid invite token"));
             };
             if used_at.is_some() {
-                return Err(AppError::Unauthorized("invite token was already used".into()));
+                return Err(AppError::unauthorized("invite token was already used"));
             }
             if expires_at <= now_s {
-                return Err(AppError::Unauthorized("invite token has expired".into()));
+                return Err(AppError::unauthorized("invite token has expired"));
             }
             if let Some(ref want) = bound_email {
                 if want != &email {
-                    return Err(AppError::Forbidden("invite token is bound to a different email address".into()));
+                    return Err(AppError::forbidden("invite token is bound to a different email address"));
                 }
             }
             tx.execute(
@@ -455,7 +457,7 @@ async fn register_inner(state: &AppState, email: String, req: RegisterInviteRequ
                 rusqlite::Error::SqliteFailure(err, _)
                     if err.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE =>
                 {
-                    AppError::SimpleConflict(format!("user {email} already exists"))
+                    AppError::conflict(format!("user {email} already exists"))
                 }
                 other => AppError::from(other),
             })?;
@@ -479,8 +481,7 @@ async fn register_inner(state: &AppState, email: String, req: RegisterInviteRequ
             refresh_expires_at: issued.refresh_expires_at,
         })
     })
-    .await
-    .map_err(AppError::internal)?
+    .await?
 }
 
 /// `POST /v1/auth/password` — rotate the authenticated user's password after verifying current password.
@@ -502,7 +503,7 @@ pub async fn change_password(
                 .map_err(AppError::from)
         })?;
         if !verify_password(&req.current_password, &cur_hash) {
-            return Err(AppError::Unauthorized("current password is incorrect".into()));
+            return Err(AppError::unauthorized("current password is incorrect"));
         }
         let next_hash = hash_password(&req.new_password)?;
         let now = now_ms();
@@ -516,7 +517,7 @@ pub async fn change_password(
         Ok(())
     })
     .await
-    .map_err(AppError::internal)
+    .map_err(AppError::from)
     .and_then(|r| r);
     guard_record(&state, &email, &ip, &ctx, &res, credential_failure).await;
     res?;

@@ -21,6 +21,9 @@ pub struct ScrubReport {
     pub missing: Vec<String>,
     /// Could not be read (I/O error); left in place.
     pub unreadable: Vec<String>,
+    /// Corrupt blobs whose quarantine move failed (still in place on disk).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quarantine_failed: Vec<String>,
     /// The rotation reached the end of the store and starts over next time.
     pub wrapped: bool,
 }
@@ -69,7 +72,10 @@ pub fn scrub_batch(
                     if quarantine {
                         match blobs.quarantine(&hash) {
                             Ok(dest) => tracing::warn!(%hash, dest = %dest.display(), "corrupt blob quarantined"),
-                            Err(e) => tracing::error!(%hash, error = %e, "could not quarantine corrupt blob"),
+                            Err(e) => {
+                                tracing::error!(%hash, error = %e, "could not quarantine corrupt blob");
+                                report.quarantine_failed.push(hash.clone());
+                            }
                         }
                     }
                     report.corrupt.push(hash);
@@ -85,7 +91,13 @@ pub fn scrub_batch(
                 if matches!(e.kind(), std::io::ErrorKind::InvalidData | std::io::ErrorKind::UnexpectedEof) {
                     tracing::error!(%hash, error = %e, "blob failed scrub: cannot be decoded");
                     if quarantine {
-                        let _ = blobs.quarantine(&hash);
+                        match blobs.quarantine(&hash) {
+                            Ok(dest) => tracing::warn!(%hash, dest = %dest.display(), "corrupt blob quarantined"),
+                            Err(e) => {
+                                tracing::error!(%hash, error = %e, "could not quarantine corrupt blob");
+                                report.quarantine_failed.push(hash.clone());
+                            }
+                        }
                     }
                     report.corrupt.push(hash);
                 } else {

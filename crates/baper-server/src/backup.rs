@@ -118,7 +118,7 @@ pub fn run_backup(db: &Db, blobs: &BlobStore, out_dir: &Path, opts: &BackupOptio
     if !opts.dry_run {
         std::fs::create_dir_all(out_dir)?;
         if db_dest.exists() {
-            return Err(AppError::SimpleConflict(format!("{} already exists; retry in a second", db_dest.display())));
+            return Err(AppError::conflict(format!("{} already exists; retry in a second", db_dest.display())));
         }
         // Written under a temporary name so `latest_backup` never sees a partial or bad copy.
         let tmp = out_dir.join(format!(".{db_name}.partial"));
@@ -128,7 +128,7 @@ pub fn run_backup(db: &Db, blobs: &BlobStore, out_dir: &Path, opts: &BackupOptio
         if integrity != "ok" {
             let corrupt = out_dir.join(format!("{db_name}.corrupt"));
             let _ = std::fs::rename(&tmp, &corrupt);
-            return Err(AppError::Internal(format!(
+            return Err(AppError::internal(format!(
                 "backup integrity_check failed ({integrity}); copy kept as {}",
                 corrupt.display()
             )));
@@ -196,7 +196,7 @@ pub fn run_backup(db: &Db, blobs: &BlobStore, out_dir: &Path, opts: &BackupOptio
             blobs_dir: opts.copy_blobs.then(|| BACKUP_BLOBS_DIR.to_string()),
             integrity: Some(report.integrity.clone()),
         };
-        let json = serde_json::to_vec_pretty(&manifest).map_err(AppError::internal)?;
+        let json = serde_json::to_vec_pretty(&manifest)?;
         std::fs::write(&manifest_path, json)?;
         report.manifest_file = Some(manifest_path);
     }
@@ -221,7 +221,7 @@ pub fn prune_backup_blobs(dir: &Path) -> AppResult<usize> {
         }
         let raw = std::fs::read(entry.path())?;
         let manifest: BackupManifest = serde_json::from_slice(&raw)
-            .map_err(|e| AppError::Internal(format!("cannot read {name} ({e}); not pruning backup blobs")))?;
+            .map_err(|e| AppError::internal_source(format!("cannot read {name}; not pruning backup blobs"), e))?;
         keep.extend(manifest.blobs);
         manifests += 1;
     }
@@ -300,10 +300,10 @@ pub struct DrillReport {
 fn resolve_backup(from: &Path) -> AppResult<(PathBuf, Option<PathBuf>)> {
     if from.is_dir() {
         return crate::ops::latest_backup(from)?
-            .ok_or_else(|| AppError::NotFound(format!("no baper-<stamp>.db backup in {}", from.display())));
+            .ok_or_else(|| AppError::not_found(format!("no baper-<stamp>.db backup in {}", from.display())));
     }
     if !from.is_file() {
-        return Err(AppError::NotFound(format!("{} not found", from.display())));
+        return Err(AppError::not_found(format!("{} not found", from.display())));
     }
     let manifest = from
         .file_name()
@@ -350,7 +350,7 @@ pub fn restore_drill(from: &Path, opts: &DrillOptions) -> AppResult<DrillReport>
     let (restore_root, keep) = match &opts.into {
         Some(dir) => {
             if dir.join("baper.db").exists() {
-                return Err(AppError::SimpleConflict(format!(
+                return Err(AppError::conflict(format!(
                     "{} already holds a baper.db; restore into an empty directory",
                     dir.display()
                 )));

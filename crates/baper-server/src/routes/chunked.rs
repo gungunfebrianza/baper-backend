@@ -20,12 +20,10 @@
 use crate::auth::{verify_vault_role, AuthContext};
 use crate::blobs::BlobStore;
 use crate::db::now_ms;
-use crate::error::{AppError, AppResult};
+use crate::error::{AppError, AppResult, ErrorCode, ResultExt};
 use crate::routes::blobs::{blob_available, blob_visible, record_blob};
-use crate::routes::coded::{ApiError, ApiResult, CodedError};
 use crate::state::AppState;
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
 use axum::Json;
 use baper_sync_proto::{
     is_valid_sha256, BlobChunksResponse, BlobUploadResponse, ChunkRef, ComposeBlobRequest, VaultRole, MAX_CHUNK_BYTES,
@@ -43,35 +41,35 @@ type ByteStream = Pin<Box<dyn Stream<Item = Result<bytes::Bytes, std::io::Error>
 fn validate(req: ComposeBlobRequest, max_blob_bytes: u64) -> AppResult<(String, Vec<ChunkRef>)> {
     let hash = req.hash.trim().to_lowercase();
     if !is_valid_sha256(&hash) {
-        return Err(AppError::BadRequest("invalid sha256 hash".into()));
+        return Err(AppError::bad_request("invalid sha256 hash"));
     }
     if req.size < 0 {
-        return Err(AppError::BadRequest("invalid blob size".into()));
+        return Err(AppError::bad_request("invalid blob size"));
     }
     if req.size as u64 > max_blob_bytes {
-        return Err(AppError::PayloadTooLarge(format!("blob exceeds maximum size of {max_blob_bytes} bytes")));
+        return Err(AppError::payload_too_large(format!("blob exceeds maximum size of {max_blob_bytes} bytes")));
     }
     if req.chunks.is_empty() {
-        return Err(AppError::BadRequest("chunk list is empty".into()));
+        return Err(AppError::bad_request("chunk list is empty"));
     }
     if req.chunks.len() > MAX_COMPOSE_CHUNKS {
-        return Err(AppError::BadRequest(format!("too many chunks (max {MAX_COMPOSE_CHUNKS})")));
+        return Err(AppError::bad_request(format!("too many chunks (max {MAX_COMPOSE_CHUNKS})")));
     }
     let mut total: i64 = 0;
     let mut chunks = Vec::with_capacity(req.chunks.len());
     for (i, c) in req.chunks.into_iter().enumerate() {
         let ch = c.hash.trim().to_lowercase();
         if !is_valid_sha256(&ch) {
-            return Err(AppError::BadRequest(format!("chunk {i}: invalid sha256 hash")));
+            return Err(AppError::bad_request(format!("chunk {i}: invalid sha256 hash")));
         }
         if !(0..=MAX_CHUNK_BYTES).contains(&c.size) {
-            return Err(AppError::BadRequest(format!("chunk {i}: size must be 0..={MAX_CHUNK_BYTES} bytes")));
+            return Err(AppError::bad_request(format!("chunk {i}: size must be 0..={MAX_CHUNK_BYTES} bytes")));
         }
         total += c.size;
         chunks.push(ChunkRef { hash: ch, size: c.size });
     }
     if total != req.size {
-        return Err(AppError::BadRequest(format!(
+        return Err(AppError::bad_request(format!(
             "chunk sizes add up to {total} bytes, not the declared {}",
             req.size
         )));
@@ -124,24 +122,20 @@ struct Cursor {
     idx: usize,
     current: Option<ByteStream>,
     got: i64,
-    failure: Arc<Mutex<Option<ApiError>>>,
+    failure: Arc<Mutex<Option<AppError>>>,
 }
 
 impl Cursor {
-    fn fail(&self, e: impl Into<ApiError>) -> std::io::Error {
+    fn fail(&self, e: impl Into<AppError>) -> std::io::Error {
         *self.failure.lock().unwrap_or_else(|p| p.into_inner()) = Some(e.into());
         std::io::Error::other("composing chunks failed")
     }
 }
 
 /// 409 `missing_chunks` listing `missing`.
-fn missing_chunks(missing: Vec<String>) -> CodedError {
-    CodedError::new(
-        StatusCode::CONFLICT,
-        "missing_chunks",
-        format!("{} chunk(s) must be uploaded to this vault first", missing.len()),
-    )
-    .with("missing", missing)
+fn missing_chunks(missing: Vec<String>) -> AppError {
+    AppError::new(ErrorCode::MissingChunks, format!("{} chunk(s) must be uploaded to this vault first", missing.len()))
+        .with("missing", missing)
 }
 
 /// The original bytes of `chunks`, read one after another from the blob store, checking
@@ -150,7 +144,7 @@ fn missing_chunks(missing: Vec<String>) -> CodedError {
 fn concat_stream(
     store: BlobStore,
     chunks: Vec<ChunkRef>,
-    failure: Arc<Mutex<Option<ApiError>>>,
+    failure: Arc<Mutex<Option<AppError>>>,
 ) -> impl Stream<Item = Result<bytes::Bytes, std::io::Error>> + Send + Unpin {
     let cursor = Cursor { store, chunks, idx: 0, current: None, got: 0, failure };
     Box::pin(futures_util::stream::try_unfold(cursor, |mut c| async move {
@@ -161,7 +155,7 @@ fn concat_stream(
                 match c.store.open_decompressed_stream(&hash).await {
                     Ok(s) => c.current = Some(Box::pin(s)),
                     // Collected since the precheck: the client uploads it again and retries.
-                    Err(AppError::NotFound(_)) => return Err(c.fail(missing_chunks(vec![hash]))),
+                    Err(e) if e.is(ErrorCode::NotFound) => return Err(c.fail(missing_chunks(vec![hash]))),
                     Err(e) => return Err(c.fail(e)),
                 }
                 c.got = 0;
@@ -177,7 +171,7 @@ fn concat_stream(
                     c.got += bytes.len() as i64;
                     if c.got > declared {
                         let idx = c.idx;
-                        return Err(c.fail(AppError::BadRequest(format!(
+                        return Err(c.fail(AppError::bad_request(format!(
                             "chunk {idx} is larger than its declared {declared} bytes"
                         ))));
                     }
@@ -190,7 +184,7 @@ fn concat_stream(
                 None => {
                     if c.got != declared {
                         let (idx, got) = (c.idx, c.got);
-                        return Err(c.fail(AppError::BadRequest(format!(
+                        return Err(c.fail(AppError::bad_request(format!(
                             "chunk {idx} is {got} bytes, not its declared {declared}"
                         ))));
                     }
@@ -209,7 +203,7 @@ pub async fn compose_blob(
     auth: AuthContext,
     Path(vault_id): Path<String>,
     Json(req): Json<ComposeBlobRequest>,
-) -> ApiResult<Json<BlobUploadResponse>> {
+) -> AppResult<Json<BlobUploadResponse>> {
     let (hash, chunks) = validate(req, state.blobs.max_blob_bytes())?;
     let unique = unique_hashes(&chunks);
 
@@ -221,7 +215,8 @@ pub async fn compose_blob(
             verify_vault_role(conn, &v_id, &u_id, VaultRole::Editor)?;
             precheck(conn, &store, &v_id, &h, &uq)
         })
-        .await?;
+        .await
+        .context("compose_blob: precheck chunks")?;
     match pre {
         Precheck::Visible(raw_size, stored_size) => {
             // Same as a deduplicated upload: restart the vault's GC grace window for the blob.
@@ -236,11 +231,12 @@ pub async fn compose_blob(
                     )?;
                     Ok(())
                 })
-                .await?;
+                .await
+                .context("compose_blob: save deduplicated recipe")?;
             return Ok(Json(BlobUploadResponse { hash, raw_size, stored_size, deduplicated: true }));
         }
         Precheck::Missing(missing) => {
-            return Err(missing_chunks(missing).into());
+            return Err(missing_chunks(missing));
         }
         Precheck::Ready => {}
     }
@@ -251,7 +247,7 @@ pub async fn compose_blob(
         Ok(s) => s,
         Err(e) => {
             let inner = failure.lock().unwrap_or_else(|p| p.into_inner()).take();
-            return Err(inner.unwrap_or(e.into()));
+            return Err(inner.unwrap_or(e));
         }
     };
 
@@ -288,7 +284,8 @@ pub async fn compose_blob(
             tx.commit()?;
             Ok(())
         })
-        .await?;
+        .await
+        .context("compose_blob: record composed blob")?;
 
     Ok(Json(BlobUploadResponse {
         hash: stored.hash,
@@ -307,7 +304,7 @@ pub async fn blob_chunks(
 ) -> AppResult<Json<BlobChunksResponse>> {
     let hash = hash.trim().to_lowercase();
     if !is_valid_sha256(&hash) {
-        return Err(AppError::BadRequest("invalid sha256 hash".into()));
+        return Err(AppError::bad_request("invalid sha256 hash"));
     }
     let h = hash.clone();
     let found = state
@@ -327,9 +324,10 @@ pub async fn blob_chunks(
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(size.filter(|_| !chunks.is_empty()).map(|size| (size, chunks)))
         })
-        .await?;
+        .await
+        .context("blob_chunks: load recipe")?;
     let Some((size, chunks)) = found else {
-        return Err(AppError::NotFound(format!("blob {hash} has no chunk list in this vault")));
+        return Err(AppError::not_found(format!("blob {hash} has no chunk list in this vault")));
     };
     Ok(Json(BlobChunksResponse { hash, size, chunks }))
 }
