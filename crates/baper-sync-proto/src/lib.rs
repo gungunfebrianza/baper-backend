@@ -5,6 +5,7 @@
 pub mod e2ee;
 pub mod merge;
 pub mod paths;
+pub mod retry;
 pub mod rules;
 
 use serde::{Deserialize, Serialize};
@@ -74,8 +75,17 @@ pub const SERVER_FEATURES: &[&str] = &[
     // `POST /v1/vaults/{id}/blobs/compose` builds a blob from uploaded chunks and
     // `GET /v1/vaults/{id}/blobs/{hash}/chunks` lists the chunks a blob was composed from.
     "chunked_blobs",
+    // Mutating endpoints (`POST /v1/vaults`, `POST .../commit`, `POST .../uploads`) honour
+    // `Idempotency-Key` so retries after transient failures do not duplicate work.
+    "idempotency_keys",
+    // `GET .../manifest` sends `ETag: "seq-<N>"` (honouring `If-None-Match` -> 304) and
+    // accepts optional cursor pagination (`?after=<path>&limit=<N>`).
+    "manifest_etag",
+    "manifest_pagination",
 ];
 
+/// Close code sent when the server is restarting / shutting down (reconnect with jittered backoff).
+pub const WS_CLOSE_GOING_AWAY: u16 = 1001;
 /// Close code sent when the device's session was revoked (sign out; do not reconnect).
 pub const WS_CLOSE_SESSION_REVOKED: u16 = 4001;
 /// Close code sent when the access token expired (refresh it, then reconnect).
@@ -165,10 +175,228 @@ pub struct CompleteUploadResponse {
     pub deduplicated: bool,
 }
 
+/// Header carrying the per-request correlation id. The server echoes a client-supplied
+/// value (when it is a short token) or generates one; error bodies repeat it as `request_id`.
+pub const REQUEST_ID_HEADER: &str = "x-request-id";
+/// Client-supplied key making a mutating request safe to retry (`POST /v1/vaults`, `commit`, `uploads`).
+pub const IDEMPOTENCY_KEY_HEADER: &str = "idempotency-key";
+/// Set to `"true"` when a response was replayed from a previous request with the same `Idempotency-Key`.
+pub const IDEMPOTENCY_REPLAYED_HEADER: &str = "idempotency-replayed";
+
+/// Machine-readable `code` of every error body the server sends (`{"error", "code", ...}`).
+///
+/// The serialized names are part of the wire protocol and never change. Codes a client does
+/// not know yet deserialize as [`ErrorCode::Unknown`]; branch on [`ErrorCode::http_status`]
+/// or [`ErrorCode::is_retryable`] for those.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ErrorCode {
+    /// 400: the request is invalid (see `error` for the reason).
+    BadRequest,
+    /// 400/422: the JSON body is malformed or does not match the expected shape.
+    InvalidBody,
+    /// 400: the email address is missing or malformed.
+    InvalidEmail,
+    /// 400: the password does not meet minimum strength requirements.
+    WeakPassword,
+    /// 400: the device name is empty, too long, or contains control characters.
+    InvalidDeviceName,
+    /// 400: two-factor authentication is not enabled for this account.
+    TotpNotEnabled,
+    /// 400: a referenced blob has not been uploaded to this vault yet.
+    BlobNotUploaded,
+    /// 400: the path is in a folder or file type that is never synced (`path`).
+    PathExcluded,
+    /// 401: missing, invalid, expired or revoked credentials.
+    Unauthorized,
+    /// 401: the account has 2FA enabled and the request carries no code.
+    TotpRequired,
+    /// 401: the 2FA or recovery code is wrong.
+    TotpInvalid,
+    /// 403: authenticated, but not allowed to do this.
+    Forbidden,
+    /// 404: no such resource or route.
+    NotFound,
+    /// 405: the route exists but not with this method.
+    MethodNotAllowed,
+    /// 409: the request conflicts with the current state (sync conflicts carry `conflicts`).
+    Conflict,
+    /// 409: two-factor authentication is already enabled on this account.
+    TotpAlreadyEnabled,
+    /// 409: an `Idempotency-Key` was reused with a different request payload.
+    IdempotencyConflict,
+    /// 409: resumable upload offset differs from the server's (`offset`).
+    OffsetMismatch,
+    /// 409: chunks must be uploaded before composing (`missing`).
+    MissingChunks,
+    /// 413: the body or blob is too large.
+    PayloadTooLarge,
+    /// 415: missing or wrong `Content-Type`.
+    UnsupportedMediaType,
+    /// 429: too many requests; honour `Retry-After`.
+    RateLimited,
+    /// 429: too many failed sign-ins; honour `retry_after`.
+    LoginLocked,
+    /// 500: unexpected server error; report the `request_id`.
+    Internal,
+    /// 503: the blob vanished during its upload; upload it again.
+    RetryUpload,
+    /// 503: the database is busy; retry after `Retry-After`.
+    DbBusy,
+    /// 503: the server is temporarily unable to handle the request.
+    ServiceUnavailable,
+    /// 504: the server timed out while handling the request; retry later.
+    RequestTimeout,
+    /// 507: a storage quota would be exceeded (details with feature `quota_details`).
+    QuotaExceeded,
+    /// A code this version of the protocol crate does not know.
+    #[serde(other)]
+    Unknown,
+}
+
+impl ErrorCode {
+    /// Every known code (excluding [`ErrorCode::Unknown`]).
+    pub const ALL: &'static [ErrorCode] = &[
+        Self::BadRequest,
+        Self::InvalidBody,
+        Self::InvalidEmail,
+        Self::WeakPassword,
+        Self::InvalidDeviceName,
+        Self::TotpNotEnabled,
+        Self::BlobNotUploaded,
+        Self::PathExcluded,
+        Self::Unauthorized,
+        Self::TotpRequired,
+        Self::TotpInvalid,
+        Self::Forbidden,
+        Self::NotFound,
+        Self::MethodNotAllowed,
+        Self::Conflict,
+        Self::TotpAlreadyEnabled,
+        Self::IdempotencyConflict,
+        Self::OffsetMismatch,
+        Self::MissingChunks,
+        Self::PayloadTooLarge,
+        Self::UnsupportedMediaType,
+        Self::RateLimited,
+        Self::LoginLocked,
+        Self::Internal,
+        Self::RetryUpload,
+        Self::DbBusy,
+        Self::ServiceUnavailable,
+        Self::RequestTimeout,
+        Self::QuotaExceeded,
+    ];
+
+    /// Wire name (the serialized form).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::BadRequest => "bad_request",
+            Self::InvalidBody => "invalid_body",
+            Self::InvalidEmail => "invalid_email",
+            Self::WeakPassword => "weak_password",
+            Self::InvalidDeviceName => "invalid_device_name",
+            Self::TotpNotEnabled => "totp_not_enabled",
+            Self::BlobNotUploaded => "blob_not_uploaded",
+            Self::PathExcluded => "path_excluded",
+            Self::Unauthorized => "unauthorized",
+            Self::TotpRequired => "totp_required",
+            Self::TotpInvalid => "totp_invalid",
+            Self::Forbidden => "forbidden",
+            Self::NotFound => "not_found",
+            Self::MethodNotAllowed => "method_not_allowed",
+            Self::Conflict => "conflict",
+            Self::TotpAlreadyEnabled => "totp_already_enabled",
+            Self::IdempotencyConflict => "idempotency_conflict",
+            Self::OffsetMismatch => "offset_mismatch",
+            Self::MissingChunks => "missing_chunks",
+            Self::PayloadTooLarge => "payload_too_large",
+            Self::UnsupportedMediaType => "unsupported_media_type",
+            Self::RateLimited => "rate_limited",
+            Self::LoginLocked => "login_locked",
+            Self::Internal => "internal",
+            Self::RetryUpload => "retry_upload",
+            Self::DbBusy => "db_busy",
+            Self::ServiceUnavailable => "service_unavailable",
+            Self::RequestTimeout => "request_timeout",
+            Self::QuotaExceeded => "quota_exceeded",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    /// Parse a wire name; unknown names give [`ErrorCode::Unknown`].
+    pub fn parse(s: &str) -> Self {
+        Self::ALL.iter().copied().find(|c| c.as_str() == s).unwrap_or(Self::Unknown)
+    }
+
+    /// HTTP status the server answers with for this code. `InvalidBody` may also be sent
+    /// as 422 for a well-formed body of the wrong shape.
+    pub const fn http_status(self) -> u16 {
+        match self {
+            Self::BadRequest
+            | Self::InvalidBody
+            | Self::InvalidEmail
+            | Self::WeakPassword
+            | Self::InvalidDeviceName
+            | Self::TotpNotEnabled
+            | Self::BlobNotUploaded
+            | Self::PathExcluded => 400,
+            Self::Unauthorized | Self::TotpRequired | Self::TotpInvalid => 401,
+            Self::Forbidden => 403,
+            Self::NotFound => 404,
+            Self::MethodNotAllowed => 405,
+            Self::Conflict
+            | Self::TotpAlreadyEnabled
+            | Self::IdempotencyConflict
+            | Self::OffsetMismatch
+            | Self::MissingChunks => 409,
+            Self::PayloadTooLarge => 413,
+            Self::UnsupportedMediaType => 415,
+            Self::RateLimited | Self::LoginLocked => 429,
+            Self::Internal | Self::Unknown => 500,
+            Self::RetryUpload | Self::DbBusy | Self::ServiceUnavailable => 503,
+            Self::RequestTimeout => 504,
+            Self::QuotaExceeded => 507,
+        }
+    }
+
+    /// Whether repeating the same request later can succeed without changing it.
+    pub const fn is_retryable(self) -> bool {
+        matches!(
+            self,
+            Self::RateLimited
+                | Self::LoginLocked
+                | Self::RetryUpload
+                | Self::DbBusy
+                | Self::ServiceUnavailable
+                | Self::RequestTimeout
+        )
+    }
+}
+
+impl std::fmt::Display for ErrorCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Common shape of every error response. Specific errors add fields next to these
+/// (`conflicts`, `missing`, `offset`, `retry_after`, quota numbers, ...).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ErrorBody {
     pub error: String,
     pub code: String,
+    /// Correlation id of the failed request (also in the `X-Request-Id` header).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+}
+
+impl ErrorBody {
+    /// Typed form of [`ErrorBody::code`].
+    pub fn error_code(&self) -> ErrorCode {
+        ErrorCode::parse(&self.code)
+    }
 }
 
 /// Role of a user inside a shared or owned vault.
@@ -287,6 +515,12 @@ pub struct ManifestResponse {
     pub vault_id: String,
     pub seq: i64,
     pub files: Vec<FileEntry>,
+    /// Present only when the caller passed `?limit=...` (`manifest_pagination`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_more: Option<bool>,
+    /// Last path in this page; pass as `?after=...` to fetch the next page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -343,6 +577,8 @@ pub struct BlobChunksResponse {
 pub struct MissingChunksBody {
     pub error: String,
     pub code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
     pub missing: Vec<String>,
 }
 
@@ -412,6 +648,8 @@ pub struct ConflictDetail {
 pub struct ConflictResponse {
     pub error: String,
     pub code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
     pub conflicts: Vec<ConflictDetail>,
 }
 
@@ -713,5 +951,28 @@ mod tests {
         assert!(is_valid_sha256(&h));
         assert!(!is_valid_sha256("not-a-hash"));
         assert!(!is_valid_sha256(&h.to_uppercase()));
+    }
+
+    #[test]
+    fn error_code_round_trips_and_handles_unknown() {
+        let mut seen = std::collections::HashSet::new();
+        for &code in ErrorCode::ALL {
+            assert!(seen.insert(code.as_str()), "duplicate wire name {}", code.as_str());
+            assert_eq!(ErrorCode::parse(code.as_str()), code);
+            assert_eq!(code.to_string(), code.as_str());
+            let json = serde_json::to_string(&code).unwrap();
+            assert_eq!(json, format!("\"{}\"", code.as_str()));
+            let back: ErrorCode = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, code);
+            assert!((400..600).contains(&code.http_status()), "{code} has non-error status");
+        }
+        // Forward compatibility: unknown codes deserialize as ErrorCode::Unknown.
+        let future: ErrorCode = serde_json::from_str("\"some_future_code\"").unwrap();
+        assert_eq!(future, ErrorCode::Unknown);
+        assert_eq!(ErrorCode::parse("some_future_code"), ErrorCode::Unknown);
+        assert!(!ErrorCode::Unknown.is_retryable());
+        assert!(ErrorCode::DbBusy.is_retryable());
+        assert!(ErrorCode::RateLimited.is_retryable());
+        assert!(!ErrorCode::BadRequest.is_retryable());
     }
 }

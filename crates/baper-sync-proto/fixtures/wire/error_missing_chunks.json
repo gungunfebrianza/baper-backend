@@ -3,5 +3,6 @@
   "error": "1 chunk(s) must be uploaded to this vault first",
   "missing": [
     "6c12e0672dc85c33136cb2d0eb0b8f531503fb7a050575f42507f0529e215497"
-  ]
+  ],
+  "request_id": "00000000000000000000000000000000"
 }

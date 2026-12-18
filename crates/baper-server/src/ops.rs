@@ -56,7 +56,7 @@ pub fn delete_user(db: &Db, email: &str, purge_vaults: bool, apply: bool) -> App
             .query_row("SELECT id, email FROM users WHERE email = ?1", [&email], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()?;
         let Some((user_id, email_db)) = user else {
-            return Err(AppError::NotFound(format!("user {email} not found")));
+            return Err(AppError::not_found(format!("user {email} not found")));
         };
 
         let mut stmt = tx.prepare(
@@ -93,7 +93,7 @@ pub fn delete_user(db: &Db, email: &str, purge_vaults: bool, apply: bool) -> App
         let sole: Vec<&OwnedVault> = report.sole_owned().collect();
         if !sole.is_empty() && !purge_vaults {
             let names: Vec<String> = sole.iter().map(|v| format!("{} ({})", v.name, v.id)).collect();
-            return Err(AppError::SimpleConflict(format!(
+            return Err(AppError::conflict(format!(
                 "user {} solely owns {} vault(s): {}; re-run with --purge-vaults to delete them",
                 report.email,
                 sole.len(),
@@ -418,7 +418,7 @@ pub fn purge_excluded(db: &Db, vault: Option<&str>, dry_run: bool) -> AppResult<
             rows
         };
         if let (Some(id), true) = (vault, vaults.is_empty()) {
-            return Err(AppError::NotFound(format!("vault {id} not found")));
+            return Err(AppError::not_found(format!("vault {id} not found")));
         }
         let now = now_ms();
         for (id, name, e2ee, mut seq) in vaults {
@@ -473,10 +473,227 @@ pub fn purge_excluded(db: &Db, vault: Option<&str>, dry_run: bool) -> AppResult<
     Ok(report)
 }
 
+/// Output of `baper-backend doctor`: single-command health and integrity audit of the
+/// data directory, SQLite database (WAL, quick_check, foreign keys, migrations), blob store,
+/// and optional backup directory.
+#[derive(Debug, Clone, Serialize)]
+pub struct DoctorReport {
+    pub ok: bool,
+    pub db_path: String,
+    pub db_bytes: u64,
+    pub wal_bytes: u64,
+    pub journal_mode: String,
+    pub quick_check: String,
+    pub foreign_key_violations: usize,
+    pub migrations: Vec<String>,
+    pub blobs_writable: bool,
+    pub tmp_files: usize,
+    pub active_uploads: usize,
+    pub quarantined_blobs: usize,
+    pub latest_backup_age_secs: Option<u64>,
+    pub warnings: Vec<String>,
+    pub problems: Vec<String>,
+}
+
+fn dir_entry_count(dir: &Path) -> usize {
+    std::fs::read_dir(dir).map(|it| it.flatten().count()).unwrap_or(0)
+}
+
+fn latest_backup_age_secs(backup_dir: &Path) -> Option<u64> {
+    let (db_file, _) = latest_backup(backup_dir).ok()??;
+    let mtime = std::fs::metadata(db_file).ok()?.modified().ok()?;
+    std::time::SystemTime::now().duration_since(mtime).ok().map(|d| d.as_secs())
+}
+
+/// Inspect the local database, blob store, and optional backup directory without mutating data.
+pub fn run_doctor(db: &Db, blobs: &BlobStore, backup_dir: Option<&Path>) -> AppResult<DoctorReport> {
+    let db_path = db.path().to_path_buf();
+    let db_bytes = std::fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
+    let mut wal_os = db_path.as_os_str().to_os_string();
+    wal_os.push("-wal");
+    let wal_bytes = std::fs::metadata(Path::new(&wal_os)).map(|m| m.len()).unwrap_or(0);
+
+    let (journal_mode, quick_check, fk_violations, migrations) = db.with_read_conn(|conn| {
+        let jm: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
+        let qc: Vec<String> = conn
+            .prepare("PRAGMA quick_check")?
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let qc_str = if qc.len() == 1 && qc[0].eq_ignore_ascii_case("ok") { "ok".to_string() } else { qc.join("; ") };
+        let fk: usize = conn.prepare("PRAGMA foreign_key_check")?.query_map([], |_| Ok(()))?.count();
+        let migs: Vec<String> = conn
+            .prepare("SELECT version FROM schema_migrations ORDER BY version")?
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok((jm, qc_str, fk, migs))
+    })?;
+
+    let blobs_writable = blobs.is_writable();
+    let tmp_files = dir_entry_count(&blobs.root().join(".tmp"));
+    let active_uploads = dir_entry_count(&blobs.uploads_dir());
+    let quarantined_blobs = dir_entry_count(&blobs.root().join(".quarantine"));
+
+    let mut problems = Vec::new();
+    let mut warnings = Vec::new();
+    if quick_check != "ok" {
+        problems.push(format!("SQLite quick_check failed: {quick_check}"));
+    }
+    if fk_violations > 0 {
+        problems.push(format!("{fk_violations} foreign key violation(s) in SQLite"));
+    }
+    if !blobs_writable {
+        problems.push(format!("blob directory {} is not writable", blobs.root().display()));
+    }
+    if !journal_mode.eq_ignore_ascii_case("wal") {
+        warnings.push(format!("SQLite journal_mode is '{journal_mode}' instead of 'wal'"));
+    }
+    if wal_bytes > 256 * 1024 * 1024 {
+        warnings
+            .push(format!("SQLite WAL file is large ({} MiB); check for stalled readers", wal_bytes / (1024 * 1024)));
+    }
+    if quarantined_blobs > 0 {
+        warnings.push(format!("{quarantined_blobs} corrupt blob(s) present in .quarantine/"));
+    }
+
+    let backup_age = backup_dir.and_then(|dir| {
+        if !dir.is_dir() {
+            return None;
+        }
+        let age = latest_backup_age_secs(dir);
+        match age {
+            None => warnings.push(format!("backup directory {} contains no baper-*.db backup", dir.display())),
+            Some(secs) if secs > 48 * 3600 => {
+                warnings.push(format!("latest backup in {} is {} h old", dir.display(), secs / 3600))
+            }
+            Some(_) => {}
+        }
+        age
+    });
+
+    Ok(DoctorReport {
+        ok: problems.is_empty(),
+        db_path: db_path.display().to_string(),
+        db_bytes,
+        wal_bytes,
+        journal_mode,
+        quick_check,
+        foreign_key_violations: fk_violations,
+        migrations,
+        blobs_writable,
+        tmp_files,
+        active_uploads,
+        quarantined_blobs,
+        latest_backup_age_secs: backup_age,
+        warnings,
+        problems,
+    })
+}
+
+/// Output of `baper-backend status`: read-only operational snapshot for SSH triage.
+#[derive(Debug, Clone, Serialize)]
+pub struct StatusReport {
+    pub version: String,
+    pub db_path: String,
+    pub db_bytes: u64,
+    pub wal_bytes: u64,
+    pub users: i64,
+    pub active_devices: i64,
+    pub vaults: i64,
+    pub live_files: i64,
+    pub live_bytes: i64,
+    pub blobs_count: i64,
+    pub blobs_stored_bytes: i64,
+    pub orphan_blobs: i64,
+    pub active_uploads: i64,
+    pub quarantined_blobs: usize,
+    pub security_events_24h: i64,
+    pub latest_backup_age_secs: Option<u64>,
+}
+
+/// Collect a read-only operational snapshot of the server's data directory.
+pub fn run_status(db: &Db, blobs: &BlobStore, backup_dir: Option<&Path>) -> AppResult<StatusReport> {
+    let db_path = db.path().to_path_buf();
+    let db_bytes = std::fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
+    let mut wal_os = db_path.as_os_str().to_os_string();
+    wal_os.push("-wal");
+    let wal_bytes = std::fs::metadata(Path::new(&wal_os)).map(|m| m.len()).unwrap_or(0);
+    let cutoff_24h = now_ms() - 24 * 3600 * 1000;
+
+    let (
+        users,
+        active_devices,
+        vaults,
+        live_files,
+        live_bytes,
+        blobs_count,
+        blobs_stored_bytes,
+        orphan_blobs,
+        active_uploads,
+        security_events_24h,
+    ) = db.with_read_conn(|c| {
+        let users: i64 = c.query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))?;
+        let active_devices: i64 =
+            c.query_row("SELECT COUNT(*) FROM devices WHERE revoked_at IS NULL", [], |r| r.get(0))?;
+        let vaults: i64 = c.query_row("SELECT COUNT(*) FROM vaults WHERE archived = 0", [], |r| r.get(0))?;
+        let (live_files, live_bytes): (i64, i64) =
+            c.query_row("SELECT COALESCE(SUM(live_files), 0), COALESCE(SUM(live_bytes), 0) FROM vaults", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?;
+        let (blobs_count, blobs_stored_bytes): (i64, i64) =
+            c.query_row("SELECT COUNT(*), COALESCE(SUM(stored_size), 0) FROM blobs", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?;
+        let orphan_blobs: i64 = c.query_row(
+            "SELECT COUNT(*) FROM blobs b
+                 WHERE NOT EXISTS (SELECT 1 FROM files f WHERE f.hash = b.hash)
+                   AND NOT EXISTS (SELECT 1 FROM revisions r WHERE r.hash = b.hash)
+                   AND NOT EXISTS (SELECT 1 FROM vault_snapshots s WHERE s.blob_hash = b.hash)
+                   AND NOT EXISTS (SELECT 1 FROM blob_chunks bc WHERE bc.chunk_hash = b.hash)",
+            [],
+            |r| r.get(0),
+        )?;
+        let active_uploads: i64 = c.query_row("SELECT COUNT(*) FROM uploads", [], |r| r.get(0))?;
+        let security_events_24h: i64 =
+            c.query_row("SELECT COUNT(*) FROM security_events WHERE created_at >= ?1", [cutoff_24h], |r| r.get(0))?;
+        Ok((
+            users,
+            active_devices,
+            vaults,
+            live_files,
+            live_bytes,
+            blobs_count,
+            blobs_stored_bytes,
+            orphan_blobs,
+            active_uploads,
+            security_events_24h,
+        ))
+    })?;
+
+    Ok(StatusReport {
+        version: env!("CARGO_PKG_VERSION").into(),
+        db_path: db_path.display().to_string(),
+        db_bytes,
+        wal_bytes,
+        users,
+        active_devices,
+        vaults,
+        live_files,
+        live_bytes,
+        blobs_count,
+        blobs_stored_bytes,
+        orphan_blobs,
+        active_uploads,
+        quarantined_blobs: dir_entry_count(&blobs.root().join(".quarantine")),
+        security_events_24h,
+        latest_backup_age_secs: backup_dir.filter(|d| d.is_dir()).and_then(latest_backup_age_secs),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::auth::{create_user_sync, issue_device_sync};
+    use crate::error::ErrorCode;
 
     fn add_vault(db: &Db, id: &str, owner: &str) {
         db.with_conn(|c| {
@@ -523,7 +740,7 @@ mod tests {
 
         // Refused without --purge-vaults.
         let err = delete_user(&db, "Alice@X.io", false, true).unwrap_err();
-        assert!(matches!(err, AppError::SimpleConflict(ref m) if m.contains("solo")), "{err:?}");
+        assert!(err.is(ErrorCode::Conflict) && err.message().contains("solo"), "{err:?}");
         assert_eq!(count(&db, "SELECT COUNT(*) FROM users WHERE id = ?1", &alice), 1);
 
         // Dry run describes the plan without changing anything.
@@ -545,7 +762,7 @@ mod tests {
         assert_eq!(count(&db, "SELECT COUNT(*) FROM vaults WHERE id = 'shared' AND user_id = ?1", &bob), 1);
         assert_eq!(count(&db, "SELECT COUNT(*) FROM vaults WHERE user_id = ?1", &bob), 2);
 
-        assert!(matches!(delete_user(&db, "alice@x.io", true, true), Err(AppError::NotFound(_))));
+        assert!(matches!(delete_user(&db, "alice@x.io", true, true), Err(e) if e.is(ErrorCode::NotFound)));
     }
 
     #[test]
@@ -581,7 +798,7 @@ mod tests {
         assert_eq!(dry.vaults[0].paths, vec![".baper/cache/sync.json", ".git/config", "img/Thumbs.db"]);
         assert_eq!(count(&db, "SELECT COUNT(*) FROM files WHERE vault_id = ?1 AND deleted = 1", "plain"), 0);
 
-        assert!(matches!(purge_excluded(&db, Some("nope"), true), Err(AppError::NotFound(_))));
+        assert!(matches!(purge_excluded(&db, Some("nope"), true), Err(e) if e.is(ErrorCode::NotFound)));
         let done = purge_excluded(&db, Some("plain"), false).unwrap();
         assert_eq!(done.tombstoned, 3);
         assert_eq!(count(&db, "SELECT COUNT(*) FROM files WHERE vault_id = ?1 AND deleted = 1", "plain"), 3);

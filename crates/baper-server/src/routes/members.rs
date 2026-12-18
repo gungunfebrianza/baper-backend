@@ -1,6 +1,6 @@
 use crate::auth::{verify_vault_owner, verify_vault_role, AuthContext};
 use crate::db::now_ms;
-use crate::error::{AppError, AppResult};
+use crate::error::{AppError, AppResult, ResultExt};
 use crate::state::AppState;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -39,7 +39,8 @@ pub async fn list_members(
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(rows)
         })
-        .await?;
+        .await
+        .context("list_members: query members")?;
     Ok(Json(members))
 }
 
@@ -51,11 +52,11 @@ pub async fn add_member(
     Json(req): Json<AddMemberRequest>,
 ) -> AppResult<(StatusCode, Json<VaultMemberInfo>)> {
     if req.role == VaultRole::Owner {
-        return Err(AppError::BadRequest("cannot grant owner role; choose editor or viewer".into()));
+        return Err(AppError::bad_request("cannot grant owner role; choose editor or viewer"));
     }
     let target_email = req.email.trim().to_lowercase();
     if target_email.is_empty() {
-        return Err(AppError::BadRequest("member email is required".into()));
+        return Err(AppError::bad_request("member email is required"));
     }
     let now = now_ms();
 
@@ -69,10 +70,10 @@ pub async fn add_member(
                 })
                 .optional()?;
             let Some((user_id, email)) = target else {
-                return Err(AppError::NotFound(format!("user '{target_email}' not found on this server")));
+                return Err(AppError::not_found(format!("user '{target_email}' not found on this server")));
             };
             if user_id == auth.user_id {
-                return Err(AppError::BadRequest("you are already the owner of this vault".into()));
+                return Err(AppError::bad_request("you are already the owner of this vault"));
             }
             conn.execute(
                 "INSERT INTO vault_members (vault_id, user_id, role, added_at)
@@ -82,7 +83,8 @@ pub async fn add_member(
             )?;
             Ok(VaultMemberInfo { user_id, email, role: req.role, added_at: now })
         })
-        .await?;
+        .await
+        .context("add_member: insert membership")?;
 
     Ok((StatusCode::CREATED, Json(info)))
 }
@@ -95,25 +97,26 @@ pub async fn update_member(
     Json(req): Json<UpdateMemberRequest>,
 ) -> AppResult<StatusCode> {
     if req.role == VaultRole::Owner {
-        return Err(AppError::BadRequest("cannot assign owner role via member update".into()));
+        return Err(AppError::bad_request("cannot assign owner role via member update"));
     }
     state
         .db
         .run(move |conn| {
             verify_vault_owner(conn, &vault_id, &auth.user_id)?;
             if member_uid == auth.user_id {
-                return Err(AppError::BadRequest("cannot change the vault owner's own role".into()));
+                return Err(AppError::bad_request("cannot change the vault owner's own role"));
             }
             let n = conn.execute(
                 "UPDATE vault_members SET role = ?1 WHERE vault_id = ?2 AND user_id = ?3",
                 params![req.role.as_str(), &vault_id, &member_uid],
             )?;
             if n == 0 {
-                return Err(AppError::NotFound("member not found".into()));
+                return Err(AppError::not_found("member not found"));
             }
             Ok(())
         })
-        .await?;
+        .await
+        .context("update_member: update role")?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -129,24 +132,25 @@ pub async fn remove_member(
             let owner_id: Option<String> =
                 conn.query_row("SELECT user_id FROM vaults WHERE id = ?1", [&vault_id], |r| r.get(0)).optional()?;
             let Some(owner_id) = owner_id else {
-                return Err(AppError::NotFound(format!("vault {vault_id} not found")));
+                return Err(AppError::not_found(format!("vault {vault_id} not found")));
             };
             if member_uid == owner_id {
-                return Err(AppError::BadRequest("cannot remove the vault owner".into()));
+                return Err(AppError::bad_request("cannot remove the vault owner"));
             }
             if auth.user_id != owner_id && auth.user_id != member_uid {
-                return Err(AppError::Forbidden("only the vault owner or the member can remove access".into()));
+                return Err(AppError::forbidden("only the vault owner or the member can remove access"));
             }
             let n = conn.execute(
                 "DELETE FROM vault_members WHERE vault_id = ?1 AND user_id = ?2",
                 params![&vault_id, &member_uid],
             )?;
             if n == 0 {
-                return Err(AppError::NotFound("member not found".into()));
+                return Err(AppError::not_found("member not found"));
             }
             Ok(())
         })
-        .await?;
+        .await
+        .context("update_member: update role")?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -193,6 +197,7 @@ pub async fn vault_activity(
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(list)
         })
-        .await?;
+        .await
+        .context("vault_activity: query changes")?;
     Ok(Json(rows))
 }

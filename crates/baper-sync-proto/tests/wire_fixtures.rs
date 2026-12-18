@@ -4,8 +4,9 @@
 //! write the same shapes the server sends.
 
 use baper_sync_proto::{
-    AuthTokensResponse, ChangesResponse, CommitResponse, CreateUploadResponse, DeviceInfo, ErrorBody, HealthResponse,
-    HistoryResponse, ManifestResponse, MeResponse, SecurityEvent, TotpEnableResponse, TotpSetupResponse,
+    AuthTokensResponse, ChangesResponse, CommitResponse, ConflictResponse, CreateUploadResponse, DeviceInfo, ErrorBody,
+    ErrorCode, HealthResponse, HistoryResponse, ManifestResponse, MeResponse, MissingChunksBody, SecurityEvent,
+    TotpEnableResponse, TotpSetupResponse,
 };
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -51,19 +52,84 @@ fn every_wire_fixture_round_trips_through_its_type() {
 }
 
 #[test]
-fn login_error_bodies() {
+fn error_bodies_round_trip_and_parse_codes() {
     for (name, code) in [
-        ("error_totp_required", "totp_required"),
-        ("error_totp_invalid", "totp_invalid"),
-        ("error_unauthorized", "unauthorized"),
+        ("error_bad_request", ErrorCode::BadRequest),
+        ("error_invalid_body", ErrorCode::InvalidBody),
+        ("error_invalid_email", ErrorCode::InvalidEmail),
+        ("error_invalid_device_name", ErrorCode::InvalidDeviceName),
+        ("error_blob_not_uploaded", ErrorCode::BlobNotUploaded),
+        ("error_idempotency_conflict", ErrorCode::IdempotencyConflict),
+        ("error_unsupported_media_type", ErrorCode::UnsupportedMediaType),
+        ("error_not_found", ErrorCode::NotFound),
+        ("error_method_not_allowed", ErrorCode::MethodNotAllowed),
+        ("error_totp_required", ErrorCode::TotpRequired),
+        ("error_totp_invalid", ErrorCode::TotpInvalid),
+        ("error_unauthorized", ErrorCode::Unauthorized),
     ] {
         let e: ErrorBody = round_trip(name);
-        assert_eq!(e.code, code);
+        assert_eq!(e.code, code.as_str());
+        assert_eq!(e.error_code(), code);
+        assert!(e.request_id.is_some(), "{name} should carry request_id");
     }
-    // `login_locked` carries `retry_after` (seconds) next to error/code; clients also get `Retry-After`.
+    // Structured error fixtures with extra fields.
+    let conflict: ConflictResponse = round_trip("error_conflict");
+    assert_eq!(ErrorCode::parse(&conflict.code), ErrorCode::Conflict);
+    assert!(!conflict.conflicts.is_empty());
+
+    let missing: MissingChunksBody = round_trip("error_missing_chunks");
+    assert_eq!(ErrorCode::parse(&missing.code), ErrorCode::MissingChunks);
+    assert!(!missing.missing.is_empty());
+
+    // `login_locked` carries `retry_after`, `offset_mismatch` carries `offset`, `path_excluded` carries `path`.
     let v = fixture("error_login_locked");
     assert_eq!(v["code"], "login_locked");
     assert!(v["retry_after"].as_u64().is_some_and(|s| s > 0));
     let e: ErrorBody = serde_json::from_value(v).unwrap();
+    assert_eq!(e.error_code(), ErrorCode::LoginLocked);
     assert!(!e.error.is_empty());
+
+    let v = fixture("error_offset_mismatch");
+    assert_eq!(v["code"], "offset_mismatch");
+    assert!(v["offset"].as_i64().is_some());
+    let e: ErrorBody = serde_json::from_value(v).unwrap();
+    assert_eq!(e.error_code(), ErrorCode::OffsetMismatch);
+
+    let v = fixture("error_path_excluded");
+    assert_eq!(v["code"], "path_excluded");
+    assert!(v["path"].as_str().is_some());
+    let e: ErrorBody = serde_json::from_value(v).unwrap();
+    assert_eq!(e.error_code(), ErrorCode::PathExcluded);
+}
+
+#[test]
+fn every_error_code_is_covered_by_fixture_or_explicitly_classified() {
+    // Transient, synthetic, or size-limit codes without standalone wire fixtures; every other
+    // client-facing code must have a real `fixtures/wire/error_<name>.json` checked above.
+    const NO_FIXTURE: &[ErrorCode] = &[
+        ErrorCode::WeakPassword,
+        ErrorCode::TotpNotEnabled,
+        ErrorCode::TotpAlreadyEnabled,
+        ErrorCode::Forbidden,
+        ErrorCode::PayloadTooLarge,
+        ErrorCode::QuotaExceeded,
+        ErrorCode::RateLimited,
+        ErrorCode::Internal,
+        ErrorCode::RetryUpload,
+        ErrorCode::DbBusy,
+        ErrorCode::ServiceUnavailable,
+        ErrorCode::RequestTimeout,
+    ];
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/wire");
+    for &code in ErrorCode::ALL {
+        let path = dir.join(format!("error_{}.json", code.as_str()));
+        if !path.is_file() {
+            assert!(
+                NO_FIXTURE.contains(&code),
+                "ErrorCode::{code:?} ({}) lacks a wire fixture at {} and is not in NO_FIXTURE",
+                code.as_str(),
+                path.display()
+            );
+        }
+    }
 }

@@ -1,0 +1,101 @@
+# Prometheus alert rules for baper-backend (load via `rule_files` in prometheus.yml).
+# Metrics are exposed at GET /metrics (see deploy/RUNBOOK.md).
+groups:
+  - name: baper-backend
+    rules:
+      - alert: BaperInternalErrors
+        expr: increase(baper_http_internal_errors_total[5m]) > 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "baper-backend returning 500 internal errors"
+          description: "{{ $value }} internal error(s) in the last 5m on {{ $labels.instance }}. Search logs by request_id."
+
+      - alert: BaperHandlerPanic
+        expr: increase(baper_http_panics_total[5m]) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "baper-backend caught a request handler panic"
+          description: "{{ $value }} panic(s) caught in the last 5m on {{ $labels.instance }}."
+
+      - alert: BaperDbLockPoisoned
+        expr: baper_db_lock_poisoned == 1
+        for: 30s
+        labels:
+          severity: critical
+        annotations:
+          summary: "SQLite connection mutex is poisoned"
+          description: "Instance {{ $labels.instance }} is degraded (/readyz returns 503). Restart container after capturing logs."
+
+      - alert: BaperDbBusySpike
+        expr: increase(baper_db_busy_total[5m]) > 10
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "SQLite BUSY/LOCKED errors spiking"
+          description: "{{ $value }} 503 db_busy responses in 5m on {{ $labels.instance }}. Check baper_db_writer_wait_seconds and active GC/backup jobs."
+
+      - alert: BaperApiLatencyHigh
+        expr: histogram_quantile(0.95, sum(rate(baper_http_request_duration_seconds_bucket{class="api"}[5m])) by (le)) > 1.0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "JSON API p95 latency above 1s"
+          description: "p95 JSON API latency is {{ $value | printf \"%.2f\" }}s on {{ $labels.instance }}."
+
+      - alert: BaperDbWriterWaitHigh
+        expr: histogram_quantile(0.95, sum(rate(baper_db_writer_wait_seconds_bucket[5m])) by (le)) > 0.25
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "SQLite writer lock wait p95 above 250ms"
+          description: "p95 writer lock wait is {{ $value | printf \"%.3f\" }}s on {{ $labels.instance }}."
+
+      - alert: BaperBackupFailed
+        expr: baper_backup_last_status == 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Last scheduled baper-backend backup failed"
+          description: "Check container logs and disk space in the backup volume on {{ $labels.instance }}."
+
+      - alert: BaperBackupStale
+        expr: baper_backup_last_success_timestamp > 0 and (time() - baper_backup_last_success_timestamp) > 93600
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "No successful baper-backend backup in over 26 hours"
+          description: "Last backup succeeded {{ $value | humanizeDuration }} ago on {{ $labels.instance }}."
+
+      - alert: BaperGcFailed
+        expr: baper_gc_last_status == 0 or increase(baper_gc_delete_failures_total[1h]) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Garbage collection failed or could not remove orphan blob files"
+          description: "Inspect blob store permissions and GC logs on {{ $labels.instance }}."
+
+      - alert: BaperBlobCorruption
+        expr: increase(baper_blob_corrupt_total[15m]) > 0 or increase(baper_blob_scrub_quarantine_failed_total[15m]) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "Blob scrubber detected corrupt blobs"
+          description: "Inspect .quarantine/ and run restore-drill / disk SMART checks on {{ $labels.instance }}."
+
+      - alert: BaperWebSocketLagSpike
+        expr: increase(baper_ws_lagged_total[10m]) > 25
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High WebSocket broadcast lag rate"
+          description: "{{ $value }} WebSocket clients fell behind in the last 10m on {{ $labels.instance }}."

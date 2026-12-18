@@ -72,7 +72,11 @@ jobs:
             sleep 1
           done
           curl -fsS http://127.0.0.1:4100/healthz | grep -q '"status":"ok"'
-          curl -fsS http://127.0.0.1:4100/v1/sync-rules | grep -q '"version":1'
+          curl -fsS http://127.0.0.1:4100/readyz | grep -q '"status":"ok"'
+          curl -fsS -D - -H 'X-Request-Id: ci-smoke-1' http://127.0.0.1:4100/v1/sync-rules | grep -qi '^x-request-id: ci-smoke-1'
+          curl -sS -H 'X-Request-Id: ci-404-1' http://127.0.0.1:4100/v1/does-not-exist | grep -q '"code":"not_found"'
+          docker exec smoke baper-backend doctor --json | grep -q '"ok": true'
+          docker exec smoke baper-backend status --json | grep -q '"version"'
           docker exec smoke baper-backend backup --out /backups --keep 2
           docker exec smoke baper-backend restore-drill --from /backups --verify-blobs
       - if: failure()

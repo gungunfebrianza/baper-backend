@@ -1,0 +1,6 @@
+{
+  "code": "path_excluded",
+  "error": "'.git/config' is in a folder or file type that is never synced",
+  "path": ".git/config",
+  "request_id": "00000000000000000000000000000000"
+}

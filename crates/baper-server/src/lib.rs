@@ -5,9 +5,12 @@ pub mod config;
 pub mod db;
 pub mod error;
 pub mod gc;
+pub mod http_errors;
+pub mod idempotency;
 pub mod metrics;
 pub mod ops;
 pub mod rate_limit;
+pub mod request_id;
 pub mod routes;
 pub mod scrub;
 pub mod security;
@@ -23,9 +26,11 @@ use axum::middleware;
 use axum::routing::{delete, get, head, patch, post, put};
 use axum::{Json, Router};
 use baper_sync_proto::HealthResponse;
+use tower_http::catch_panic::CatchPanicLayer;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::limit::RequestBodyLimitLayer;
-use tower_http::trace::TraceLayer;
+use tower_http::trace::{DefaultOnFailure, TraceLayer};
+use tracing::Level;
 
 const JSON_BODY_LIMIT: usize = 4 * 1024 * 1024;
 
@@ -49,12 +54,16 @@ pub fn build_cors(origins: &str) -> CorsLayer {
             HeaderName::from_static("upload-offset"),
             HeaderName::from_static("if-none-match"),
             HeaderName::from_static("x-baper-device"),
+            HeaderName::from_static(request_id::REQUEST_ID_HEADER),
+            HeaderName::from_static(baper_sync_proto::IDEMPOTENCY_KEY_HEADER),
         ])
         .expose_headers([
             HeaderName::from_static("retry-after"),
             HeaderName::from_static("upload-offset"),
             HeaderName::from_static("etag"),
             HeaderName::from_static("x-vault-seq"),
+            HeaderName::from_static(request_id::REQUEST_ID_HEADER),
+            HeaderName::from_static(baper_sync_proto::IDEMPOTENCY_REPLAYED_HEADER),
         ]);
     let trimmed = origins.trim();
     if trimmed == "*" {
@@ -71,7 +80,11 @@ pub fn build_cors(origins: &str) -> CorsLayer {
 
 pub fn build_router(state: AppState) -> Router {
     let cors = build_cors(&state.config.cors_origins);
-    let limiter = RateLimiter::new(state.config.rate_limit_per_sec, state.config.rate_limit_burst);
+    let limiter = RateLimiter::with_trusted_proxies(
+        state.config.rate_limit_per_sec,
+        state.config.rate_limit_burst,
+        state.trusted_proxies.clone(),
+    );
 
     let blob_routes = Router::new()
         .route("/v1/vaults/{id}/blobs/{hash}", put(routes::blobs::upload_blob).get(routes::blobs::download_blob))
@@ -84,6 +97,7 @@ pub fn build_router(state: AppState) -> Router {
 
     let json_routes = Router::new()
         .route("/healthz", get(healthz))
+        .route("/readyz", get(readyz))
         .route("/metrics", get(metrics::metrics_handler))
         .route("/v1/sync-rules", get(routes::sync_rules::get_sync_rules))
         .route("/v1/usage", get(routes::usage::get_usage))
@@ -133,29 +147,90 @@ pub fn build_router(state: AppState) -> Router {
             get(routes::profile::get_profile_settings).put(routes::profile::put_profile_settings),
         )
         .layer(RequestBodyLimitLayer::new(JSON_BODY_LIMIT));
+    let json_routes = if state.config.request_timeout_secs > 0 {
+        let timeout = std::time::Duration::from_secs(state.config.request_timeout_secs);
+        json_routes.layer(middleware::from_fn_with_state(timeout, http_errors::timeout_middleware))
+    } else {
+        json_routes
+    };
 
-    Router::new()
+    // Layers run outermost (last added) first: CORS -> request id -> trace span -> metrics ->
+    // JSON error normalizer -> panic catcher -> concurrency limit -> rate limiter -> route.
+    let mut app = Router::new()
         .merge(blob_routes)
         .merge(json_routes)
-        .layer(middleware::from_fn_with_state(limiter, rate_limit_middleware))
+        .route_layer(middleware::from_fn(http_errors::record_matched_route))
+        .fallback(http_errors::not_found_fallback)
+        .layer(middleware::from_fn_with_state(limiter, rate_limit_middleware));
+    if state.config.max_concurrent_requests > 0 {
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(state.config.max_concurrent_requests));
+        app = app.layer(middleware::from_fn_with_state(sem, http_errors::concurrency_limit_middleware));
+    }
+    app.layer(CatchPanicLayer::custom(http_errors::handle_panic))
+        .layer(middleware::from_fn(http_errors::json_errors_middleware))
         .layer(middleware::from_fn_with_state(state.metrics.clone(), metrics::metrics_middleware))
-        .layer(TraceLayer::new_for_http())
+        .layer(
+            TraceLayer::new_for_http()
+                .make_span_with(request_span)
+                // Failed requests are logged by `AppError` with their cause; keep this quiet.
+                .on_failure(DefaultOnFailure::new().level(Level::DEBUG)),
+        )
+        .layer(middleware::from_fn(request_id::request_id_middleware))
         .layer(cors)
         .with_state(state)
 }
 
-async fn healthz(State(state): State<AppState>) -> Json<HealthResponse> {
+/// Span of one HTTP request. `route` is filled in by `record_matched_route` and
+/// `user_id` / `device_id` by `AuthContext` once authenticated, so every log line of the
+/// request carries route + caller + correlation id. Only the path is recorded: query strings
+/// may carry tokens.
+fn request_span(req: &axum::http::Request<axum::body::Body>) -> tracing::Span {
+    let request_id = req.extensions().get::<request_id::RequestId>().map(|r| r.as_str()).unwrap_or("");
+    tracing::info_span!(
+        "request",
+        method = %req.method(),
+        route = tracing::field::Empty,
+        path = %req.uri().path(),
+        request_id,
+        user_id = tracing::field::Empty,
+        device_id = tracing::field::Empty,
+    )
+}
+
+async fn build_health(state: &AppState) -> HealthResponse {
     let db_ok = state.db.ping().await;
     let blobs_ok = state.blobs.is_writable();
-    Json(HealthResponse {
+    HealthResponse {
         status: if db_ok && blobs_ok { "ok".into() } else { "degraded".into() },
         version: env!("CARGO_PKG_VERSION").into(),
         db_ok,
         blobs_ok,
         protocol: baper_sync_proto::SYNC_PROTOCOL_VERSION,
         max_blob_bytes: state.config.max_blob_bytes,
-        features: server_features(&state),
-    })
+        features: server_features(state),
+    }
+}
+
+async fn healthz(State(state): State<AppState>) -> Json<HealthResponse> {
+    Json(build_health(&state).await)
+}
+
+/// Readiness probe for Docker/orchestrators: 200 when DB and blob storage are healthy and
+/// the server is not draining; 503 `service_unavailable` when degraded or shutting down.
+async fn readyz(State(state): State<AppState>) -> error::AppResult<Json<HealthResponse>> {
+    if state.shutting_down.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err(error::AppError::new(error::ErrorCode::ServiceUnavailable, "server is shutting down")
+            .retry_after(5)
+            .with("shutting_down", true));
+    }
+    let health = build_health(&state).await;
+    if health.db_ok && health.blobs_ok {
+        Ok(Json(health))
+    } else {
+        Err(error::AppError::new(error::ErrorCode::ServiceUnavailable, "server is degraded")
+            .with("db_ok", health.db_ok)
+            .with("blobs_ok", health.blobs_ok))
+    }
 }
 
 /// Static protocol features plus deployment-dependent ones (`password_reset_email` when a

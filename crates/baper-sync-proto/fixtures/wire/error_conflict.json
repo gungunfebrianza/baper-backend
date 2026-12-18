@@ -1,0 +1,15 @@
+{
+  "code": "conflict",
+  "conflicts": [
+    {
+      "current_deleted": false,
+      "current_hash": "90f8ec5669cd34183b9b0fdf8b94f5efb4c3672876330f4aa76088c2b4ad17be",
+      "current_rev": 1,
+      "expected_rev": 0,
+      "path": "notes/hello.md",
+      "reason": "revision mismatch"
+    }
+  ],
+  "error": "one or more files have newer revisions on the server",
+  "request_id": "00000000000000000000000000000000"
+}

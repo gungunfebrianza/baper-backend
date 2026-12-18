@@ -1,0 +1,5 @@
+{
+  "code": "invalid_device_name",
+  "error": "device name must be 1 to 64 characters",
+  "request_id": "00000000000000000000000000000000"
+}

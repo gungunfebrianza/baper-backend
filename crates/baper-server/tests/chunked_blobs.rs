@@ -255,7 +255,7 @@ async fn compose_reports_missing_chunks_with_409() {
     assert_eq!(err.missing, vec![sha256_hex(&b), sha256_hex(&c)]);
     let mut keys: Vec<&String> = body.as_object().unwrap().keys().collect();
     keys.sort();
-    assert_eq!(keys, ["code", "error", "missing"]);
+    assert_eq!(keys, ["code", "error", "missing", "request_id"]);
 
     // Nothing was stored for the whole file.
     let whole_hash = sha256_hex(&[&b[..], &a, &c, &b].concat());

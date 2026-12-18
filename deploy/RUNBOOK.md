@@ -249,3 +249,47 @@ Each path gets a deletion revision and a change without a device (shown in the v
 activity); clients never sync these paths, so no computer deletes anything. The files stay in
 history/trash until `gc` removes them after the retention period. E2EE vaults are skipped
 (their paths are encrypted).
+
+## 8. Error triage, diagnostics, and CLI exit codes
+
+### Correlating client errors with server logs
+Every HTTP response carries `X-Request-Id`, and every JSON error body (`{"error", "code", "request_id"}`)
+repeats it. When a user reports an error, search the structured JSON logs by `request_id`:
+
+```bash
+docker compose logs baper-backend | grep '"request_id":"<id>"'
+```
+
+### Health vs. readiness probes
+* `GET /healthz` always returns `200` with protocol/features and `"status": "ok" | "degraded"` (for clients).
+* `GET /readyz` returns `200` when healthy and `503 service_unavailable` (`db_ok`, `blobs_ok`) when degraded;
+  used by the container `HEALTHCHECK`.
+
+### Single-command diagnostics (`doctor`)
+```bash
+docker compose exec baper-backend baper-backend doctor          # human-readable
+docker compose exec baper-backend baper-backend doctor --json   # for scripts
+```
+
+Checks SQLite `quick_check`, foreign keys, WAL size, migrations, blob directory writability, and `.tmp`/`.quarantine` counts.
+
+### Common `ErrorCode` triage
+| `code` | Status | Retryable? | First place to look |
+|---|---:|---|---|
+| `internal` | 500 | No | Search logs by `request_id`; check `baper_http_internal_errors_total` and `baper_http_panics_total`. |
+| `db_busy` | 503 | Yes | Check `baper_db_writer_wait_seconds` and `baper_db_busy_total`; look for long GC/backup runs or stalled WAL readers. |
+| `service_unavailable` | 503 | Yes | `/readyz` (`db_ok` / `blobs_ok`), `baper_db_lock_poisoned`, or `max_concurrent_requests` load shedding. |
+| `request_timeout` | 504 | Yes | Check `baper_http_request_duration_seconds` and `BAPER_REQUEST_TIMEOUT_SECS`. |
+| `retry_upload` | 503 | Yes | Harmless GC/dedup race; client automatically re-uploads via `baper_sync_proto::retry::RetryPolicy`. |
+| `idempotency_conflict` | 409 | No | Client reused an `Idempotency-Key` with a different request payload. |
+| `quota_exceeded` | 507 | No | Inspect `scope`, `used_bytes`, `quota_bytes`, `needed_bytes` in the body; run `gc` or raise quota. |
+| `rate_limited` / `login_locked` | 429 | After `Retry-After` | Check `baper_http_rate_limited_total` and `baper_login_locked_total`. |
+
+### CLI exit codes (for cron and deploy scripts)
+| Exit code | Meaning | Commands |
+|---:|---|---|
+| `0` | Success | All |
+| `1` | Runtime, database, or I/O error | All |
+| `2` | Invalid CLI usage or configuration error | All |
+| `3` | Integrity or health verification failed | `doctor`, `restore-drill`, `blobs scrub`, `blobs downgrade-raw` |
+| `4` | Post-backup hook failed (local backup itself succeeded) | `backup --hook` |

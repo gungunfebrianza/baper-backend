@@ -1,10 +1,13 @@
 use crate::auth::{vault_member_user_ids, verify_vault_role, AuthContext};
 use crate::db::now_ms;
-use crate::error::{AppError, AppResult};
+use crate::error::{AppError, AppResult, ErrorCode, ResultExt};
+use crate::idempotency;
 use crate::routes::blobs::blob_available;
-use crate::routes::coded::{ApiResult, CodedError};
+use crate::routes::coded;
 use crate::state::AppState;
 use axum::extract::{Path, Query, State};
+use axum::http::header::{ETAG, IF_NONE_MATCH};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use baper_sync_proto::paths::{case_fold_key, normalize_e2ee_vault_path, normalize_vault_path};
@@ -17,6 +20,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::Deserialize;
 
 const MAX_COMMIT_OPS: usize = 500;
+const MAX_MANIFEST_PAGE_LIMIT: usize = 5_000;
 
 #[derive(Debug, Deserialize)]
 pub struct ManifestQuery {
@@ -25,19 +29,33 @@ pub struct ManifestQuery {
     /// Unix ms: return the vault as it was at that moment (feature `manifest_at`). Must be
     /// within the `retention_days` window, whose starting state GC always keeps.
     pub at: Option<i64>,
+    /// Optional path cursor for paginated manifest reads (feature `manifest_pagination`).
+    pub after: Option<String>,
+    /// Optional page size (1..=5000); when omitted, the full manifest is returned as before.
+    pub limit: Option<usize>,
 }
 
-/// `GET /v1/vaults/{id}/manifest` — full vault snapshot at current `seq` for initial clone.
+fn etag_matches(if_none_match: &str, etag: &str) -> bool {
+    let target = etag.trim().strip_prefix("W/").unwrap_or(etag.trim());
+    if_none_match.split(',').any(|part| {
+        let p = part.trim();
+        p == "*" || p.strip_prefix("W/").unwrap_or(p) == target
+    })
+}
+
+/// `GET /v1/vaults/{id}/manifest` — full (or cursor-paginated) vault snapshot at current `seq`.
+/// Sends `ETag: "seq-<N>"` and honours `If-None-Match` (`304 Not Modified`, zero row scan).
 pub async fn get_manifest(
     State(state): State<AppState>,
     auth: AuthContext,
     Path(vault_id): Path<String>,
     Query(q): Query<ManifestQuery>,
-) -> AppResult<Json<ManifestResponse>> {
+    headers: HeaderMap,
+) -> AppResult<Response> {
     if let Some(at) = q.at {
         let oldest = now_ms() - (state.config.retention_days as i64) * 24 * 3600 * 1000;
         if at < oldest {
-            return Err(AppError::BadRequest(format!(
+            return Err(AppError::bad_request(format!(
                 "`at` is older than the {}-day history retention; the vault cannot be reconstructed that far back",
                 state.config.retention_days
             )));
@@ -49,41 +67,104 @@ pub async fn get_manifest(
                 verify_vault_role(conn, &vault_id, &auth.user_id, VaultRole::Viewer)?;
                 manifest_at(conn, vault_id, at, include_deleted)
             })
-            .await?;
-        return Ok(Json(resp));
+            .await
+            .context("get_manifest: load historical manifest")?;
+        return Ok(Json(resp).into_response());
     }
-    let resp = state
+
+    let if_none_match = headers.get(IF_NONE_MATCH).and_then(|v| v.to_str().ok()).map(str::to_string);
+    let paginated = q.limit.is_some() || q.after.is_some();
+    let page_limit = q.limit.map(|l| l.clamp(1, MAX_MANIFEST_PAGE_LIMIT));
+    let after = q.after.unwrap_or_default();
+    let include_deleted = q.include_deleted;
+
+    enum ManifestOutcome {
+        NotModified(String),
+        Full(ManifestResponse, Option<String>),
+    }
+
+    let outcome = state
         .db
-        .run_read(move |conn| {
+        .run_read(move |conn| -> AppResult<ManifestOutcome> {
             verify_vault_role(conn, &vault_id, &auth.user_id, VaultRole::Viewer)?;
             let seq: i64 = conn.query_row("SELECT latest_seq FROM vaults WHERE id = ?1", [&vault_id], |r| r.get(0))?;
-            let sql = if q.include_deleted {
-                "SELECT path, rev, hash, size, mtime_ms, deleted, updated_by, updated_at, meta
-                 FROM files WHERE vault_id = ?1 ORDER BY path ASC"
+            let etag = if !paginated {
+                let tag = format!("\"seq-{seq}{}\"", if include_deleted { "-all" } else { "" });
+                if if_none_match.as_deref().is_some_and(|inm| etag_matches(inm, &tag)) {
+                    return Ok(ManifestOutcome::NotModified(tag));
+                }
+                Some(tag)
             } else {
-                "SELECT path, rev, hash, size, mtime_ms, deleted, updated_by, updated_at, meta
-                 FROM files WHERE vault_id = ?1 AND deleted = 0 ORDER BY path ASC"
+                None
             };
-            let mut stmt = conn.prepare(sql)?;
-            let files = stmt
-                .query_map([&vault_id], |r| {
-                    Ok(FileEntry {
-                        path: r.get(0)?,
-                        rev: r.get(1)?,
-                        hash: r.get(2)?,
-                        size: r.get(3)?,
-                        mtime_ms: r.get(4)?,
-                        deleted: r.get::<_, i64>(5)? != 0,
-                        updated_by: r.get(6)?,
-                        updated_at: r.get(7)?,
-                        meta: r.get(8)?,
-                    })
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(ManifestResponse { vault_id, seq, files })
+
+            let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<FileEntry> {
+                Ok(FileEntry {
+                    path: r.get(0)?,
+                    rev: r.get(1)?,
+                    hash: r.get(2)?,
+                    size: r.get(3)?,
+                    mtime_ms: r.get(4)?,
+                    deleted: r.get::<_, i64>(5)? != 0,
+                    updated_by: r.get(6)?,
+                    updated_at: r.get(7)?,
+                    meta: r.get(8)?,
+                })
+            };
+
+            let (files, has_more, next_cursor) = if let Some(limit) = page_limit {
+                let sql = if include_deleted {
+                    "SELECT path, rev, hash, size, mtime_ms, deleted, updated_by, updated_at, meta
+                     FROM files WHERE vault_id = ?1 AND path > ?2 ORDER BY path ASC LIMIT ?3"
+                } else {
+                    "SELECT path, rev, hash, size, mtime_ms, deleted, updated_by, updated_at, meta
+                     FROM files WHERE vault_id = ?1 AND deleted = 0 AND path > ?2 ORDER BY path ASC LIMIT ?3"
+                };
+                let mut stmt = conn.prepare(sql)?;
+                let mut rows = stmt
+                    .query_map(params![&vault_id, &after, (limit + 1) as i64], map_row)?
+                    .collect::<Result<Vec<_>, _>>()?;
+                let more = rows.len() > limit;
+                if more {
+                    rows.truncate(limit);
+                }
+                let cursor = if more { rows.last().map(|f| f.path.clone()) } else { None };
+                (rows, Some(more), cursor)
+            } else {
+                let sql = if include_deleted {
+                    "SELECT path, rev, hash, size, mtime_ms, deleted, updated_by, updated_at, meta
+                     FROM files WHERE vault_id = ?1 AND path > ?2 ORDER BY path ASC"
+                } else {
+                    "SELECT path, rev, hash, size, mtime_ms, deleted, updated_by, updated_at, meta
+                     FROM files WHERE vault_id = ?1 AND deleted = 0 AND path > ?2 ORDER BY path ASC"
+                };
+                let mut stmt = conn.prepare(sql)?;
+                let rows = stmt.query_map(params![&vault_id, &after], map_row)?.collect::<Result<Vec<_>, _>>()?;
+                (rows, None, None)
+            };
+            Ok(ManifestOutcome::Full(ManifestResponse { vault_id, seq, files, has_more, next_cursor }, etag))
         })
-        .await?;
-    Ok(Json(resp))
+        .await
+        .context("get_manifest: load manifest")?;
+
+    match outcome {
+        ManifestOutcome::NotModified(tag) => {
+            let mut resp = StatusCode::NOT_MODIFIED.into_response();
+            if let Ok(v) = HeaderValue::from_str(&tag) {
+                resp.headers_mut().insert(ETAG, v);
+            }
+            Ok(resp)
+        }
+        ManifestOutcome::Full(body, etag) => {
+            let mut resp = Json(body).into_response();
+            if let Some(tag) = etag {
+                if let Ok(v) = HeaderValue::from_str(&tag) {
+                    resp.headers_mut().insert(ETAG, v);
+                }
+            }
+            Ok(resp)
+        }
+    }
 }
 
 /// The vault as it was at `at` (Unix ms): for every path its newest revision recorded at or
@@ -125,29 +206,29 @@ fn manifest_at(conn: &Connection, vault_id: String, at: i64, include_deleted: bo
         })?
         .filter(|e| include_deleted || e.as_ref().map_or(true, |f| !f.deleted))
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(ManifestResponse { vault_id, seq, files })
+    Ok(ManifestResponse { vault_id, seq, files, has_more: None, next_cursor: None })
 }
 
 /// Whether `vault_id` is an E2EE vault (its paths are cipher text).
 pub(crate) fn vault_is_e2ee(conn: &Connection, vault_id: &str) -> AppResult<bool> {
     conn.query_row("SELECT e2ee != 0 FROM vaults WHERE id = ?1", [vault_id], |r| r.get(0))
         .optional()?
-        .ok_or_else(|| AppError::NotFound(format!("vault {vault_id} not found")))
+        .ok_or_else(|| AppError::not_found(format!("vault {vault_id} not found")))
 }
 
 /// Normalize a vault path with the limits for the vault kind: E2EE vaults accept
 /// 1024-byte segments and 4096-byte paths (encrypted names are long).
 pub(crate) fn normalize_path_for(raw: &str, e2ee: bool) -> AppResult<String> {
     let res = if e2ee { normalize_e2ee_vault_path(raw) } else { normalize_vault_path(raw) };
-    res.map_err(|e| AppError::BadRequest(e.to_string()))
+    res.map_err(|e| AppError::bad_request(e.to_string()))
 }
 
 /// Normalize a path that a commit writes to; on plaintext vaults also refuse the
 /// hard-excluded set (`.git/`, `.baper/cache/`, ...) that no client ever syncs.
-fn validate_write_path(raw: &str, e2ee: bool) -> ApiResult<String> {
+fn validate_write_path(raw: &str, e2ee: bool) -> AppResult<String> {
     let path = normalize_path_for(raw, e2ee)?;
     if !e2ee && is_always_excluded(&path) {
-        return Err(CodedError::path_excluded(&path).into());
+        return Err(coded::path_excluded(&path));
     }
     Ok(path)
 }
@@ -168,7 +249,7 @@ fn base_rev_matches(cur: Option<&CurrentRow>, base_rev: i64, recreate_ok: bool) 
 fn validate_meta(meta: Option<String>, path: &str) -> AppResult<Option<String>> {
     match meta {
         Some(m) if m.len() > MAX_CLIENT_META_BYTES => {
-            Err(AppError::BadRequest(format!("meta for {path} exceeds {MAX_CLIENT_META_BYTES} bytes")))
+            Err(AppError::bad_request(format!("meta for {path} exceeds {MAX_CLIENT_META_BYTES} bytes")))
         }
         Some(m) if m.is_empty() => Ok(None),
         other => Ok(other),
@@ -290,9 +371,10 @@ fn apply_ops(
                 // Blob must be uploaded to (or already referenced by) this vault.
                 if !blob_available(tx, blobs_store, vault_id, &hash)? {
                     if !preflight {
-                        return Err(AppError::BadRequest(format!(
-                            "blob {hash} for {path} must be uploaded before commit"
-                        )));
+                        return Err(AppError::new(
+                            ErrorCode::BlobNotUploaded,
+                            format!("blob {hash} for {path} must be uploaded before commit"),
+                        ));
                     }
                     if !out.missing_blobs.contains(&hash) {
                         out.missing_blobs.push(hash.clone());
@@ -346,7 +428,7 @@ fn apply_ops(
                     };
                     if let Some(info) = over {
                         if !preflight {
-                            return Err(AppError::QuotaDetail(info));
+                            return Err(AppError::quota(info));
                         }
                         out.quota = Some(info);
                     }
@@ -382,6 +464,10 @@ fn apply_ops(
                     "INSERT INTO revisions (vault_id, path, rev, hash, size, mtime_ms, deleted, device_id, created_at, meta)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8, ?9)",
                     params![vault_id, path, next_rev, hash, size, mtime_ms, device_id, now, meta],
+                )?;
+                tx.execute(
+                    "UPDATE vault_blobs SET committed = 1 WHERE vault_id = ?1 AND hash = ?2 AND committed = 0",
+                    params![vault_id, hash],
                 )?;
                 out.committed.push(CommittedFile { path, rev: next_rev, seq: latest_seq, deleted: false });
             }
@@ -449,13 +535,22 @@ pub async fn commit_changes(
     auth: AuthContext,
     Path(vault_id): Path<String>,
     Query(cq): Query<CommitQuery>,
+    headers: HeaderMap,
     Json(req): Json<CommitRequest>,
-) -> ApiResult<Response> {
+) -> AppResult<Response> {
     if req.ops.is_empty() {
-        return Err(AppError::BadRequest("commit ops cannot be empty".into()).into());
+        return Err(AppError::bad_request("commit ops cannot be empty"));
     }
     if req.ops.len() > MAX_COMMIT_OPS {
-        return Err(AppError::BadRequest(format!("too many ops in one commit (max {MAX_COMMIT_OPS})")).into());
+        return Err(AppError::bad_request(format!("too many ops in one commit (max {MAX_COMMIT_OPS})")));
+    }
+
+    let idem_scope = format!("commit:{vault_id}");
+    let idem = if cq.dry_run { None } else { idempotency::prepare(&headers, &req)? };
+    if let Some(check) = &idem {
+        if let Some(replayed) = idempotency::lookup(&state.db, &auth.user_id, &idem_scope, check).await? {
+            return Ok(replayed);
+        }
     }
 
     // The vault kind decides path limits and whether sync rules apply (it never changes).
@@ -480,10 +575,10 @@ pub async fn commit_changes(
                 let meta = validate_meta(meta, &path)?;
                 let hash = hash.trim().to_lowercase();
                 if !is_valid_sha256(&hash) {
-                    return Err(AppError::BadRequest(format!("invalid sha256 for {path}")).into());
+                    return Err(AppError::bad_request(format!("invalid sha256 for {path}")));
                 }
                 if size < 0 || size > max_blob {
-                    return Err(AppError::PayloadTooLarge(format!("invalid size for {path}")).into());
+                    return Err(AppError::payload_too_large(format!("invalid size for {path}")));
                 }
                 flat.push(FlatOp::Put { path, base_rev, hash, size, mtime_ms, meta });
             }
@@ -497,10 +592,10 @@ pub async fn commit_changes(
                 let meta = validate_meta(meta, &to_path)?;
                 let hash = hash.trim().to_lowercase();
                 if !is_valid_sha256(&hash) {
-                    return Err(AppError::BadRequest(format!("invalid sha256 for {to_path}")).into());
+                    return Err(AppError::bad_request(format!("invalid sha256 for {to_path}")));
                 }
                 if size < 0 || size > max_blob {
-                    return Err(AppError::PayloadTooLarge(format!("invalid size for {to_path}")).into());
+                    return Err(AppError::payload_too_large(format!("invalid size for {to_path}")));
                 }
                 flat.push(FlatOp::Delete { path: from_path, base_rev: from_base_rev });
                 flat.push(FlatOp::Put { path: to_path, base_rev: to_base_rev, hash, size, mtime_ms, meta });
@@ -539,25 +634,45 @@ pub async fn commit_changes(
         return Ok(Json(resp).into_response());
     }
 
-    let (resp, notify_users) = state
+    enum CommitOutcome {
+        Committed(CommitResponse, Vec<String>),
+        Replayed(Response),
+    }
+
+    let outcome = state
         .db
-        .run(move |conn| {
+        .run(move |conn| -> AppResult<CommitOutcome> {
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            if let Some(check) = &idem {
+                if let Some(replayed) = idempotency::lookup_in_tx(&tx, &auth.user_id, &idem_scope, check, now)? {
+                    return Ok(CommitOutcome::Replayed(replayed));
+                }
+            }
             verify_vault_role(&tx, &vault_id, &auth.user_id, VaultRole::Editor)?;
             let applied = apply_ops(&tx, &blobs_store, &vault_id, &device_id, flat, now, false)?;
             if !applied.conflicts.is_empty() {
                 // Transaction drops and rolls back atomically.
-                return Err(AppError::Conflict(applied.conflicts));
+                return Err(AppError::sync_conflict(applied.conflicts));
             }
             tx.execute(
                 "UPDATE vaults SET latest_seq = ?1, updated_at = ?2 WHERE id = ?3",
                 params![applied.latest_seq, now, vault_id],
             )?;
             let members = vault_member_user_ids(&tx, &vault_id)?;
+            let body = CommitResponse { vault_id, latest_seq: applied.latest_seq, committed: applied.committed };
+            if let Some(check) = &idem {
+                idempotency::save_in_tx(&tx, &auth.user_id, &idem_scope, check, StatusCode::OK, &body, now)?;
+            }
             tx.commit()?;
-            Ok((CommitResponse { vault_id, latest_seq: applied.latest_seq, committed: applied.committed }, members))
+            Ok(CommitOutcome::Committed(body, members))
         })
-        .await?;
+        .await
+        .context("commit: apply batch")?;
+
+    let (resp, notify_users) = match outcome {
+        CommitOutcome::Replayed(replayed) => return Ok(replayed),
+        CommitOutcome::Committed(resp, members) => (resp, members),
+    };
 
     let ev = WsEvent::VaultChanged {
         vault_id: resp.vault_id.clone(),

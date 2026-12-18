@@ -1,0 +1,5 @@
+{
+  "code": "not_found",
+  "error": "no route for /v1/does-not-exist",
+  "request_id": "00000000000000000000000000000000"
+}

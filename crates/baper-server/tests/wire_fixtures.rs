@@ -56,6 +56,7 @@ fn scrub(mut v: Value) -> Value {
                     match k.as_str() {
                         "access_token" => *val = format!("bpa_{}", "0".repeat(64)).into(),
                         "refresh_token" => *val = format!("bpr_{}", "1".repeat(64)).into(),
+                        "request_id" => *val = "00000000000000000000000000000000".into(),
                         "secret" => *val = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP".into(),
                         "otpauth_url" => {
                             *val = format!(
@@ -178,7 +179,22 @@ async fn server_responses_match_wire_fixtures() {
         send(&app, Method::POST, &format!("/v1/vaults/{v}/uploads"), t, Some(json!({ "hash": ha, "size": a.len() })))
             .await;
     assert_eq!(st, StatusCode::CREATED, "{upload}");
+    let upload_id = upload["upload_id"].as_str().unwrap().to_string();
     out.push(("upload_create", upload));
+
+    // Offset mismatch error on resumable upload.
+    let mismatch_req = Request::builder()
+        .method(Method::PATCH)
+        .uri(format!("/v1/vaults/{v}/uploads/{upload_id}"))
+        .header(AUTHORIZATION, format!("Bearer {}", dev.access_token))
+        .header("upload-offset", "999")
+        .body(Body::from(b"x".to_vec()))
+        .unwrap();
+    let resp = app.clone().oneshot(mismatch_req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    let e: Value = serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(e["code"], "offset_mismatch", "{e}");
+    out.push(("error_offset_mismatch", e));
     for data in [&a, &b] {
         let req = Request::builder()
             .method(Method::PUT)
@@ -202,6 +218,35 @@ async fn server_responses_match_wire_fixtures() {
     .await;
     assert_eq!(st, StatusCode::OK, "{commit}");
     out.push(("commit_response", commit));
+
+    // Sync commit conflict error (stale base_rev) and excluded path error.
+    let (st, e) = send(
+        &app,
+        Method::POST,
+        &format!("/v1/vaults/{v}/commit"),
+        t,
+        Some(json!({ "ops": [
+            { "op": "put", "path": "notes/hello.md", "base_rev": 0, "hash": hb, "size": b.len(), "mtime_ms": 1_700_000_000_001i64 },
+        ] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{e}");
+    assert_eq!(e["code"], "conflict");
+    out.push(("error_conflict", e));
+
+    let (st, e) = send(
+        &app,
+        Method::POST,
+        &format!("/v1/vaults/{v}/commit"),
+        t,
+        Some(json!({ "ops": [
+            { "op": "put", "path": ".git/config", "base_rev": 0, "hash": hb, "size": b.len(), "mtime_ms": 1_700_000_000_001i64 },
+        ] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{e}");
+    assert_eq!(e["code"], "path_excluded");
+    out.push(("error_path_excluded", e));
     let (_, manifest) = send(&app, Method::GET, &format!("/v1/vaults/{v}/manifest"), t, None).await;
     out.push(("manifest", manifest));
     let (_, changes) = send(&app, Method::GET, &format!("/v1/vaults/{v}/changes?since=0"), t, None).await;
@@ -268,6 +313,94 @@ async fn server_responses_match_wire_fixtures() {
     }
     assert_eq!(locked["code"], "login_locked", "{locked}");
     out.push(("error_login_locked", locked));
+
+    // HTTP-layer and generic error bodies.
+    let (st, e) = send(&app, Method::POST, "/v1/vaults", t, Some(json!({ "name": "", "e2ee": false }))).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{e}");
+    assert_eq!(e["code"], "bad_request");
+    out.push(("error_bad_request", e));
+
+    let bad_json_req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/auth/login")
+        .header(CONTENT_TYPE, "application/json")
+        .body(Body::from("{not json"))
+        .unwrap();
+    let resp = app.clone().oneshot(bad_json_req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let e: Value = serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(e["code"], "invalid_body");
+    out.push(("error_invalid_body", e));
+
+    let wrong_ct_req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/auth/login")
+        .header(CONTENT_TYPE, "text/plain")
+        .body(Body::from("plain"))
+        .unwrap();
+    let resp = app.clone().oneshot(wrong_ct_req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    let e: Value = serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(e["code"], "unsupported_media_type");
+    out.push(("error_unsupported_media_type", e));
+
+    let (st, e) = send(&app, Method::GET, "/v1/does-not-exist", None, None).await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "{e}");
+    assert_eq!(e["code"], "not_found");
+    out.push(("error_not_found", e));
+
+    let (st, e) = send(&app, Method::DELETE, "/healthz", None, None).await;
+    assert_eq!(st, StatusCode::METHOD_NOT_ALLOWED, "{e}");
+    assert_eq!(e["code"], "method_not_allowed");
+    out.push(("error_method_not_allowed", e));
+
+    // Fine-grained client validation & idempotency error bodies.
+    let (st, e) =
+        send(&app, Method::POST, "/v1/auth/password-reset/request", None, Some(json!({ "email": "bad" }))).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{e}");
+    assert_eq!(e["code"], "invalid_email");
+    out.push(("error_invalid_email", e));
+
+    let (st, e) =
+        send(&app, Method::PATCH, &format!("/v1/auth/devices/{laptop}"), t, Some(json!({ "name": " " }))).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{e}");
+    assert_eq!(e["code"], "invalid_device_name");
+    out.push(("error_invalid_device_name", e));
+
+    let (st, e) = send(
+        &app,
+        Method::POST,
+        &format!("/v1/vaults/{v}/commit"),
+        t,
+        Some(json!({ "ops": [{ "op": "put", "path": "missing.md", "base_rev": 0, "hash": absent, "size": 14, "mtime_ms": 1 }] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{e}");
+    assert_eq!(e["code"], "blob_not_uploaded");
+    out.push(("error_blob_not_uploaded", e));
+
+    let idem_req1 = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/vaults")
+        .header(AUTHORIZATION, format!("Bearer {}", dev.access_token))
+        .header(CONTENT_TYPE, "application/json")
+        .header("idempotency-key", "wire-fixture-key")
+        .body(Body::from(json!({ "name": "IdemA", "e2ee": false }).to_string()))
+        .unwrap();
+    assert_eq!(app.clone().oneshot(idem_req1).await.unwrap().status(), StatusCode::CREATED);
+    let idem_req2 = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/vaults")
+        .header(AUTHORIZATION, format!("Bearer {}", dev.access_token))
+        .header(CONTENT_TYPE, "application/json")
+        .header("idempotency-key", "wire-fixture-key")
+        .body(Body::from(json!({ "name": "IdemB", "e2ee": false }).to_string()))
+        .unwrap();
+    let resp = app.clone().oneshot(idem_req2).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    let e: Value = serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(e["code"], "idempotency_conflict");
+    out.push(("error_idempotency_conflict", e));
 
     let (_, events) = send(&app, Method::GET, "/v1/auth/security-events", t, None).await;
     out.push(("security_events", events));

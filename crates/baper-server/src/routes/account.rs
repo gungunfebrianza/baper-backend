@@ -3,7 +3,7 @@
 
 use crate::auth::{hash_password, verify_password, AuthContext};
 use crate::db::now_ms;
-use crate::error::{AppError, AppResult};
+use crate::error::{AppError, AppResult, ErrorCode};
 use crate::rate_limit::{rate_limited_error, ClientIp};
 use crate::routes::auth::{credential_failure, guard_check, guard_record};
 use crate::security::{self, kind, EventCtx};
@@ -50,8 +50,9 @@ pub async fn totp_setup(State(state): State<AppState>, auth: AuthContext) -> App
                 params![secret_db, uid],
             )?;
             if n == 0 {
-                return Err(AppError::SimpleConflict(
-                    "two-factor authentication is already enabled; disable it first".into(),
+                return Err(AppError::new(
+                    ErrorCode::TotpAlreadyEnabled,
+                    "two-factor authentication is already enabled; disable it first",
                 ));
             }
             Ok(())
@@ -80,10 +81,13 @@ pub async fn totp_enable(
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
             if enabled {
-                return Err(AppError::SimpleConflict("two-factor authentication is already enabled".into()));
+                return Err(AppError::new(
+                    ErrorCode::TotpAlreadyEnabled,
+                    "two-factor authentication is already enabled",
+                ));
             }
             let Some(pending) = pending else {
-                return Err(AppError::BadRequest("start with POST /v1/auth/2fa/setup".into()));
+                return Err(AppError::bad_request("start with POST /v1/auth/2fa/setup"));
             };
             let now = u64::try_from(crate::db::now_secs()).unwrap_or(0);
             let Some(step) = totp::verify(&pending, &req.code, now, None) else {
@@ -119,29 +123,28 @@ pub async fn totp_disable(
     guard_check(&state, &email, &ip)?;
     let db = state.db.clone();
     let uid = auth.user_id.clone();
-    let res = tokio::task::spawn_blocking(move || -> AppResult<()> {
-        let (pw_hash, secret): (String, Option<String>) = db.with_conn(|conn| {
-            Ok(conn.query_row("SELECT password_hash, totp_secret FROM users WHERE id = ?1", [&uid], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })?)
-        })?;
-        if !verify_password(&req.password, &pw_hash) {
-            return Err(AppError::Unauthorized("password is incorrect".into()));
-        }
-        let Some(secret) = secret else {
-            return Err(AppError::BadRequest("two-factor authentication is not enabled".into()));
-        };
-        db.with_conn(|conn| {
-            let tx = conn.transaction()?;
-            security::verify_second_factor(&tx, &uid, &secret, &req.code)?;
-            security::disable_totp_sync(&tx, &uid)?;
-            tx.commit()?;
-            Ok(())
+    let res = state
+        .run_argon2(move || -> AppResult<()> {
+            let (pw_hash, secret): (String, Option<String>) = db.with_conn(|conn| {
+                Ok(conn.query_row("SELECT password_hash, totp_secret FROM users WHERE id = ?1", [&uid], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })?)
+            })?;
+            if !verify_password(&req.password, &pw_hash) {
+                return Err(AppError::unauthorized("password is incorrect"));
+            }
+            let Some(secret) = secret else {
+                return Err(AppError::new(ErrorCode::TotpNotEnabled, "two-factor authentication is not enabled"));
+            };
+            db.with_conn(|conn| {
+                let tx = conn.transaction()?;
+                security::verify_second_factor(&tx, &uid, &secret, &req.code)?;
+                security::disable_totp_sync(&tx, &uid)?;
+                tx.commit()?;
+                Ok(())
+            })
         })
-    })
-    .await
-    .map_err(AppError::internal)
-    .and_then(|r| r);
+        .await;
     guard_record(&state, &email, &ip, &ctx, &res, credential_failure).await;
     res?;
     security::record_event(&state, &auth.user_id, kind::TOTP_DISABLED, ctx).await;
@@ -151,7 +154,7 @@ pub async fn totp_disable(
 fn normalize_email(raw: &str) -> AppResult<String> {
     let email = raw.trim().to_lowercase();
     if email.is_empty() || !email.contains('@') || email.len() > 320 {
-        return Err(AppError::BadRequest("valid email address is required".into()));
+        return Err(AppError::new(ErrorCode::InvalidEmail, "valid email address is required"));
     }
     Ok(email)
 }
@@ -214,19 +217,17 @@ pub async fn password_reset_confirm(
     let ctx = EventCtx::from_request(&headers, &ip);
     guard_check(&state, &email, &ip)?;
     if req.token.trim().is_empty() {
-        return Err(AppError::BadRequest("reset token is required".into()));
+        return Err(AppError::bad_request("reset token is required"));
     }
     let db = state.db.clone();
     let email_c = email.clone();
-    let res = tokio::task::spawn_blocking(move || -> AppResult<security::ResetDone> {
-        let new_hash = hash_password(&req.new_password)?;
-        db.with_conn(|conn| security::confirm_reset_sync(conn, &email_c, &req.token, &new_hash))
-    })
-    .await
-    .map_err(AppError::internal)
-    .and_then(|r| r);
-    guard_record(&state, &email, &ip, &ctx, &res, |e| matches!(e, AppError::Unauthorized(_)).then_some("reset_token"))
+    let res = state
+        .run_argon2(move || -> AppResult<security::ResetDone> {
+            let new_hash = hash_password(&req.new_password)?;
+            db.with_conn(|conn| security::confirm_reset_sync(conn, &email_c, &req.token, &new_hash))
+        })
         .await;
+    guard_record(&state, &email, &ip, &ctx, &res, |e| e.is(ErrorCode::Unauthorized).then_some("reset_token")).await;
     let done = res?;
     tracing::info!(revoked_devices = done.revoked_devices, "password reset completed");
     security::record_event(&state, &done.user_id, kind::PASSWORD_RESET, ctx).await;

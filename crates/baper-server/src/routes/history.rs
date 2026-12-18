@@ -1,6 +1,6 @@
 use crate::auth::{vault_member_user_ids, verify_vault_role, AuthContext};
 use crate::db::now_ms;
-use crate::error::{AppError, AppResult};
+use crate::error::{AppError, AppResult, ResultExt};
 use crate::routes::blobs::blob_available;
 use crate::routes::sync::{normalize_path_for, vault_is_e2ee};
 use crate::state::AppState;
@@ -66,7 +66,8 @@ pub async fn list_history(
             };
             Ok(HistoryResponse { vault_id, path: path_norm, revisions })
         })
-        .await?;
+        .await
+        .context("list_history: load revisions")?;
 
     Ok(Json(resp))
 }
@@ -119,7 +120,8 @@ pub async fn list_trash(
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(rows)
         })
-        .await?;
+        .await
+        .context("list_trash: load deleted files")?;
     Ok(Json(items))
 }
 
@@ -155,7 +157,7 @@ pub async fn restore_revision(
                 .optional()?;
 
             let Some((mut hash, mut size, was_deleted, mut meta)) = target else {
-                return Err(AppError::NotFound(format!("revision {} of {} not found", req.rev, path)));
+                return Err(AppError::not_found(format!("revision {} of {} not found", req.rev, path)));
             };
             if was_deleted || hash.is_empty() {
                 // Restoring a tombstone means "undelete": bring back the newest live
@@ -170,7 +172,7 @@ pub async fn restore_revision(
                     )
                     .optional()?;
                 let Some((h, s, m)) = before else {
-                    return Err(AppError::BadRequest(format!(
+                    return Err(AppError::bad_request(format!(
                         "revision {} of {path} is a deletion with no earlier content to restore",
                         req.rev
                     )));
@@ -180,7 +182,7 @@ pub async fn restore_revision(
                 meta = m;
             }
             if !blob_available(&tx, &blobs_store, &vault_id, &hash)? {
-                return Err(AppError::NotFound(format!("blob {hash} for revision {} was already pruned", req.rev)));
+                return Err(AppError::not_found(format!("blob {hash} for revision {} was already pruned", req.rev)));
             }
 
             let cur_rev: i64 = crate::routes::sync::fetch_file_or_purged(&tx, &vault_id, &path)?.map_or(0, |c| c.rev);
@@ -219,6 +221,10 @@ pub async fn restore_revision(
                 params![&vault_id, &path, next_rev, &hash, size, now, &auth.device_id, &meta],
             )?;
             tx.execute(
+                "UPDATE vault_blobs SET committed = 1 WHERE vault_id = ?1 AND hash = ?2 AND committed = 0",
+                params![&vault_id, &hash],
+            )?;
+            tx.execute(
                 "UPDATE vaults SET latest_seq = ?1, updated_at = ?2 WHERE id = ?3",
                 params![next_seq, now, &vault_id],
             )?;
@@ -227,7 +233,8 @@ pub async fn restore_revision(
 
             Ok((CommittedFile { path, rev: next_rev, seq: next_seq, deleted: false }, members))
         })
-        .await?;
+        .await
+        .context("restore_revision: apply restore")?;
 
     let ev = WsEvent::VaultChanged { vault_id: v_id_ws, seq: committed.seq, origin_device_id: Some(device_id_ws) };
     for uid in members {

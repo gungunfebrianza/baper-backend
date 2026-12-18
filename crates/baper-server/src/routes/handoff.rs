@@ -25,13 +25,17 @@ pub async fn get_handoff(
                     params![&vault_id, &auth.user_id],
                     |r| {
                         let basket_json: String = r.get(4)?;
+                        let basket_paths = serde_json::from_str(&basket_json).unwrap_or_else(|e| {
+                            tracing::warn!(%vault_id, error = %e, "corrupt basket_json in handoff_state; falling back to empty");
+                            Vec::new()
+                        });
                         Ok(HandoffState {
                             vault_id: vault_id.clone(),
                             doc_path: r.get(0)?,
                             line: r.get(1)?,
                             col: r.get(2)?,
                             scroll_top: r.get(3)?,
-                            basket_paths: serde_json::from_str(&basket_json).unwrap_or_default(),
+                            basket_paths,
                             device_id: r.get(5)?,
                             device_name: r.get(6)?,
                             updated_at: r.get(7)?,

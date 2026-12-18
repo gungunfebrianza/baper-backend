@@ -10,7 +10,11 @@
 # Exit status: 0 all fine, 1 problems found, 2 usage error.
 #
 # Settings (environment or --env-file, all optional):
-#   BAPER_MONITOR_HEALTH_URL     http://127.0.0.1:4100/healthz
+#   BAPER_MONITOR_HEALTH_URL     http://127.0.0.1:4100/readyz
+#   BAPER_MONITOR_METRICS_URL    http://127.0.0.1:4100/metrics (empty = skip error-rate check)
+#   BAPER_MONITOR_METRICS_TOKEN  Bearer token for /metrics (optional if loopback-allowed)
+#   BAPER_MONITOR_INTERNAL_MAX   5 (max new internal errors between checks before alerting)
+#   BAPER_MONITOR_DB_BUSY_MAX    20 (max new 503 db_busy errors between checks before alerting)
 #   BAPER_MONITOR_DOMAIN         host name for the certificate check (skipped when empty)
 #   BAPER_MONITOR_CERT_DAYS      21
 #   BAPER_MONITOR_DISK_PATHS     "/ /var/lib/docker /opt/baper/backups"
@@ -39,7 +43,11 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-HEALTH_URL="${BAPER_MONITOR_HEALTH_URL:-http://127.0.0.1:4100/healthz}"
+HEALTH_URL="${BAPER_MONITOR_HEALTH_URL:-http://127.0.0.1:4100/readyz}"
+METRICS_URL="${BAPER_MONITOR_METRICS_URL:-}"
+METRICS_TOKEN="${BAPER_MONITOR_METRICS_TOKEN:-}"
+INTERNAL_MAX="${BAPER_MONITOR_INTERNAL_MAX:-5}"
+DB_BUSY_MAX="${BAPER_MONITOR_DB_BUSY_MAX:-20}"
 DOMAIN="${BAPER_MONITOR_DOMAIN:-}"
 CERT_DAYS="${BAPER_MONITOR_CERT_DAYS:-21}"
 DISK_PATHS="${BAPER_MONITOR_DISK_PATHS:-/ /var/lib/docker /opt/baper/backups}"
@@ -66,6 +74,46 @@ if body="$(curl -fsS -m 10 "$HEALTH_URL" 2>&1)"; then
     fi
 else
     problem "healthz unreachable ($HEALTH_URL): $(printf '%s' "$body" | head -c 200)"
+fi
+
+# --- /metrics (optional: internal errors, panics, DB/GC/scrub health) ---------
+if [ -n "$METRICS_URL" ]; then
+    auth_args=()
+    [ -n "$METRICS_TOKEN" ] && auth_args=(-H "Authorization: Bearer $METRICS_TOKEN")
+    if mbody="$(curl -fsS -m 10 "${auth_args[@]}" "$METRICS_URL" 2>&1)"; then
+        metric_val() { printf '%s\n' "$mbody" | awk -v k="$1" '$1 == k { print $2; exit }'; }
+        cur_int="$(metric_val baper_http_internal_errors_total)"; cur_int="${cur_int:-0}"
+        cur_pan="$(metric_val baper_http_panics_total)"; cur_pan="${cur_pan:-0}"
+        cur_busy="$(metric_val baper_db_busy_total)"; cur_busy="${cur_busy:-0}"
+        cur_qfail="$(metric_val baper_blob_scrub_quarantine_failed_total)"; cur_qfail="${cur_qfail:-0}"
+        db_poison="$(metric_val baper_db_lock_poisoned)"; db_poison="${db_poison:-0}"
+        gc_status="$(metric_val baper_gc_last_status)"
+        mstate="${STATE}.metrics"
+        prev_int=0; prev_pan=0; prev_busy=0; prev_qfail=0
+        if [ -f "$mstate" ]; then
+            read -r prev_int prev_pan prev_busy prev_qfail <"$mstate" || true
+        fi
+        prev_busy="${prev_busy:-0}"; prev_qfail="${prev_qfail:-0}"
+        # Counter reset (process restart) starts a new baseline from 0.
+        d_int=$(( cur_int >= prev_int ? cur_int - prev_int : cur_int ))
+        d_pan=$(( cur_pan >= prev_pan ? cur_pan - prev_pan : cur_pan ))
+        d_busy=$(( cur_busy >= prev_busy ? cur_busy - prev_busy : cur_busy ))
+        d_qfail=$(( cur_qfail >= prev_qfail ? cur_qfail - prev_qfail : cur_qfail ))
+        [ "$DRY_RUN" = 1 ] || printf '%s %s %s %s\n' "$cur_int" "$cur_pan" "$cur_busy" "$cur_qfail" >"$mstate"
+        [ "$db_poison" = "1" ] && problem "SQLite connection lock is poisoned (restart required)"
+        [ "$gc_status" = "0" ] && problem "last scheduled GC run failed or left undeleted blob files"
+        [ "$d_qfail" -gt 0 ] && problem "scrubber failed to quarantine $d_qfail corrupt blob(s)"
+        [ "$d_busy" -gt "$DB_BUSY_MAX" ] && problem "server recorded $d_busy SQLite db_busy error(s) since last check (limit $DB_BUSY_MAX)"
+        if [ "$d_pan" -gt 0 ]; then
+            problem "server recorded $d_pan handler panic(s) since last check (total $cur_pan)"
+        elif [ "$d_int" -gt "$INTERNAL_MAX" ]; then
+            problem "server recorded $d_int internal error(s) since last check (limit $INTERNAL_MAX, total $cur_int)"
+        else
+            info "metrics: +${d_int} internal, +${d_pan} panic, +${d_busy} db_busy, poison=${db_poison}"
+        fi
+    else
+        problem "metrics unreachable ($METRICS_URL): $(printf '%s' "$mbody" | head -c 200)"
+    fi
 fi
 
 # --- certificate --------------------------------------------------------------

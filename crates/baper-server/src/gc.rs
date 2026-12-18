@@ -1,6 +1,6 @@
 use crate::blobs::BlobStore;
 use crate::db::{now_ms, Db};
-use crate::error::AppResult;
+use crate::error::{AppResult, LogErr};
 use crate::routes::uploads::UPLOAD_IDLE_MS;
 use serde::Serialize;
 use std::collections::HashSet;
@@ -25,6 +25,13 @@ pub struct GcReport {
     pub recounted_vaults: usize,
     /// Chunk recipes (`blob_chunks`) dropped because their vault no longer sees the blob.
     pub pruned_recipes: usize,
+    /// Blob files that could not be removed from disk (their DB rows were kept for retry).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub delete_failures: usize,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 /// Orphan blobs deleted per writer-lock acquisition (keeps commit latency flat).
@@ -208,14 +215,15 @@ pub fn run_gc(db: &Db, blobs: &BlobStore, retention_days: u64, dry_run: bool) ->
             report.pruned_blobs += page.len();
             report.freed_bytes += page.iter().map(|(_, s)| s).sum::<i64>();
         } else {
-            let (n, freed) = db.with_conn(|conn| {
+            let (n, freed, failed) = db.with_conn(|conn| {
                 // IMMEDIATE holds SQLite's write lock from the re-check to the commit; the
                 // files are removed *before* committing. Uploads and commits check the file
                 // under the same lock, so neither this process (writer mutex) nor a server
                 // running beside a CLI `gc` (SQLite lock) can start using a doomed blob.
                 let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-                let mut gone = Vec::with_capacity(page.len());
+                let mut gone = 0usize;
                 let mut freed = 0i64;
+                let mut failed = 0usize;
                 for (hash, stored_size) in &page {
                     // Re-check under the writer: an upload or commit may have claimed it.
                     let still: bool = tx.query_row(
@@ -226,21 +234,26 @@ pub fn run_gc(db: &Db, blobs: &BlobStore, retention_days: u64, dry_run: bool) ->
                     if !still {
                         continue;
                     }
+                    // Delete the file first: if removal fails, keep the DB row so the next
+                    // GC run retries instead of leaving an unreachable file on disk.
+                    if let Err(e) = blobs.delete(hash) {
+                        tracing::error!(%hash, error = %e, "gc failed to delete blob file; keeping row for retry");
+                        failed += 1;
+                        continue;
+                    }
                     tx.execute("DELETE FROM blobs WHERE hash = ?1", [hash])?;
                     tx.execute("DELETE FROM vault_blobs WHERE hash = ?1", [hash])?;
-                    gone.push(hash.clone());
+                    gone += 1;
                     freed += stored_size;
-                }
-                for h in &gone {
-                    let _ = blobs.delete(h);
                 }
                 // If this commit failed the rows would survive without files: harmless, as
                 // nothing references them and `blobs/missing` reports them for re-upload.
                 tx.commit()?;
-                Ok((gone.len(), freed))
+                Ok((gone, freed, failed))
             })?;
             report.pruned_blobs += n;
             report.freed_bytes += freed;
+            report.delete_failures += failed;
         }
         if !full_page {
             break;
@@ -335,11 +348,23 @@ pub fn run_gc(db: &Db, blobs: &BlobStore, retention_days: u64, dry_run: bool) ->
                 pruned_uploads += 1;
             }
             if (is_stale || unknown) && !dry_run {
-                let _ = std::fs::remove_file(entry.path());
+                if let Err(e) = std::fs::remove_file(entry.path()) {
+                    if e.kind() != std::io::ErrorKind::NotFound {
+                        tracing::warn!(path = %entry.path().display(), error = %e, "gc failed to remove stale upload file");
+                    }
+                }
             }
         }
     }
     report.pruned_uploads = pruned_uploads;
+    if !dry_run {
+        db.with_conn(|c| {
+            crate::idempotency::prune_expired(c, now)?;
+            c.execute_batch("PRAGMA wal_checkpoint(PASSIVE); PRAGMA optimize;")?;
+            Ok(())
+        })
+        .log_warn("gc failed post-run idempotency prune / WAL checkpoint");
+    }
     let (tmp_n, tmp_bytes) = blobs.sweep_tmp(TMP_GRACE, dry_run);
     report.pruned_tmp_files = tmp_n;
     report.freed_tmp_bytes = tmp_bytes;

@@ -34,7 +34,7 @@ ENV MALLOC_ARENA_MAX=2
 EXPOSE 8787
 # Port from BAPER_BIND, so a deployment that binds e.g. 0.0.0.0:4100 is not reported unhealthy.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-  CMD curl -fsS "http://127.0.0.1:${BAPER_BIND##*:}/healthz" || exit 1
+  CMD curl -fsS "http://127.0.0.1:${BAPER_BIND##*:}/readyz" || exit 1
 
 ENTRYPOINT ["/usr/local/bin/baper-backend"]
 CMD ["serve"]

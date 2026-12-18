@@ -1,4 +1,6 @@
-use crate::error::AppError;
+use crate::error::{AppError, ErrorCode};
+use crate::metrics::ip_in_cidr;
+use crate::state::AppState;
 use axum::body::Body;
 use axum::extract::{ConnectInfo, FromRequestParts, State};
 use axum::http::header::AUTHORIZATION;
@@ -8,7 +10,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use std::collections::HashMap;
 use std::convert::Infallible;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -38,14 +40,20 @@ pub struct RateLimiter {
     rate_per_sec: f64,
     burst: f64,
     buckets: Arc<Mutex<Buckets>>,
+    trusted_proxies: Arc<Vec<(IpAddr, u8)>>,
 }
 
 impl RateLimiter {
     pub fn new(rate_per_sec: f64, burst: f64) -> Self {
+        Self::with_trusted_proxies(rate_per_sec, burst, Arc::new(Vec::new()))
+    }
+
+    pub fn with_trusted_proxies(rate_per_sec: f64, burst: f64, trusted_proxies: Arc<Vec<(IpAddr, u8)>>) -> Self {
         Self {
             rate_per_sec: rate_per_sec.max(0.1),
             burst: burst.max(1.0),
             buckets: Arc::new(Mutex::new(Buckets { map: HashMap::new(), next_prune_at: PRUNE_THRESHOLD })),
+            trusted_proxies,
         }
     }
 
@@ -83,39 +91,72 @@ impl RateLimiter {
     }
 }
 
-/// Best-effort client IP: first `X-Forwarded-For` entry (nginx overwrites it with
-/// `$remote_addr`), else the TCP peer address when the server was started with connect info.
+fn ip_is_trusted(ip: IpAddr, trusted: &[(IpAddr, u8)]) -> bool {
+    let ip = ip.to_canonical();
+    trusted.iter().any(|&(net, len)| ip_in_cidr(ip, net, len))
+}
+
+/// Extract client IP while preventing `X-Forwarded-For` spoofing:
+/// - If a TCP `peer` is present and NOT in `trusted_proxies`, ignore `X-Forwarded-For` and
+///   return the peer's own IP (a direct client cannot forge a forwarded header).
+/// - If `peer` is in `trusted_proxies` (or `None` in unit tests without `ConnectInfo`), walk
+///   `X-Forwarded-For` right-to-left and pick the rightmost hop NOT in `trusted_proxies`
+///   (defeating proxies like Caddy that append to a client-supplied header).
+pub fn client_ip_from_trusted(
+    headers: &HeaderMap,
+    peer: Option<SocketAddr>,
+    trusted: &[(IpAddr, u8)],
+) -> Option<String> {
+    if let Some(p) = peer {
+        if !ip_is_trusted(p.ip(), trusted) {
+            return Some(p.ip().to_canonical().to_string());
+        }
+    }
+    if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+        let hops: Vec<&str> = xff.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
+        for &hop in hops.iter().rev() {
+            if let Ok(ip) = hop.parse::<IpAddr>() {
+                if !ip_is_trusted(ip, trusted) {
+                    return Some(ip.to_canonical().to_string());
+                }
+            } else {
+                return Some(hop.chars().take(64).collect());
+            }
+        }
+        if let Some(&first) = hops.first() {
+            return Some(first.chars().take(64).collect());
+        }
+    }
+    peer.map(|p| p.ip().to_canonical().to_string())
+}
+
+/// Best-effort client IP using loopback/private proxies as trusted (for tests & helpers).
 pub fn client_ip_from(headers: &HeaderMap, peer: Option<SocketAddr>) -> Option<String> {
-    headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.split(',').next())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.chars().take(64).collect())
-        .or_else(|| peer.map(|p| p.ip().to_string()))
+    client_ip_from_trusted(headers, peer, &[])
 }
 
 /// Extractor for the client IP used as a rate-limit key (`"unknown"` if not determinable).
 #[derive(Debug, Clone)]
 pub struct ClientIp(pub String);
 
-impl<S: Send + Sync> FromRequestParts<S> for ClientIp {
+impl FromRequestParts<AppState> for ClientIp {
     type Rejection = Infallible;
 
-    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Self::Rejection> {
         let peer = parts.extensions.get::<ConnectInfo<SocketAddr>>().map(|c| c.0);
-        Ok(Self(client_ip_from(&parts.headers, peer).unwrap_or_else(|| "unknown".into())))
+        Ok(Self(
+            client_ip_from_trusted(&parts.headers, peer, &state.trusted_proxies).unwrap_or_else(|| "unknown".into()),
+        ))
     }
 }
 
 pub async fn rate_limit_middleware(State(limiter): State<RateLimiter>, req: Request<Body>, next: Next) -> Response {
-    if req.uri().path() == "/healthz" {
+    if matches!(req.uri().path(), "/healthz" | "/readyz") {
         return next.run(req).await;
     }
 
     let peer = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0);
-    let key = client_ip_from(req.headers(), peer)
+    let key = client_ip_from_trusted(req.headers(), peer, &limiter.trusted_proxies)
         .map(|ip| format!("ip:{ip}"))
         .or_else(|| {
             req.headers()
@@ -126,11 +167,7 @@ pub async fn rate_limit_middleware(State(limiter): State<RateLimiter>, req: Requ
         .unwrap_or_else(|| "global".to_string());
 
     if let Err(wait) = limiter.check(&key) {
-        return AppError::RateLimited {
-            message: "too many requests; retry shortly".into(),
-            retry_after_secs: ceil_secs(wait),
-        }
-        .into_response();
+        return AppError::rate_limited("too many requests; retry shortly", ceil_secs(wait)).into_response();
     }
     next.run(req).await
 }
@@ -409,17 +446,13 @@ enum KeyKind {
 /// `{"error", "code": "login_locked", "retry_after": secs}` + `Retry-After`.
 pub fn login_locked_error(wait: Duration) -> AppError {
     let secs = ceil_secs(wait);
-    AppError::Coded {
-        status: axum::http::StatusCode::TOO_MANY_REQUESTS,
-        code: "login_locked",
-        message: format!("too many failed sign-in attempts; try again in {secs} s"),
-        retry_after_secs: Some(secs),
-    }
+    AppError::new(ErrorCode::LoginLocked, format!("too many failed sign-in attempts; try again in {secs} s"))
+        .retry_after(secs)
 }
 
 /// 429 `rate_limited` with `Retry-After` for a limiter wait.
 pub fn rate_limited_error(message: &str, wait: Duration) -> AppError {
-    AppError::RateLimited { message: message.into(), retry_after_secs: ceil_secs(wait) }
+    AppError::rate_limited(message, ceil_secs(wait))
 }
 
 /// Limits for `POST /v1/auth/password-reset/request`: every request counts like a failure,

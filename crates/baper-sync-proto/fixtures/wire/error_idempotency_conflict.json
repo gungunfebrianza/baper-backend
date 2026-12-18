@@ -1,0 +1,5 @@
+{
+  "code": "idempotency_conflict",
+  "error": "Idempotency-Key was already used with a different request payload",
+  "request_id": "00000000000000000000000000000000"
+}

@@ -11,9 +11,10 @@
 
 use crate::auth::{verify_vault_role, AuthContext};
 use crate::db::now_ms;
-use crate::error::{AppError, AppResult};
-use crate::routes::blobs::{blob_available, record_blob};
-use crate::routes::coded::{ApiError, ApiResult, CodedError};
+use crate::error::{AppError, AppResult, ErrorCode, LogErr, ResultExt};
+use crate::idempotency;
+use crate::routes::blobs::{blob_available, check_pending_upload_quota, record_blob};
+use crate::routes::coded;
 use crate::state::AppState;
 use axum::body::Body;
 use axum::extract::{Path, State};
@@ -90,7 +91,7 @@ fn fetch_upload(conn: &Connection, vault_id: &str, upload_id: &str) -> AppResult
 /// Role check + the upload row (404 when unknown, expired, or of another vault).
 async fn load_upload(state: &AppState, auth: &AuthContext, vault_id: &str, upload_id: &str) -> AppResult<UploadRow> {
     if !valid_upload_id(upload_id) {
-        return Err(AppError::NotFound("upload not found".into()));
+        return Err(AppError::not_found("upload not found"));
     }
     let v_id = vault_id.to_string();
     let u_id = auth.user_id.clone();
@@ -102,23 +103,32 @@ async fn load_upload(state: &AppState, auth: &AuthContext, vault_id: &str, uploa
             fetch_upload(conn, &v_id, &up_id)
         })
         .await?;
-    let row = row.ok_or_else(|| AppError::NotFound("upload not found or expired".into()))?;
+    let row = row.ok_or_else(|| AppError::not_found("upload not found or expired"))?;
     if !upload_file(state, upload_id).is_file() {
-        return Err(AppError::NotFound("upload data not found or expired".into()));
+        return Err(AppError::not_found("upload data not found or expired"));
     }
     Ok(row)
 }
 
+async fn remove_upload_file(path: &std::path::Path) {
+    if let Err(e) = tokio::fs::remove_file(path).await {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            tracing::warn!(path = %path.display(), error = %e, "failed to remove upload temp file");
+        }
+    }
+}
+
 async fn discard_upload(state: &AppState, upload_id: &str) {
     let id = upload_id.to_string();
-    let _ = state
+    state
         .db
         .run(move |conn| {
             conn.execute("DELETE FROM uploads WHERE id = ?1", [&id])?;
             Ok(())
         })
-        .await;
-    let _ = tokio::fs::remove_file(upload_file(state, upload_id)).await;
+        .await
+        .log_warn("failed to delete discarded upload row");
+    remove_upload_file(&upload_file(state, upload_id)).await;
 }
 
 fn offset_response(status: StatusCode, offset: i64, size: i64) -> Response {
@@ -139,33 +149,68 @@ pub async fn create_upload(
     State(state): State<AppState>,
     auth: AuthContext,
     Path(vault_id): Path<String>,
+    headers: HeaderMap,
     Json(req): Json<CreateUploadRequest>,
 ) -> AppResult<Response> {
     let hash = req.hash.trim().to_lowercase();
     if !is_valid_sha256(&hash) {
-        return Err(AppError::BadRequest("invalid sha256 hash".into()));
+        return Err(AppError::bad_request("invalid sha256 hash"));
     }
     if req.size < 0 {
-        return Err(AppError::BadRequest("invalid upload size".into()));
+        return Err(AppError::bad_request("invalid upload size"));
     }
     let max = state.blobs.max_blob_bytes();
     if req.size as u64 > max {
-        return Err(AppError::PayloadTooLarge(format!("blob exceeds maximum size of {max} bytes")));
+        return Err(AppError::payload_too_large(format!("blob exceeds maximum size of {max} bytes")));
+    }
+
+    let idem_scope = format!("upload:{vault_id}");
+    let idem = idempotency::prepare(&headers, &req)?;
+    if let Some(check) = &idem {
+        if let Some(replayed) = idempotency::lookup(&state.db, &auth.user_id, &idem_scope, check).await? {
+            return Ok(replayed);
+        }
     }
 
     let upload_id = uuid::Uuid::new_v4().simple().to_string();
+    let path = upload_file(&state, &upload_id);
+    // Create the `.part` file *before* committing the DB/idempotency row so a concurrent
+    // idempotency replay never hands out an `upload_id` whose file does not exist yet.
+    tokio::fs::File::create(&path).await.context("create_upload: create partial file")?;
+
     let now = now_ms();
     let blobs_store = state.blobs.clone();
     let size = req.size;
+    let pending_limit = state.config.max_pending_blob_bytes;
     let (id, u_id, v_id) = (upload_id.clone(), auth.user_id.clone(), vault_id.clone());
-    let (created, evicted) = state
+    let idem_c = idem.clone();
+    let scope_c = idem_scope.clone();
+
+    enum UploadCreateOutcome {
+        Replayed(Response),
+        Deduplicated(CreateUploadResponse),
+        Created { evicted: Vec<String>, body: CreateUploadResponse },
+    }
+
+    let db_res = state
         .db
-        .run(move |conn| {
-            verify_vault_role(conn, &v_id, &u_id, VaultRole::Editor)?;
-            if blob_available(conn, &blobs_store, &v_id, &hash)? {
-                return Ok((false, Vec::new()));
+        .run(move |conn| -> AppResult<UploadCreateOutcome> {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            if let Some(check) = &idem_c {
+                if let Some(replayed) = idempotency::lookup_in_tx(&tx, &u_id, &scope_c, check, now)? {
+                    return Ok(UploadCreateOutcome::Replayed(replayed));
+                }
             }
-            let tx = conn.transaction()?;
+            verify_vault_role(&tx, &v_id, &u_id, VaultRole::Editor)?;
+            if blob_available(&tx, &blobs_store, &v_id, &hash)? {
+                let body = CreateUploadResponse { upload_id: None, offset: size, complete: true };
+                if let Some(check) = &idem_c {
+                    idempotency::save_in_tx(&tx, &u_id, &scope_c, check, StatusCode::OK, &body, now)?;
+                }
+                tx.commit()?;
+                return Ok(UploadCreateOutcome::Deduplicated(body));
+            }
+            check_pending_upload_quota(&tx, &v_id, size, pending_limit)?;
             // Bound the partial files one user can leave around.
             let evicted: Vec<String> = {
                 let mut s = tx
@@ -183,26 +228,40 @@ pub async fn create_upload(
                  VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?6)",
                 params![&id, &v_id, &u_id, &hash, size, now],
             )?;
+            let body = CreateUploadResponse { upload_id: Some(id.clone()), offset: 0, complete: false };
+            if let Some(check) = &idem_c {
+                idempotency::save_in_tx(&tx, &u_id, &scope_c, check, StatusCode::CREATED, &body, now)?;
+            }
             tx.commit()?;
-            Ok((true, evicted))
+            Ok(UploadCreateOutcome::Created { evicted, body })
         })
-        .await?;
+        .await
+        .context("create_upload: register upload");
 
-    for old in evicted {
-        let _ = tokio::fs::remove_file(upload_file(&state, &old)).await;
-    }
-    if !created {
-        return Ok((StatusCode::OK, Json(CreateUploadResponse { upload_id: None, offset: req.size, complete: true }))
-            .into_response());
-    }
+    let outcome = match db_res {
+        Ok(o) => o,
+        Err(e) => {
+            remove_upload_file(&path).await;
+            return Err(e);
+        }
+    };
 
-    let path = upload_file(&state, &upload_id);
-    if let Err(e) = tokio::fs::File::create(&path).await {
-        discard_upload(&state, &upload_id).await;
-        return Err(e.into());
+    match outcome {
+        UploadCreateOutcome::Replayed(replayed) => {
+            remove_upload_file(&path).await;
+            Ok(replayed)
+        }
+        UploadCreateOutcome::Deduplicated(body) => {
+            remove_upload_file(&path).await;
+            Ok((StatusCode::OK, Json(body)).into_response())
+        }
+        UploadCreateOutcome::Created { evicted, body } => {
+            for old in evicted {
+                remove_upload_file(&upload_file(&state, &old)).await;
+            }
+            Ok((StatusCode::CREATED, Json(body)).into_response())
+        }
     }
-    Ok((StatusCode::CREATED, Json(CreateUploadResponse { upload_id: Some(upload_id), offset: 0, complete: false }))
-        .into_response())
 }
 
 /// `HEAD /v1/vaults/{id}/uploads/{upload_id}` — current offset in `Upload-Offset`.
@@ -222,56 +281,54 @@ pub async fn patch_upload(
     Path((vault_id, upload_id)): Path<(String, String)>,
     headers: HeaderMap,
     body: Body,
-) -> ApiResult<Json<UploadOffsetResponse>> {
+) -> AppResult<Json<UploadOffsetResponse>> {
     let claimed: i64 = headers
         .get(UPLOAD_OFFSET)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.trim().parse().ok())
         .filter(|n: &i64| *n >= 0)
-        .ok_or_else(|| AppError::BadRequest("missing or invalid Upload-Offset header".into()))?;
+        .ok_or_else(|| AppError::bad_request("missing or invalid Upload-Offset header"))?;
 
     let row = load_upload(&state, &auth, &vault_id, &upload_id).await?;
     let Some(_guard) = UploadGuard::claim(&upload_id) else {
-        return Err(CodedError::offset_mismatch(row.received).with("busy", true).into());
+        return Err(coded::offset_mismatch(row.received).with("busy", true));
     };
     // Re-read under the claim: another request may have just advanced the offset.
     let row = load_upload(&state, &auth, &vault_id, &upload_id).await?;
     if claimed != row.received {
-        return Err(CodedError::offset_mismatch(row.received).into());
+        return Err(coded::offset_mismatch(row.received));
     }
 
     let path = upload_file(&state, &upload_id);
-    let mut file = tokio::fs::OpenOptions::new().write(true).open(&path).await?;
+    let mut file = tokio::fs::OpenOptions::new().write(true).create(row.received == 0).open(&path).await?;
     // Drop any bytes past the recorded offset (an earlier request died mid-write).
     file.set_len(row.received as u64).await?;
     file.seek(std::io::SeekFrom::Start(row.received as u64)).await?;
 
     let remaining = (row.size - row.received).max(0) as u64;
     let mut written: u64 = 0;
-    let mut failure: Option<ApiError> = None;
+    let mut failure: Option<AppError> = None;
     let mut stream = body.into_data_stream();
     while let Some(item) = stream.next().await {
         let chunk = match item {
             Ok(c) => c,
             Err(e) => {
-                failure = Some(AppError::BadRequest(format!("upload stream interrupted: {e}")).into());
+                failure = Some(AppError::bad_request(format!("upload stream interrupted: {e}")));
                 break;
             }
         };
         let next = written + chunk.len() as u64;
         if next > remaining {
-            failure = Some(
-                AppError::PayloadTooLarge(format!("upload exceeds its declared size of {} bytes", row.size)).into(),
-            );
+            failure =
+                Some(AppError::payload_too_large(format!("upload exceeds its declared size of {} bytes", row.size)));
             break;
         }
         if next > MAX_PATCH_BYTES {
-            failure =
-                Some(AppError::PayloadTooLarge(format!("one PATCH may carry at most {MAX_PATCH_BYTES} bytes")).into());
+            failure = Some(AppError::payload_too_large(format!("one PATCH may carry at most {MAX_PATCH_BYTES} bytes")));
             break;
         }
         if let Err(e) = file.write_all(&chunk).await {
-            failure = Some(AppError::from(e).into());
+            failure = Some(AppError::from(e));
             break;
         }
         written = next;
@@ -310,29 +367,29 @@ pub async fn complete_upload(
     State(state): State<AppState>,
     auth: AuthContext,
     Path((vault_id, upload_id)): Path<(String, String)>,
-) -> ApiResult<Json<CompleteUploadResponse>> {
+) -> AppResult<Json<CompleteUploadResponse>> {
     let row = load_upload(&state, &auth, &vault_id, &upload_id).await?;
     let Some(_guard) = UploadGuard::claim(&upload_id) else {
-        return Err(CodedError::offset_mismatch(row.received).with("busy", true).into());
+        return Err(coded::offset_mismatch(row.received).with("busy", true));
     };
     let row = load_upload(&state, &auth, &vault_id, &upload_id).await?;
     if row.received != row.size {
         // Incomplete: keep the upload so the client can resume from the reported offset.
-        return Err(CodedError::offset_mismatch(row.received).with("size", row.size).into());
+        return Err(coded::offset_mismatch(row.received).with("size", row.size));
     }
 
     let path = upload_file(&state, &upload_id);
     let stored = match state.blobs.put_file(&row.hash, &path).await {
         Ok(s) => s,
-        Err(e @ (AppError::BadRequest(_) | AppError::PayloadTooLarge(_))) => {
+        Err(e) if e.is(ErrorCode::BadRequest) || e.is(ErrorCode::PayloadTooLarge) => {
             discard_upload(&state, &upload_id).await;
-            return Err(e.into());
+            return Err(e);
         }
-        Err(e) => return Err(e.into()),
+        Err(e) => return Err(e),
     };
     if stored.raw_size != row.size {
         discard_upload(&state, &upload_id).await;
-        return Err(AppError::BadRequest("upload size does not match the declared size".into()).into());
+        return Err(AppError::bad_request("upload size does not match the declared size"));
     }
 
     let now = now_ms();
@@ -349,7 +406,7 @@ pub async fn complete_upload(
             Ok(())
         })
         .await?;
-    let _ = tokio::fs::remove_file(&path).await;
+    remove_upload_file(&path).await;
 
     Ok(Json(CompleteUploadResponse {
         hash: stored.hash,

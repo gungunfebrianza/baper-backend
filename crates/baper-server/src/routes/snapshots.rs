@@ -1,6 +1,6 @@
 use crate::auth::{verify_vault_role, AuthContext};
 use crate::db::now_ms;
-use crate::error::{AppError, AppResult};
+use crate::error::{AppError, AppResult, ErrorCode, ResultExt};
 use crate::routes::blobs::blob_available;
 use crate::state::AppState;
 use axum::extract::{Path, State};
@@ -12,7 +12,7 @@ fn validate_kind(kind: &str) -> AppResult<&'static str> {
     match kind {
         "index" => Ok("index"),
         "semantic" => Ok("semantic"),
-        _ => Err(AppError::BadRequest("snapshot kind must be 'index' or 'semantic'".into())),
+        _ => Err(AppError::bad_request("snapshot kind must be 'index' or 'semantic'")),
     }
 }
 
@@ -48,7 +48,8 @@ pub async fn get_snapshot(
                 .optional()?;
             Ok(row)
         })
-        .await?;
+        .await
+        .context("get_snapshot: load snapshot")?;
     Ok(Json(got))
 }
 
@@ -62,7 +63,7 @@ pub async fn put_snapshot(
     let kind = validate_kind(&kind)?;
     let blob_hash = req.blob_hash.trim().to_lowercase();
     if !is_valid_sha256(&blob_hash) {
-        return Err(AppError::BadRequest("invalid snapshot blob_hash".into()));
+        return Err(AppError::bad_request("invalid snapshot blob_hash"));
     }
     let now = now_ms();
     let blobs_store = state.blobs.clone();
@@ -73,13 +74,16 @@ pub async fn put_snapshot(
             verify_vault_role(conn, &vault_id, &auth.user_id, VaultRole::Editor)?;
             let e2ee: bool = conn.query_row("SELECT e2ee != 0 FROM vaults WHERE id = ?1", [&vault_id], |r| r.get(0))?;
             if e2ee {
-                return Err(AppError::BadRequest(
-                    "plaintext index/semantic snapshots are disabled on zero-knowledge E2EE vaults".into(),
+                return Err(AppError::bad_request(
+                    "plaintext index/semantic snapshots are disabled on zero-knowledge E2EE vaults",
                 ));
             }
             // The snapshot blob must be visible to this vault (uploaded to it), not merely stored.
             if !blob_available(conn, &blobs_store, &vault_id, &blob_hash)? {
-                return Err(AppError::BadRequest("snapshot blob must be uploaded before registering snapshot".into()));
+                return Err(AppError::new(
+                    ErrorCode::BlobNotUploaded,
+                    "snapshot blob must be uploaded before registering snapshot",
+                ));
             }
             conn.execute(
                 "INSERT INTO vault_snapshots (vault_id, kind, seq, model_id, blob_hash, size, updated_by, updated_at)
@@ -102,6 +106,10 @@ pub async fn put_snapshot(
                     now
                 ],
             )?;
+            conn.execute(
+                "UPDATE vault_blobs SET committed = 1 WHERE vault_id = ?1 AND hash = ?2 AND committed = 0",
+                params![&vault_id, &blob_hash],
+            )?;
             Ok(SnapshotInfo {
                 vault_id,
                 kind: kind.to_string(),
@@ -112,7 +120,8 @@ pub async fn put_snapshot(
                 updated_at: now,
             })
         })
-        .await?;
+        .await
+        .context("put_snapshot: save snapshot")?;
 
     Ok(Json(saved))
 }

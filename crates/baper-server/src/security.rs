@@ -5,11 +5,11 @@
 use crate::auth::hash_token;
 use crate::config::ServerConfig;
 use crate::db::{now_ms, now_secs};
-use crate::error::{AppError, AppResult};
+use crate::error::{AppError, AppResult, ErrorCode};
 use crate::state::AppState;
 use crate::totp;
 use axum::http::header::USER_AGENT;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::HeaderMap;
 use baper_sync_proto::{SecurityEvent, WsEvent};
 use rand::RngCore;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -186,11 +186,11 @@ fn notification_text(kind: &str, ctx: &EventCtx, now_ms: i64) -> (String, String
 // ---------------------------------------------------------------------------
 
 pub fn totp_required_error() -> AppError {
-    AppError::coded(StatusCode::UNAUTHORIZED, "totp_required", "two-factor authentication code required")
+    AppError::new(ErrorCode::TotpRequired, "two-factor authentication code required")
 }
 
 pub fn totp_invalid_error() -> AppError {
-    AppError::coded(StatusCode::UNAUTHORIZED, "totp_invalid", "invalid two-factor authentication code")
+    AppError::new(ErrorCode::TotpInvalid, "invalid two-factor authentication code")
 }
 
 /// Verify a TOTP code (±1 step, no replay) or consume an unused recovery code.
@@ -287,7 +287,7 @@ pub fn create_reset_token_for_email(conn: &Connection, email: &str) -> AppResult
     let email = email.trim().to_lowercase();
     let uid: Option<String> =
         conn.query_row("SELECT id FROM users WHERE email = ?1", [&email], |r| r.get(0)).optional()?;
-    let uid = uid.ok_or_else(|| AppError::NotFound(format!("user {email} not found")))?;
+    let uid = uid.ok_or_else(|| AppError::not_found(format!("user {email} not found")))?;
     create_reset_token_sync(conn, &uid)
 }
 
@@ -300,7 +300,7 @@ pub struct ResetDone {
 
 /// Consume `token` for `email`, set the new password hash and revoke every session.
 pub fn confirm_reset_sync(conn: &mut Connection, email: &str, token: &str, new_hash: &str) -> AppResult<ResetDone> {
-    let invalid = || AppError::Unauthorized("invalid or expired password reset token".into());
+    let invalid = || AppError::unauthorized("invalid or expired password reset token");
     let tx = conn.transaction()?;
     let row: Option<(String, String, i64, Option<i64>)> = tx
         .query_row(

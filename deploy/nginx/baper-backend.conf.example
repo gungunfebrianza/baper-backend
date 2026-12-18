@@ -3,6 +3,13 @@
 # sites-enabled, replace sync.example.com, get a certificate (certbot --nginx -d sync.example.com),
 # then `nginx -t && systemctl reload nginx`.
 
+# Propagate a client-supplied X-Request-Id or mint one with nginx's $request_id so proxy
+# errors (413/502/504) correlate with baper-backend logs.
+map $http_x_request_id $baper_request_id {
+    default $http_x_request_id;
+    ""      $request_id;
+}
+
 # WebSocket upgrade only when the client asks for it.
 map $http_upgrade $baper_connection_upgrade {
     default upgrade;
@@ -37,6 +44,8 @@ server {
     proxy_set_header Host              $host;
     proxy_set_header X-Forwarded-For   $remote_addr;
     proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Request-Id      $baper_request_id;
+    add_header       X-Request-Id      $baper_request_id always;
     proxy_http_version 1.1;
 
     # Live change notifications.

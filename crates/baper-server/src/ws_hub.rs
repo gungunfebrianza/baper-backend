@@ -88,6 +88,20 @@ impl WsHub {
         self.send(user_id, HubMessage::Disconnect { device_id: None, code, reason });
     }
 
+    /// Close every open WebSocket across all users (e.g. `1001 Going Away` on graceful shutdown)
+    /// so `axum::serve` drains promptly instead of waiting for `SIGKILL`.
+    pub fn disconnect_all(&self, code: u16, reason: &'static str) -> usize {
+        let senders: Vec<broadcast::Sender<HubMessage>> =
+            self.channels.lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect();
+        let mut notified = 0usize;
+        for tx in senders {
+            if let Ok(n) = tx.send(HubMessage::Disconnect { device_id: None, code, reason }) {
+                notified += n;
+            }
+        }
+        notified
+    }
+
     pub fn active_subscribers(&self, user_id: &str) -> usize {
         let map = self.channels.lock().unwrap_or_else(|e| e.into_inner());
         map.get(user_id).map_or(0, broadcast::Sender::receiver_count)
