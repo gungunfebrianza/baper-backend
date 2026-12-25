@@ -1,4 +1,4 @@
-use crate::auth::{verify_vault_role, AuthContext};
+use crate::auth::{verify_vault_role, ScopedAuth};
 use crate::db::now_ms;
 use crate::error::{AppError, AppResult, ErrorCode, ResultExt};
 use crate::routes::blobs::blob_available;
@@ -19,9 +19,10 @@ fn validate_kind(kind: &str) -> AppResult<&'static str> {
 /// `GET /v1/vaults/{id}/snapshots/{kind}` — fetch latest pre-built index or semantic embedding snapshot metadata.
 pub async fn get_snapshot(
     State(state): State<AppState>,
-    auth: AuthContext,
+    ScopedAuth(auth): ScopedAuth,
     Path((vault_id, kind)): Path<(String, String)>,
 ) -> AppResult<Json<Option<SnapshotInfo>>> {
+    auth.check_scope(&vault_id, VaultRole::Viewer, None)?;
     let kind = validate_kind(&kind)?;
     let got = state
         .db
@@ -58,7 +59,7 @@ pub async fn get_snapshot(
 /// E2EE vaults accept client-encrypted snapshots (`encrypted: true`) and reject plaintext ones.
 pub async fn put_snapshot(
     State(state): State<AppState>,
-    auth: AuthContext,
+    ScopedAuth(auth): ScopedAuth,
     Path((vault_id, kind)): Path<(String, String)>,
     Json(req): Json<PutSnapshotRequest>,
 ) -> AppResult<Json<SnapshotInfo>> {

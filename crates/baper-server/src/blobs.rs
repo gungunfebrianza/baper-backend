@@ -300,6 +300,13 @@ pub fn blob_file_is_raw(path: &Path) -> std::io::Result<bool> {
     Ok(read_up_to(&mut file, &mut magic)? == RAW_MAGIC.len() && &magic == RAW_MAGIC)
 }
 
+/// Whether the blob file at `path` is a `BVIR` virtual composed recipe file.
+pub fn blob_file_is_virtual(path: &Path) -> std::io::Result<bool> {
+    let mut file = std::fs::File::open(path)?;
+    let mut magic = [0u8; 4];
+    Ok(read_up_to(&mut file, &mut magic)? == VIRTUAL_MAGIC.len() && &magic == VIRTUAL_MAGIC)
+}
+
 /// SHA-256 (lowercase hex) and length of the original bytes stored in blob file `path`
 /// (zstd or `BRAW`), streamed. Used to verify backups and restored stores.
 pub fn hash_blob_file(path: &Path) -> std::io::Result<(String, u64)> {
@@ -817,13 +824,11 @@ impl BlobStore {
         }
     }
 
-    /// Rewrite blob `hash` from the `BRAW` raw format to a plain zstd stream (the only
-    /// format servers before protocol 2 read), for a rollback to such a binary. The content
-    /// is verified against `hash` while compressing and the file replaced atomically.
-    /// Returns the new stored size, or `None` when the blob was not raw (nothing written).
+    /// Rewrite blob `hash` from the `BRAW` raw or `BVIR` virtual format to a plain zstd stream
+    /// (the only format servers before protocol 2 read), for a rollback to such a binary.
     pub fn rewrite_raw_as_zstd(&self, hash: &str) -> AppResult<Option<u64>> {
         let path = self.blob_path(hash)?;
-        if !blob_file_is_raw(&path)? {
+        if !blob_file_is_raw(&path)? && !blob_file_is_virtual(&path)? {
             return Ok(None);
         }
         let tmp = self.root.join(".tmp").join(format!("{}.downgrade", uuid::Uuid::new_v4()));

@@ -8,7 +8,7 @@
 //! - [`not_found_fallback`]: unknown routes answer JSON 404.
 
 use crate::error::{AppError, ErrorCode};
-use axum::body::Body;
+use axum::body::{Body, HttpBody};
 use axum::extract::{MatchedPath, State};
 use axum::http::header::{ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, VARY};
 use axum::http::{HeaderValue, Method, Request, StatusCode, Uri};
@@ -120,8 +120,11 @@ pub async fn timeout_middleware(State(limit): State<Duration>, req: Request<Body
     }
 }
 
-/// Compress JSON API responses (>= 1 KiB) with zstd when the client sends `Accept-Encoding: zstd`.
+/// Compress JSON API responses (1 KiB..=16 MiB) with zstd when the client sends
+/// `Accept-Encoding: zstd`. Checks `size_hint()` up front so huge/unbounded streams are
+/// passed through untouched without ever truncating a response body.
 pub async fn zstd_response_middleware(req: Request<Body>, next: Next) -> Response {
+    const MAX_COMPRESS_BYTES: usize = 16 * 1024 * 1024;
     let accepts_zstd = req
         .headers()
         .get(ACCEPT_ENCODING)
@@ -132,9 +135,17 @@ pub async fn zstd_response_middleware(req: Request<Body>, next: Next) -> Respons
     if !accepts_zstd || is_head || resp.headers().contains_key(CONTENT_ENCODING) || !is_json(&resp) {
         return resp;
     }
+    // Only buffer responses whose exact/upper size is known and within our ceiling.
+    match resp.body().size_hint().upper() {
+        Some(len) if len >= 1024 && (len as usize) <= MAX_COMPRESS_BYTES => {}
+        _ => return resp,
+    }
     let (mut parts, body) = resp.into_parts();
-    let Ok(bytes) = axum::body::to_bytes(body, 16 * 1024 * 1024).await else {
-        return Response::from_parts(parts, Body::empty());
+    let bytes = match axum::body::to_bytes(body, MAX_COMPRESS_BYTES).await {
+        Ok(b) => b,
+        Err(e) => {
+            return AppError::internal_source("failed to buffer JSON response for compression", e).into_response();
+        }
     };
     if bytes.len() < 1024 {
         return Response::from_parts(parts, Body::from(bytes));

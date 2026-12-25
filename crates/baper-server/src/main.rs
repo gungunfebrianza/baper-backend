@@ -3,7 +3,7 @@ use baper_server::auth::{create_invite_sync, create_user_sync, flush_last_seen, 
 use baper_server::backup::{self, BackupOptions, DrillOptions};
 use baper_server::config::ServerConfig;
 use baper_server::db::now_ms;
-use baper_server::gc::run_gc;
+use baper_server::gc::run_gc_with_s3;
 use baper_server::security;
 use baper_server::state::AppState;
 use baper_server::ws_hub::WsHub;
@@ -415,6 +415,7 @@ async fn run(command: Command, cfg: ServerConfig) -> anyhow::Result<()> {
             if auto_gc_hours > 0 {
                 let db = state.db.clone();
                 let blobs = state.blobs.clone();
+                let s3_gc = state.s3.clone();
                 let webhook = alert_webhook.clone();
                 let mut rx = shutdown_rx.clone();
                 bg_tasks.push(tokio::spawn(async move {
@@ -427,7 +428,11 @@ async fn run(command: Command, cfg: ServerConfig) -> anyhow::Result<()> {
                         }
                         let db_c = db.clone();
                         let blobs_c = blobs.clone();
-                        match tokio::task::spawn_blocking(move || run_gc(&db_c, &blobs_c, retention_days, false)).await
+                        let s3_c = s3_gc.clone();
+                        match tokio::task::spawn_blocking(move || {
+                            run_gc_with_s3(&db_c, &blobs_c, s3_c.as_deref(), retention_days, false)
+                        })
+                        .await
                         {
                             Ok(Ok(rep)) => {
                                 metrics::record_gc_result(true, rep.delete_failures);
@@ -702,7 +707,8 @@ async fn run(command: Command, cfg: ServerConfig) -> anyhow::Result<()> {
         Command::Gc { retention_days, dry_run } => {
             let days = retention_days.unwrap_or(cfg.retention_days);
             let state = open_state(cfg)?;
-            let report = run_gc(&state.db, &state.blobs, days, dry_run).context("running garbage collection")?;
+            let report = run_gc_with_s3(&state.db, &state.blobs, state.s3.as_deref(), days, dry_run)
+                .context("running garbage collection")?;
             println!("{}", serde_json::to_string_pretty(&report)?);
             if report.delete_failures > 0 {
                 return Err(anyhow!("{} blob file(s) could not be deleted from disk", report.delete_failures));

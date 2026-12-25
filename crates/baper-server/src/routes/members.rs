@@ -1,4 +1,4 @@
-use crate::auth::{verify_vault_owner, verify_vault_role, AuthContext};
+use crate::auth::{verify_vault_owner, verify_vault_role, AuthContext, ScopedAuth};
 use crate::db::now_ms;
 use crate::error::{AppError, AppResult, ResultExt};
 use crate::state::AppState;
@@ -178,7 +178,7 @@ fn default_activity_limit() -> i64 {
 /// with human-readable actor email, device name, semantic operation kind, and rename lineage.
 pub async fn vault_activity(
     State(state): State<AppState>,
-    auth: AuthContext,
+    ScopedAuth(auth): ScopedAuth,
     Path(vault_id): Path<String>,
     Query(q): Query<ActivityQuery>,
 ) -> AppResult<Json<Vec<ActivityEntry>>> {

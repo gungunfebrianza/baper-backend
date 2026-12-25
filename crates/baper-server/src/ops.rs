@@ -340,15 +340,15 @@ pub fn downgrade_raw_blobs(db: &Db, blobs: &BlobStore, apply: bool) -> AppResult
     for hash in blobs.list_hashes()? {
         report.scanned += 1;
         let path = blobs.blob_path(&hash)?;
-        let raw = match crate::blobs::blob_file_is_raw(&path) {
-            Ok(r) => r,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue, // GC'd meanwhile
-            Err(e) => {
+        let non_zstd = match (crate::blobs::blob_file_is_raw(&path), crate::blobs::blob_file_is_virtual(&path)) {
+            (Ok(r), Ok(v)) => r || v,
+            (Err(e), _) | (_, Err(e)) if e.kind() == std::io::ErrorKind::NotFound => continue, // GC'd meanwhile
+            (Err(e), _) | (_, Err(e)) => {
                 report.failed.push(format!("{hash}: {e}"));
                 continue;
             }
         };
-        if !raw {
+        if !non_zstd {
             continue;
         }
         report.raw += 1;
@@ -362,9 +362,10 @@ pub fn downgrade_raw_blobs(db: &Db, blobs: &BlobStore, apply: bool) -> AppResult
                 report.rewritten_bytes += size;
                 db.with_conn(|c| {
                     c.execute(
-                        "UPDATE blobs SET stored_size = ?1, compressed = 1 WHERE hash = ?2",
+                        "UPDATE blobs SET stored_size = ?1, compressed = 1, storage = 'file' WHERE hash = ?2",
                         params![size as i64, &hash],
                     )?;
+                    c.execute("DELETE FROM virtual_blob_chunks WHERE hash = ?1", [&hash])?;
                     Ok(())
                 })?;
             }

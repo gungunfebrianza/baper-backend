@@ -169,27 +169,56 @@ impl AuthContext {
     }
 }
 
+/// Extractor for endpoints that permit BOTH full device sessions (`bpa_...`) AND
+/// scoped Personal Access Tokens (`bpt_...`). Handlers using [`ScopedAuth`] MUST call
+/// `auth.check_scope(...)` or `auth.check_inbox_scope(...)`.
+#[derive(Debug, Clone)]
+pub struct ScopedAuth(pub AuthContext);
+
+impl std::ops::Deref for ScopedAuth {
+    type Target = AuthContext;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+async fn extract_auth_inner(parts: &mut Parts, state: &AppState) -> Result<AuthContext, AppError> {
+    let header = parts
+        .headers
+        .get(AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| AppError::unauthorized("missing Authorization header"))?;
+
+    let token = header
+        .strip_prefix("Bearer ")
+        .or_else(|| header.strip_prefix("bearer "))
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .ok_or_else(|| AppError::unauthorized("invalid Authorization header"))?;
+
+    let ctx = authenticate_access_token(&state.db, token).await?;
+    let span = tracing::Span::current();
+    span.record("user_id", ctx.user_id.as_str());
+    span.record("device_id", ctx.device_id.as_str());
+    Ok(ctx)
+}
+
+impl FromRequestParts<AppState> for ScopedAuth {
+    type Rejection = AppError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Self::Rejection> {
+        Ok(Self(extract_auth_inner(parts, state).await?))
+    }
+}
+
+/// Full device session extractor: rejects scoped PATs (`bpt_...`) by default so account,
+/// profile, vault-admin, security, and WebSocket endpoints can never accidentally accept a PAT.
 impl FromRequestParts<AppState> for AuthContext {
     type Rejection = AppError;
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Self::Rejection> {
-        let header = parts
-            .headers
-            .get(AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .ok_or_else(|| AppError::unauthorized("missing Authorization header"))?;
-
-        let token = header
-            .strip_prefix("Bearer ")
-            .or_else(|| header.strip_prefix("bearer "))
-            .map(str::trim)
-            .filter(|t| !t.is_empty())
-            .ok_or_else(|| AppError::unauthorized("invalid Authorization header"))?;
-
-        let ctx = authenticate_access_token(&state.db, token).await?;
-        let span = tracing::Span::current();
-        span.record("user_id", ctx.user_id.as_str());
-        span.record("device_id", ctx.device_id.as_str());
+        let ctx = extract_auth_inner(parts, state).await?;
+        ctx.require_device_session()?;
         Ok(ctx)
     }
 }

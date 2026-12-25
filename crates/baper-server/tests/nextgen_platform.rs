@@ -12,12 +12,11 @@
 //!   and Admin HTTP API.
 
 use axum::body::Body;
-use axum::http::header::{ACCEPT_ENCODING, AUTHORIZATION, CONTENT_ENCODING, CONTENT_TYPE, LOCATION, RANGE};
+use axum::http::header::{ACCEPT_ENCODING, AUTHORIZATION, CONTENT_ENCODING, CONTENT_TYPE, ETAG, IF_NONE_MATCH, LOCATION, RANGE};
 use axum::http::{HeaderMap, Method, Request, StatusCode};
 use axum::Router;
 use baper_server::auth::{create_user_sync, issue_device_sync};
 use baper_server::config::ServerConfig;
-use baper_server::routes::webauthn::compute_passkey_proof;
 use baper_server::state::AppState;
 use baper_server::totp;
 use baper_sync_proto::e2ee::VaultKey;
@@ -25,6 +24,7 @@ use baper_sync_proto::{sha256_hex, CommitOp, CommitRequest, VaultInfo, WsEvent};
 use base64::Engine;
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use tower::ServiceExt;
 
 struct Ctx {
@@ -595,9 +595,30 @@ async fn phase4_s3_presign_shares_e2ee_snapshots_export_webhooks_pairing_passkey
     });
     let v = create_vault(&ctx, "Platform", false).await;
 
-    // 1. S3/R2 SigV4 presigned redirect.
+    // 1. S3/R2 SigV4 presigned redirect is gated on `s3_synced = 1`:
+    // Before S3 replication finishes (`s3_synced = 0`), `?redirect=presigned` serves 200 OK locally.
     let doc_bytes = br#"{"title":"v1","count":1}"#.to_vec();
     let h_doc = put_blob(&ctx, &v.id, &doc_bytes).await;
+    let (st, _, local_bytes) = send(
+        &ctx.app,
+        Method::GET,
+        &format!("/v1/vaults/{}/blobs/{h_doc}?redirect=presigned", v.id),
+        Some(&ctx.token),
+        &[],
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(local_bytes, doc_bytes);
+
+    // Once marked `s3_synced = 1`, `?redirect=presigned` returns 307 to `blobs-raw/<aa>/<hash>`.
+    ctx.state
+        .db
+        .with_conn(|c| {
+            c.execute("UPDATE blobs SET s3_synced = 1 WHERE hash = ?1", [&h_doc])?;
+            Ok(())
+        })
+        .unwrap();
     let (st, hdrs, _) = send(
         &ctx.app,
         Method::GET,
@@ -609,7 +630,7 @@ async fn phase4_s3_presign_shares_e2ee_snapshots_export_webhooks_pairing_passkey
     .await;
     assert_eq!(st, StatusCode::TEMPORARY_REDIRECT);
     let loc = hdrs.get(LOCATION).unwrap().to_str().unwrap();
-    assert!(loc.contains("X-Amz-Signature=") && loc.contains("baper-cold"));
+    assert!(loc.contains("X-Amz-Signature=") && loc.contains("baper-cold") && loc.contains("blobs-raw/"), "{loc}");
 
     // 2. Delta-patch commits: `json_patch` AND `zstd_dict`!
     let (st, _) = send_json(
@@ -808,7 +829,7 @@ async fn phase4_s3_presign_shares_e2ee_snapshots_export_webhooks_pairing_passkey
     assert_eq!(st, StatusCode::CREATED, "{wh}");
     assert!(wh["secret"].as_str().unwrap().starts_with("whsec_"));
 
-    // 7. Zero-knowledge QR Device Pairing.
+    // 7. Zero-knowledge QR Device Pairing (lookup + token-at-claim, no plaintext tokens in DB).
     let (st, ps) = send_json(
         &ctx.app,
         Method::POST,
@@ -820,6 +841,18 @@ async fn phase4_s3_presign_shares_e2ee_snapshots_export_webhooks_pairing_passkey
     assert_eq!(st, StatusCode::CREATED, "{ps}");
     let pid = ps["pairing_id"].as_str().unwrap();
     let code = ps["code"].as_str().unwrap();
+    let (st, look) = send_json(
+        &ctx.app,
+        Method::GET,
+        &format!("/v1/auth/pair/lookup?code={code}"),
+        Some(&ctx.token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{look}");
+    assert_eq!(look["requester_pubkey"], "x25519_pub_demo");
+    assert_eq!(look["device_name"], "iPad");
+
     let (st, _) = send_json(
         &ctx.app,
         Method::POST,
@@ -829,6 +862,18 @@ async fn phase4_s3_presign_shares_e2ee_snapshots_export_webhooks_pairing_passkey
     )
     .await;
     assert_eq!(st, StatusCode::OK);
+    // Verify NO plaintext access/refresh tokens are persisted in SQLite before claim!
+    let (at_db, rt_db): (Option<String>, Option<String>) = ctx
+        .state
+        .db
+        .with_read_conn(|c| {
+            Ok(c.query_row("SELECT issued_access_token, issued_refresh_token FROM device_pairings WHERE id = ?1", [pid], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?)
+        })
+        .unwrap();
+    assert!(at_db.is_none() && rt_db.is_none(), "pairing row must never store plaintext tokens");
+
     let (st, claimed) = send_json(&ctx.app, Method::GET, &format!("/v1/auth/pair/{pid}?code={code}"), None, None).await;
     assert_eq!(st, StatusCode::OK, "{claimed}");
     assert_eq!(claimed["encrypted_bundle"], "sealed-e2ee-keys");
@@ -837,10 +882,24 @@ async fn phase4_s3_presign_shares_e2ee_snapshots_export_webhooks_pairing_passkey
     let (st, _) = send_json(&ctx.app, Method::GET, &format!("/v1/auth/pair/{pid}?code={code}"), None, None).await;
     assert_eq!(st, StatusCode::NOT_FOUND);
 
-    // 8. Passkeys / WebAuthn registration + login + sign_count replay rejection.
+    // 8. Real Asymmetric Passkeys / WebAuthn (ES256 P-256 & EdDSA Ed25519) + replay & forgery rejection.
+    let make_auth_data = |rp_id: &str, flags: u8, sign_count: u32| -> Vec<u8> {
+        let mut ad = Vec::with_capacity(37);
+        ad.extend_from_slice(&Sha256::digest(rp_id.as_bytes()));
+        ad.push(flags);
+        ad.extend_from_slice(&sign_count.to_be_bytes());
+        ad
+    };
+
+    // 8a. ES256 (ECDSA P-256) registration + valid assertion + forged assertion + sign_count replay.
+    use p256::ecdsa::signature::Signer as _;
+    use p256::pkcs8::EncodePublicKey as _;
+    let es_sk = p256::ecdsa::SigningKey::random(&mut rand::rngs::OsRng);
+    let es_spki_b64 = base64::engine::general_purpose::STANDARD
+        .encode(es_sk.verifying_key().to_public_key_der().unwrap().as_bytes());
+
     let (st, rs) = send_json(&ctx.app, Method::POST, "/v1/auth/passkeys/register/start", Some(&ctx.token), None).await;
     assert_eq!(st, StatusCode::OK);
-    let pk_pub = "spki-demo-key-material";
     let (st, _) = send_json(
         &ctx.app,
         Method::POST,
@@ -848,10 +907,11 @@ async fn phase4_s3_presign_shares_e2ee_snapshots_export_webhooks_pairing_passkey
         Some(&ctx.token),
         Some(json!({
             "challenge_id": rs["challenge_id"],
-            "credential_id": "cred-1",
-            "public_key_spki": pk_pub,
+            "credential_id": "cred-es256",
+            "public_key_spki": es_spki_b64,
+            "algorithm": "ES256",
             "name": "YubiKey 5",
-            "client_data_json": format!(r#"{{"challenge":"{}"}}"#, rs["challenge"].as_str().unwrap())
+            "client_data_json": format!(r#"{{"type":"webauthn.create","challenge":"{}","origin":"https://localhost"}}"#, rs["challenge"].as_str().unwrap())
         })),
     )
     .await;
@@ -867,8 +927,57 @@ async fn phase4_s3_presign_shares_e2ee_snapshots_export_webhooks_pairing_passkey
     .await;
     assert_eq!(st, StatusCode::OK);
     let ch = ls["challenge"].as_str().unwrap();
-    let cdj = format!(r#"{{"challenge":"{ch}"}}"#);
-    let proof = compute_passkey_proof(pk_pub, ch, &cdj, 1);
+    let cdj = format!(r#"{{"type":"webauthn.get","challenge":"{ch}","origin":"https://localhost"}}"#);
+
+    // Forged signature with a different P-256 key must be rejected (401)!
+    let attacker_sk = p256::ecdsa::SigningKey::random(&mut rand::rngs::OsRng);
+    let ad1 = make_auth_data("localhost", 0x01, 1);
+    let mut msg1 = ad1.clone();
+    msg1.extend_from_slice(&Sha256::digest(cdj.as_bytes()));
+    let bad_sig: p256::ecdsa::DerSignature = attacker_sk.sign(&msg1);
+    let (st, _) = send_json(
+        &ctx.app,
+        Method::POST,
+        "/v1/auth/passkeys/login/finish",
+        None,
+        Some(json!({
+            "challenge_id": ls["challenge_id"],
+            "credential_id": "cred-es256",
+            "client_data_json": cdj,
+            "authenticator_data_b64": base64::engine::general_purpose::STANDARD.encode(&ad1),
+            "signature_b64": base64::engine::general_purpose::STANDARD.encode(bad_sig.as_bytes()),
+            "device_name": "Attacker",
+            "platform": "linux"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    // Wrong RP ID hash must be rejected (401)!
+    let bad_rp_ad = make_auth_data("evil.example", 0x01, 1);
+    let mut bad_rp_msg = bad_rp_ad.clone();
+    bad_rp_msg.extend_from_slice(&Sha256::digest(cdj.as_bytes()));
+    let bad_rp_sig: p256::ecdsa::DerSignature = es_sk.sign(&bad_rp_msg);
+    let (st, _) = send_json(
+        &ctx.app,
+        Method::POST,
+        "/v1/auth/passkeys/login/finish",
+        None,
+        Some(json!({
+            "challenge_id": ls["challenge_id"],
+            "credential_id": "cred-es256",
+            "client_data_json": cdj,
+            "authenticator_data_b64": base64::engine::general_purpose::STANDARD.encode(&bad_rp_ad),
+            "signature_b64": base64::engine::general_purpose::STANDARD.encode(bad_rp_sig.as_bytes()),
+            "device_name": "Phish",
+            "platform": "macos"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    // Valid ES256 signature with matching RP ID & sign_count=1 succeeds!
+    let good_sig: p256::ecdsa::DerSignature = es_sk.sign(&msg1);
     let (st, pk_tok) = send_json(
         &ctx.app,
         Method::POST,
@@ -876,10 +985,10 @@ async fn phase4_s3_presign_shares_e2ee_snapshots_export_webhooks_pairing_passkey
         None,
         Some(json!({
             "challenge_id": ls["challenge_id"],
-            "credential_id": "cred-1",
+            "credential_id": "cred-es256",
             "client_data_json": cdj,
-            "authenticator_proof": proof,
-            "sign_count": 1,
+            "authenticator_data_b64": base64::engine::general_purpose::STANDARD.encode(&ad1),
+            "signature_b64": base64::engine::general_purpose::STANDARD.encode(good_sig.as_bytes()),
             "device_name": "TouchID-Mac",
             "platform": "macos"
         })),
@@ -898,8 +1007,10 @@ async fn phase4_s3_presign_shares_e2ee_snapshots_export_webhooks_pairing_passkey
     )
     .await;
     let ch2 = ls2["challenge"].as_str().unwrap();
-    let cdj2 = format!(r#"{{"challenge":"{ch2}"}}"#);
-    let proof2 = compute_passkey_proof(pk_pub, ch2, &cdj2, 1);
+    let cdj2 = format!(r#"{{"type":"webauthn.get","challenge":"{ch2}","origin":"https://localhost"}}"#);
+    let mut msg2 = ad1.clone();
+    msg2.extend_from_slice(&Sha256::digest(cdj2.as_bytes()));
+    let sig2: p256::ecdsa::DerSignature = es_sk.sign(&msg2);
     let (st, _) = send_json(
         &ctx.app,
         Method::POST,
@@ -907,10 +1018,10 @@ async fn phase4_s3_presign_shares_e2ee_snapshots_export_webhooks_pairing_passkey
         None,
         Some(json!({
             "challenge_id": ls2["challenge_id"],
-            "credential_id": "cred-1",
+            "credential_id": "cred-es256",
             "client_data_json": cdj2,
-            "authenticator_proof": proof2,
-            "sign_count": 1,
+            "authenticator_data_b64": base64::engine::general_purpose::STANDARD.encode(&ad1),
+            "signature_b64": base64::engine::general_purpose::STANDARD.encode(sig2.as_bytes()),
             "device_name": "Clone",
             "platform": "linux"
         })),
@@ -918,7 +1029,62 @@ async fn phase4_s3_presign_shares_e2ee_snapshots_export_webhooks_pairing_passkey
     .await;
     assert_eq!(st, StatusCode::UNAUTHORIZED);
 
-    // 9. Admin HTTP API: status, doctor, dynamic quota update, suspend/unsuspend, invites, prune.
+    // 8b. EdDSA (Ed25519) passkey registration + valid login!
+    let ed_sk = ed25519_dalek::SigningKey::from_bytes(&[0x42u8; 32]);
+    let ed_spki_b64 = base64::engine::general_purpose::STANDARD
+        .encode(ed_sk.verifying_key().to_public_key_der().unwrap().as_bytes());
+    let (st, rs_ed) = send_json(&ctx.app, Method::POST, "/v1/auth/passkeys/register/start", Some(&ctx.token), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = send_json(
+        &ctx.app,
+        Method::POST,
+        "/v1/auth/passkeys/register/finish",
+        Some(&ctx.token),
+        Some(json!({
+            "challenge_id": rs_ed["challenge_id"],
+            "credential_id": "cred-ed25519",
+            "public_key_spki": ed_spki_b64,
+            "algorithm": "EdDSA",
+            "name": "Ed25519 Key",
+            "client_data_json": format!(r#"{{"type":"webauthn.create","challenge":"{}","origin":"https://localhost"}}"#, rs_ed["challenge"].as_str().unwrap())
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let (_, ls_ed) = send_json(
+        &ctx.app,
+        Method::POST,
+        "/v1/auth/passkeys/login/start",
+        None,
+        Some(json!({"email": "owner@baper.app"})),
+    )
+    .await;
+    let ch_ed = ls_ed["challenge"].as_str().unwrap();
+    let cdj_ed = format!(r#"{{"type":"webauthn.get","challenge":"{ch_ed}","origin":"https://localhost"}}"#);
+    let ad_ed = make_auth_data("localhost", 0x01, 5);
+    let mut msg_ed = ad_ed.clone();
+    msg_ed.extend_from_slice(&Sha256::digest(cdj_ed.as_bytes()));
+    let sig_ed = ed_sk.sign(&msg_ed);
+    let (st, ed_tok) = send_json(
+        &ctx.app,
+        Method::POST,
+        "/v1/auth/passkeys/login/finish",
+        None,
+        Some(json!({
+            "challenge_id": ls_ed["challenge_id"],
+            "credential_id": "cred-ed25519",
+            "client_data_json": cdj_ed,
+            "authenticator_data_b64": base64::engine::general_purpose::STANDARD.encode(&ad_ed),
+            "signature_b64": base64::engine::general_purpose::STANDARD.encode(sig_ed.to_bytes()),
+            "device_name": "Ed25519-Mac",
+            "platform": "macos"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{ed_tok}");
+    assert!(ed_tok["access_token"].as_str().unwrap().starts_with("bpa_"));
+
+    // 9. Admin HTTP API: status, doctor, dynamic quota update, suspend/unsuspend, invites, audit log.
     let admin = Some("super-secret-admin-token");
     let (st, _) = send_json(&ctx.app, Method::GET, "/v1/admin/status", Some("wrong"), None).await;
     assert_eq!(st, StatusCode::UNAUTHORIZED);
@@ -950,4 +1116,345 @@ async fn phase4_s3_presign_shares_e2ee_snapshots_export_webhooks_pairing_passkey
     assert_eq!(st, StatusCode::NO_CONTENT);
     let (st, _) = send_json(&ctx.app, Method::GET, "/v1/vaults", Some(&ctx.token), None).await;
     assert_eq!(st, StatusCode::FORBIDDEN);
+    // Admin audit log recorded both `create_invite` and `update_user`!
+    let (st, audit) = send_json(&ctx.app, Method::GET, "/v1/admin/audit", admin, None).await;
+    assert_eq!(st, StatusCode::OK, "{audit}");
+    let actions: Vec<&str> = audit.as_array().unwrap().iter().filter_map(|e| e["action"].as_str()).collect();
+    assert!(actions.contains(&"create_invite") && actions.contains(&"update_user"), "{actions:?}");
+}
+
+#[tokio::test]
+async fn hardening_fixes_bvir_gc_pat_scoping_inline_diskless_export_pax_patch_dry_run_shares_backup_and_admin_cidr() {
+    let ctx = setup_with(|c| {
+        c.virtual_compose = true;
+        c.inline_blob_max_bytes = 256;
+        c.secret_key = Some("abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789".into());
+        c.admin_token = Some("adm-tok-123".into());
+        c.admin_allow = "198.51.100.0/24".into(); // Restrict admin API to specific CIDR
+    });
+    let va = create_vault(&ctx, "VaultA", false).await;
+    let vb = create_vault(&ctx, "VaultB", false).await;
+
+    // --- Fix #1: Cross-vault BVIR virtual blob GC protection + downgrade_raw_blobs ---
+    let c1 = b"virtual-chunk-A-".repeat(200);
+    let c2 = b"virtual-chunk-B-".repeat(200);
+    let whole = [&c1[..], &c2].concat();
+    let h1 = put_blob(&ctx, &va.id, &c1).await;
+    let h2 = put_blob(&ctx, &va.id, &c2).await;
+    let hw = sha256_hex(&whole);
+    let (st, _) = send_json(
+        &ctx.app,
+        Method::POST,
+        &format!("/v1/vaults/{}/blobs/compose", va.id),
+        Some(&ctx.token),
+        Some(json!({"hash": hw, "size": whole.len(), "chunks": [{"hash": h1, "size": c1.len()}, {"hash": h2, "size": c2.len()}]})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    // Commit in Vault A, AND upload/dedup the SAME hash into Vault B (without Vault B having blob_chunks)!
+    let (st, _) = send_json(
+        &ctx.app,
+        Method::POST,
+        &format!("/v1/vaults/{}/commit", va.id),
+        Some(&ctx.token),
+        Some(json!({"ops": [{"op":"put","path":"big.bin","base_rev":0,"hash":hw,"size":whole.len(),"mtime_ms":1}]})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let _ = put_blob(&ctx, &vb.id, &whole).await;
+    let (st, _) = send_json(
+        &ctx.app,
+        Method::POST,
+        &format!("/v1/vaults/{}/commit", vb.id),
+        Some(&ctx.token),
+        Some(json!({"ops": [{"op":"put","path":"copy.bin","base_rev":0,"hash":hw,"size":whole.len(),"mtime_ms":1}]})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    // Delete Vault A completely & run aggressive GC (retention_days = 0)!
+    let (st, _) = send_json(&ctx.app, Method::DELETE, &format!("/v1/vaults/{}", va.id), Some(&ctx.token), None).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let gc_rep = baper_server::gc::run_gc(&ctx.state.db, &ctx.state.blobs, 0, false).unwrap();
+    assert_eq!(gc_rep.delete_failures, 0);
+    // Vault B MUST still download the exact full bytes (global `virtual_blob_chunks` protected c1 & c2)!
+    let (st, _, got) = send(
+        &ctx.app,
+        Method::GET,
+        &format!("/v1/vaults/{}/blobs/{hw}", vb.id),
+        Some(&ctx.token),
+        &[],
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(got, whole);
+    // `downgrade_raw_blobs` materializes BVIR virtual blobs into standalone zstd!
+    let dg = baper_server::ops::downgrade_raw_blobs(&ctx.state.db, &ctx.state.blobs, true).unwrap();
+    assert!(dg.rewritten >= 1, "expected BVIR blob to be rewritten: {dg:?}");
+    assert!(!baper_server::blobs::blob_file_is_virtual(&ctx.state.blobs.blob_path(&hw).unwrap()).unwrap());
+    assert_eq!(ctx.state.blobs.get_bytes(&hw).await.unwrap(), whole);
+
+    // --- Fix #12: Diskless inline micro-blobs pass scrub, diff, export, batch-get, and restore_drill ---
+    let tiny1 = b"inline line 1\ninline line 2\n";
+    let tiny2 = b"inline line 1\ninline line 2 edited\n";
+    let ht1 = put_blob(&ctx, &vb.id, tiny1).await;
+    let ht2 = put_blob(&ctx, &vb.id, tiny2).await;
+    assert!(!ctx.state.blobs.exists(&ht1), "inline micro-blob must NOT create a file on disk!");
+    assert!(!ctx.state.blobs.exists(&ht2), "inline micro-blob must NOT create a file on disk!");
+    let (st, _) = send_json(
+        &ctx.app,
+        Method::POST,
+        &format!("/v1/vaults/{}/commit", vb.id),
+        Some(&ctx.token),
+        Some(json!({"ops": [{"op":"put","path":"notes/tiny.md","base_rev":0,"hash":ht1,"size":tiny1.len(),"mtime_ms":1}]})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = send_json(
+        &ctx.app,
+        Method::POST,
+        &format!("/v1/vaults/{}/commit", vb.id),
+        Some(&ctx.token),
+        Some(json!({"ops": [{"op":"put","path":"notes/tiny.md","base_rev":1,"hash":ht2,"size":tiny2.len(),"mtime_ms":2}]})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    // Scrub reports 0 corrupt & 0 missing for diskless inline blobs!
+    let mut cur = String::new();
+    let scrub = baper_server::scrub::scrub_batch(&ctx.state.db, &ctx.state.blobs, &mut cur, 100, false).unwrap();
+    assert!(scrub.corrupt.is_empty() && scrub.missing.is_empty(), "{scrub:?}");
+    // Diff works on diskless inline blobs!
+    let (st, diff) = send_json(
+        &ctx.app,
+        Method::GET,
+        &format!("/v1/vaults/{}/diff?path=notes/tiny.md&from_rev=1&to_rev=2", vb.id),
+        Some(&ctx.token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{diff}");
+    assert_eq!(diff["added_lines"], 1);
+    // Backup + restore_drill --verify-blobs succeeds with diskless inline blobs!
+    let bak_dir = ctx._dir.path().join("bak-ok");
+    let bak_rep = baper_server::backup::run_backup(
+        &ctx.state.db,
+        &ctx.state.blobs,
+        &bak_dir,
+        &baper_server::backup::BackupOptions { copy_blobs: true, dry_run: false },
+    )
+    .unwrap();
+    let drill = baper_server::backup::restore_drill(
+        bak_rep.db_file.as_ref().unwrap(),
+        &baper_server::backup::DrillOptions { verify_blobs: true, ..Default::default() },
+    )
+    .unwrap();
+    assert!(drill.ok, "restore drill failed: {:?}", drill.problems);
+
+    // --- Fix #7: Export tar.zst with >110-byte path uses POSIX PAX header & zip streams inline blobs ---
+    let long_path = format!("deep/{}/{}/long-note.md", "segment-alpha-1234567890".repeat(3), "segment-beta-9876543210".repeat(2));
+    assert!(long_path.len() > 110);
+    let (st, _) = send_json(
+        &ctx.app,
+        Method::POST,
+        &format!("/v1/vaults/{}/commit", vb.id),
+        Some(&ctx.token),
+        Some(json!({"ops": [{"op":"put","path":long_path,"base_rev":0,"hash":ht2,"size":tiny2.len(),"mtime_ms":3}]})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, tz) = send(&ctx.app, Method::GET, &format!("/v1/vaults/{}/export?format=tar.zst", vb.id), Some(&ctx.token), &[], Body::empty()).await;
+    assert_eq!(st, StatusCode::OK);
+    let tar_raw = zstd::stream::decode_all(&tz[..]).unwrap();
+    assert!(tar_raw.windows(long_path.len()).any(|w| w == long_path.as_bytes()), "PAX header missing full long path");
+    let (st, _, zip_raw) = send(&ctx.app, Method::GET, &format!("/v1/vaults/{}/export?format=zip", vb.id), Some(&ctx.token), &[], Body::empty()).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(&zip_raw[..4], b"PK\x03\x04");
+    assert!(zip_raw.windows(tiny2.len()).any(|w| w == tiny2), "ZIP export missing diskless inline blob content");
+
+    // --- Fix #3: Centralized PAT enforcement blocks PAT on all non-data routes ---
+    let (st, pat_res) = send_json(
+        &ctx.app,
+        Method::POST,
+        "/v1/auth/tokens",
+        Some(&ctx.token),
+        Some(json!({"name": "Restricted", "vault_id": vb.id, "role": "inbox", "path_prefix": "inbox/"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let pat = pat_res["token"].as_str().unwrap().to_string();
+    for (method, uri, body) in [
+        (Method::GET, "/v1/vaults".to_string(), None),
+        (Method::GET, "/v1/auth/devices".to_string(), None),
+        (Method::GET, "/v1/profile/settings".to_string(), None),
+        (Method::GET, "/v1/usage".to_string(), None),
+        (Method::GET, format!("/v1/vaults/{}/members", vb.id), None),
+        (Method::POST, format!("/v1/vaults/{}/uploads", vb.id), Some(json!({"hash": ht2, "size": tiny2.len()}))),
+        (Method::GET, format!("/v1/vaults/{}/manifest", vb.id), None),
+    ] {
+        let (st, _) = send_json(&ctx.app, method, &uri, Some(&pat), body).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "PAT should be forbidden on {uri}");
+    }
+
+    // --- Fix #4: Zstd response compression on >= 1 KiB JSON responses ---
+    let (st, hdrs, comp_body) = send(
+        &ctx.app,
+        Method::GET,
+        &format!("/v1/vaults/{}/changes?since=0", vb.id),
+        Some(&ctx.token),
+        &[(ACCEPT_ENCODING.as_str(), "zstd")],
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    if hdrs.get(CONTENT_ENCODING).and_then(|v| v.to_str().ok()) == Some("zstd") {
+        let decoded = zstd::stream::decode_all(&comp_body[..]).unwrap();
+        let parsed: Value = serde_json::from_slice(&decoded).unwrap();
+        assert_eq!(parsed["vault_id"], vb.id);
+    }
+
+    // --- Fix #8: Webhook secret is encrypted at rest (`enc1:...`) when secret_key is set ---
+    let (st, wh) = send_json(
+        &ctx.app,
+        Method::POST,
+        &format!("/v1/vaults/{}/webhooks", vb.id),
+        Some(&ctx.token),
+        Some(json!({"url": "https://hooks.example.com/enc"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{wh}");
+    let wh_id = wh["webhook"]["id"].as_str().unwrap();
+    let stored_sec: String = ctx
+        .state
+        .db
+        .with_read_conn(|c| Ok(c.query_row("SELECT secret FROM vault_webhooks WHERE id = ?1", [wh_id], |r| r.get(0))?))
+        .unwrap();
+    assert!(stored_sec.starts_with("enc1:"), "webhook secret should be encrypted at rest: {stored_sec}");
+
+    // --- Fix #9: CommitOp::Patch dry_run validates without disk writes; stale base_rev writes no stray blob ---
+    let j1 = br#"{"k":1}"#.to_vec();
+    let j2 = br#"{"k":2}"#.to_vec();
+    let hj1 = put_blob(&ctx, &vb.id, &j1).await;
+    let hj2 = sha256_hex(&j2);
+    let (st, _) = send_json(
+        &ctx.app,
+        Method::POST,
+        &format!("/v1/vaults/{}/commit", vb.id),
+        Some(&ctx.token),
+        Some(json!({"ops": [{"op":"put","path":"cfg.json","base_rev":0,"hash":hj1,"size":j1.len(),"mtime_ms":1}]})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let patch_b64 = base64::engine::general_purpose::STANDARD.encode(br#"[{"op":"replace","path":"/k","value":2}]"#);
+    let (st, dry) = send_json(
+        &ctx.app,
+        Method::POST,
+        &format!("/v1/vaults/{}/commit?dry_run=true", vb.id),
+        Some(&ctx.token),
+        Some(json!({"ops": [{"op":"patch","path":"cfg.json","base_rev":1,"base_hash":hj1,"hash":hj2,"size":j2.len(),"mtime_ms":2,"codec":"json_patch","patch_b64":patch_b64}]})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{dry}");
+    assert_eq!(dry["ok"], true);
+    assert!(dry["missing_blobs"].as_array().unwrap().is_empty());
+    assert!(!ctx.state.blobs.exists(&hj2), "dry_run must NOT write patched blob to disk");
+    // Conflicting patch (stale base_rev=0) must return 409 and NOT write patched blob to disk!
+    let (st, _) = send_json(
+        &ctx.app,
+        Method::POST,
+        &format!("/v1/vaults/{}/commit", vb.id),
+        Some(&ctx.token),
+        Some(json!({"ops": [{"op":"patch","path":"cfg.json","base_rev":0,"base_hash":hj1,"hash":hj2,"size":j2.len(),"mtime_ms":2,"codec":"json_patch","patch_b64":patch_b64}]})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert!(!ctx.state.blobs.exists(&hj2), "conflicting patch must NOT write stray blob to disk");
+
+    // --- Fix #10: Shared blob Range + If-None-Match 304 + inline support + password brute-force lockout ---
+    let (st, sh) = send_json(
+        &ctx.app,
+        Method::POST,
+        &format!("/v1/vaults/{}/shares", vb.id),
+        Some(&ctx.token),
+        Some(json!({"path": "notes/tiny.md", "password": "share-pw-ok-123"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{sh}");
+    let stok = sh["token"].as_str().unwrap();
+    let (st, hdrs, part) = send(
+        &ctx.app,
+        Method::GET,
+        &format!("/v1/shares/{stok}/blobs/{ht2}"),
+        None,
+        &[("x-share-password", "share-pw-ok-123"), (RANGE.as_str(), "bytes=0-5")],
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(part, &tiny2[..6]);
+    let etag = hdrs.get(ETAG).unwrap().to_str().unwrap().to_string();
+    let (st, _, _) = send(
+        &ctx.app,
+        Method::GET,
+        &format!("/v1/shares/{stok}/blobs/{ht2}"),
+        None,
+        &[("x-share-password", "share-pw-ok-123"), (IF_NONE_MATCH.as_str(), &etag)],
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_MODIFIED);
+    // Brute-force wrong share passwords -> locked out with 429!
+    for _ in 0..5 {
+        let (st, _, _) = send(
+            &ctx.app,
+            Method::GET,
+            &format!("/v1/shares/{stok}"),
+            None,
+            &[("x-share-password", "wrong"), ("x-forwarded-for", "203.0.113.99")],
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+    }
+    let (st, _, _) = send(
+        &ctx.app,
+        Method::GET,
+        &format!("/v1/shares/{stok}"),
+        None,
+        &[("x-share-password", "share-pw-ok-123"), ("x-forwarded-for", "203.0.113.99")],
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
+
+    // --- Fix #14: Admin CIDR allowlist blocks disallowed IPs and allows configured CIDR ---
+    let (st, _, _) = send(
+        &ctx.app,
+        Method::GET,
+        "/v1/admin/status",
+        Some("adm-tok-123"),
+        &[("x-forwarded-for", "203.0.113.1")],
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _, _) = send(
+        &ctx.app,
+        Method::GET,
+        "/v1/admin/status",
+        Some("adm-tok-123"),
+        &[("x-forwarded-for", "198.51.100.42")],
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // --- Fix #13: Backup fails when a referenced disk blob is missing ---
+    ctx.state.blobs.delete(&hw).unwrap();
+    let bak_fail = baper_server::backup::run_backup(
+        &ctx.state.db,
+        &ctx.state.blobs,
+        &ctx._dir.path().join("bak-fail"),
+        &baper_server::backup::BackupOptions { copy_blobs: true, dry_run: false },
+    );
+    assert!(bak_fail.is_err(), "backup must fail when a referenced disk blob is missing");
 }

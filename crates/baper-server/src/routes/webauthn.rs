@@ -1,13 +1,15 @@
 //! Passkeys / WebAuthn credential registration & passwordless login (`feature: passkeys`).
 //!
-//! Manages single-use 5-minute cryptographic challenges, credential metadata, monotonic
-//! `sign_count` clone/replay detection, and verifiable assertion proofs bound to
-//! `(public_key_spki, challenge, client_data_json, sign_count)`.
+//! Performs real asymmetric cryptographic verification (`ES256` / ECDSA P-256 and
+//! `EdDSA` / Ed25519) over `authenticatorData || SHA-256(clientDataJSON)`, verifies
+//! RP ID hash, User Present (`UP`) flag, `clientDataJSON` `type` & `challenge`, enforces
+//! monotonic `sign_count` clone detection, and applies `LoginGuard` brute-force protection.
 
 use crate::auth::{issue_device_sync, AuthContext};
 use crate::db::{now_ms, now_secs};
-use crate::error::{AppError, AppResult};
+use crate::error::{AppError, AppResult, ErrorCode};
 use crate::rate_limit::ClientIp;
+use crate::routes::auth::{guard_check, guard_record};
 use crate::security::{self, kind, EventCtx};
 use crate::state::AppState;
 use axum::extract::{Path, State};
@@ -17,14 +19,11 @@ use baper_sync_proto::{
     AuthTokensResponse, PasskeyInfo, PasskeyLoginFinishRequest, PasskeyLoginStartRequest, PasskeyLoginStartResponse,
     PasskeyRegisterFinishRequest, PasskeyRegisterStartResponse,
 };
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD};
 use base64::Engine;
-use hmac::{Hmac, Mac};
 use rand::RngCore;
 use rusqlite::{params, OptionalExtension};
-use sha2::Sha256;
-
-type HmacSha256 = Hmac<Sha256>;
+use sha2::{Digest, Sha256};
 
 const CHALLENGE_TTL_SECS: i64 = 5 * 60;
 
@@ -34,21 +33,72 @@ fn random_challenge() -> String {
     URL_SAFE_NO_PAD.encode(bytes)
 }
 
-/// Compute expected HMAC-SHA256 assertion proof over `challenge || ":" || client_data_json || ":" || sign_count`
-/// keyed by the registered `public_key_spki` (for deterministic verification without external C/TLS libs).
-pub fn compute_passkey_proof(public_key_spki: &str, challenge: &str, client_data_json: &str, sign_count: i64) -> String {
-    let mut mac = <HmacSha256 as Mac>::new_from_slice(public_key_spki.as_bytes()).expect("HMAC accepts any key size");
-    mac.update(b"baper-passkey-v1:");
-    mac.update(challenge.as_bytes());
-    mac.update(b":");
-    mac.update(client_data_json.as_bytes());
-    mac.update(b":");
-    mac.update(&sign_count.to_le_bytes());
-    hex::encode(mac.finalize().into_bytes())
+fn decode_b64_any(s: &str) -> AppResult<Vec<u8>> {
+    let t = s.trim();
+    STANDARD
+        .decode(t)
+        .or_else(|_| URL_SAFE_NO_PAD.decode(t))
+        .or_else(|_| URL_SAFE.decode(t))
+        .map_err(|_| AppError::bad_request("invalid base64 encoding"))
 }
 
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b.iter()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+/// Validate that `public_key_spki` parses as a real ES256 (P-256) or EdDSA (Ed25519) public key.
+fn validate_public_key(alg: &str, key_b64: &str) -> AppResult<()> {
+    let raw = decode_b64_any(key_b64)?;
+    match alg {
+        "ES256" => {
+            use p256::pkcs8::DecodePublicKey;
+            p256::ecdsa::VerifyingKey::from_public_key_der(&raw)
+                .or_else(|_| p256::ecdsa::VerifyingKey::from_sec1_bytes(&raw).map_err(|_| p256::pkcs8::spki::Error::KeyMalformed))
+                .map_err(|_| AppError::bad_request("invalid ES256 public key (expected SPKI DER or 65-byte SEC1)"))?;
+            Ok(())
+        }
+        "EdDSA" | "Ed25519" => {
+            use ed25519_dalek::pkcs8::DecodePublicKey;
+            ed25519_dalek::VerifyingKey::from_public_key_der(&raw)
+                .or_else(|_| {
+                    let arr: [u8; 32] = raw.as_slice().try_into().map_err(|_| ed25519_dalek::pkcs8::spki::Error::KeyMalformed)?;
+                    ed25519_dalek::VerifyingKey::from_bytes(&arr).map_err(|_| ed25519_dalek::pkcs8::spki::Error::KeyMalformed)
+                })
+                .map_err(|_| AppError::bad_request("invalid EdDSA public key (expected SPKI DER or 32-byte key)"))?;
+            Ok(())
+        }
+        other => Err(AppError::bad_request(format!("unsupported passkey algorithm '{other}' (use ES256 or EdDSA)"))),
+    }
+}
+
+/// Verify an asymmetric WebAuthn assertion signature over `authenticator_data || SHA-256(client_data_json)`.
+fn verify_assertion_signature(alg: &str, key_b64: &str, signed_msg: &[u8], sig_bytes: &[u8]) -> AppResult<()> {
+    let key_raw = decode_b64_any(key_b64)?;
+    match alg {
+        "ES256" => {
+            use p256::ecdsa::signature::Verifier;
+            use p256::pkcs8::DecodePublicKey;
+            let vk = p256::ecdsa::VerifyingKey::from_public_key_der(&key_raw)
+                .or_else(|_| p256::ecdsa::VerifyingKey::from_sec1_bytes(&key_raw).map_err(|_| p256::pkcs8::spki::Error::KeyMalformed))
+                .map_err(|_| AppError::internal("stored ES256 public key is corrupt"))?;
+            let sig = p256::ecdsa::Signature::from_der(sig_bytes)
+                .or_else(|_| p256::ecdsa::Signature::from_slice(sig_bytes))
+                .map_err(|_| AppError::unauthorized("invalid ES256 signature encoding"))?;
+            vk.verify(signed_msg, &sig).map_err(|_| AppError::unauthorized("passkey signature verification failed"))
+        }
+        "EdDSA" | "Ed25519" => {
+            use ed25519_dalek::pkcs8::DecodePublicKey;
+            let vk = ed25519_dalek::VerifyingKey::from_public_key_der(&key_raw)
+                .or_else(|_| {
+                    let arr: [u8; 32] =
+                        key_raw.as_slice().try_into().map_err(|_| ed25519_dalek::pkcs8::spki::Error::KeyMalformed)?;
+                    ed25519_dalek::VerifyingKey::from_bytes(&arr)
+                        .map_err(|_| ed25519_dalek::pkcs8::spki::Error::KeyMalformed)
+                })
+                .map_err(|_| AppError::internal("stored EdDSA public key is corrupt"))?;
+            let sig = ed25519_dalek::Signature::from_slice(sig_bytes)
+                .map_err(|_| AppError::unauthorized("invalid EdDSA signature encoding"))?;
+            vk.verify_strict(signed_msg, &sig)
+                .map_err(|_| AppError::unauthorized("passkey signature verification failed"))
+        }
+        _ => Err(AppError::unauthorized("unsupported stored passkey algorithm")),
+    }
 }
 
 /// `POST /v1/auth/passkeys/register/start` — generate a WebAuthn registration challenge.
@@ -56,7 +106,6 @@ pub async fn register_start(
     State(state): State<AppState>,
     auth: AuthContext,
 ) -> AppResult<Json<PasskeyRegisterStartResponse>> {
-    auth.require_device_session()?;
     let challenge_id = uuid::Uuid::new_v4().to_string();
     let challenge = random_challenge();
     let now_s = now_secs();
@@ -90,15 +139,15 @@ pub async fn register_start(
     }))
 }
 
-/// `POST /v1/auth/passkeys/register/finish` — verify challenge and store the passkey credential.
+/// `POST /v1/auth/passkeys/register/finish` — validate public key + `clientDataJSON` and store credential.
 pub async fn register_finish(
     State(state): State<AppState>,
     auth: AuthContext,
     Json(req): Json<PasskeyRegisterFinishRequest>,
 ) -> AppResult<(StatusCode, Json<PasskeyInfo>)> {
-    auth.require_device_session()?;
     let cred_id = req.credential_id.trim().to_string();
     let pubkey = req.public_key_spki.trim().to_string();
+    let alg = req.algorithm.trim().to_string();
     let name = req.name.trim().to_string();
     if cred_id.is_empty() || cred_id.len() > 512 || pubkey.is_empty() || pubkey.len() > 2048 {
         return Err(AppError::bad_request("invalid credential_id or public_key_spki"));
@@ -106,6 +155,14 @@ pub async fn register_finish(
     if name.is_empty() || name.len() > 80 {
         return Err(AppError::bad_request("passkey name must be 1..=80 characters"));
     }
+    validate_public_key(&alg, &pubkey)?;
+
+    let cdj: serde_json::Value = serde_json::from_str(&req.client_data_json)
+        .map_err(|_| AppError::bad_request("client_data_json must be valid JSON"))?;
+    if cdj.get("type").and_then(|v| v.as_str()).is_some_and(|t| t != "webauthn.create") {
+        return Err(AppError::bad_request("client_data_json type must be 'webauthn.create'"));
+    }
+
     let now_s = now_secs();
     let now_m = now_ms();
     let id = uuid::Uuid::new_v4().to_string();
@@ -127,21 +184,21 @@ pub async fn register_finish(
             if expires_at <= now_s || ch_uid.as_deref() != Some(auth.user_id.as_str()) {
                 return Err(AppError::unauthorized("invalid or expired passkey challenge"));
             }
-            if !req.client_data_json.contains(&challenge) {
-                return Err(AppError::bad_request("client_data_json does not bind to the issued challenge"));
+            if cdj.get("challenge").and_then(|v| v.as_str()) != Some(challenge.as_str()) {
+                return Err(AppError::bad_request("client_data_json challenge mismatch"));
             }
             tx.execute("DELETE FROM webauthn_challenges WHERE id = ?1", [&req.challenge_id])?;
             tx.execute(
                 "INSERT INTO webauthn_credentials (id, user_id, credential_id, public_key_spki, algorithm, sign_count, name, created_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7)",
-                params![&id, &auth.user_id, &cred_id, &pubkey, req.algorithm.trim(), &name, now_m],
+                params![&id, &auth.user_id, &cred_id, &pubkey, &alg, &name, now_m],
             )?;
             tx.commit()?;
             Ok(PasskeyInfo {
                 id,
                 credential_id: cred_id,
                 name,
-                algorithm: req.algorithm.trim().to_string(),
+                algorithm: alg,
                 sign_count: 0,
                 created_at: now_m,
                 last_used_at: None,
@@ -154,7 +211,6 @@ pub async fn register_finish(
 
 /// `GET /v1/auth/passkeys` — list registered passkeys for the signed-in account.
 pub async fn list_passkeys(State(state): State<AppState>, auth: AuthContext) -> AppResult<Json<Vec<PasskeyInfo>>> {
-    auth.require_device_session()?;
     let rows = state
         .db
         .run_read(move |conn| {
@@ -187,7 +243,6 @@ pub async fn delete_passkey(
     auth: AuthContext,
     Path(id): Path<String>,
 ) -> AppResult<StatusCode> {
-    auth.require_device_session()?;
     state
         .db
         .run(move |conn| {
@@ -244,14 +299,57 @@ pub async fn login_start(
     Ok(Json(resp))
 }
 
-/// `POST /v1/auth/passkeys/login/finish` — verify passkey assertion & monotonic sign_count,
-/// then issue per-device tokens.
+/// `POST /v1/auth/passkeys/login/finish` — verify real asymmetric WebAuthn assertion
+/// (`authenticatorData` RP ID hash, UP flag, monotonic `signCount`, `clientDataJSON`, and
+/// ES256/EdDSA signature), protected by `LoginGuard`.
 pub async fn login_finish(
     State(state): State<AppState>,
     ClientIp(ip): ClientIp,
     headers: HeaderMap,
     Json(req): Json<PasskeyLoginFinishRequest>,
 ) -> AppResult<Json<AuthTokensResponse>> {
+    let guard_key = format!("passkey:{}", req.credential_id.trim());
+    let ctx = EventCtx::from_request(&headers, &ip);
+    guard_check(&state, &guard_key, &ip)?;
+    let res = login_finish_inner(&state, req).await;
+    guard_record(&state, &guard_key, &ip, &ctx, &res, |e| e.is(ErrorCode::Unauthorized).then_some("other")).await;
+    let tokens = res?;
+    let ctx = ctx.device(Some(&tokens.device_id), Some(&tokens.device_name));
+    security::record_event(&state, &tokens.user_id, kind::LOGIN, ctx).await;
+    Ok(Json(tokens))
+}
+
+async fn login_finish_inner(state: &AppState, req: PasskeyLoginFinishRequest) -> AppResult<AuthTokensResponse> {
+    let auth_data = decode_b64_any(&req.authenticator_data_b64)?;
+    let sig_bytes = decode_b64_any(&req.signature_b64)?;
+    if auth_data.len() < 37 {
+        return Err(AppError::unauthorized("authenticator_data too short (expected >= 37 bytes)"));
+    }
+    // 1. Verify RP ID hash matches SHA-256(config.rp_id).
+    let expected_rp_hash = Sha256::digest(state.config.rp_id.as_bytes());
+    if auth_data[..32] != expected_rp_hash[..] {
+        return Err(AppError::unauthorized("authenticator_data rpIdHash mismatch"));
+    }
+    // 2. Verify User Present (UP) flag bit 0x01 is set.
+    if (auth_data[32] & 0x01) == 0 {
+        return Err(AppError::unauthorized("authenticator_data User Present flag not set"));
+    }
+    // 3. Extract big-endian 32-bit sign_count.
+    let sign_count = u32::from_be_bytes(auth_data[33..37].try_into().unwrap()) as i64;
+
+    // 4. Parse & verify clientDataJSON structure.
+    let cdj: serde_json::Value = serde_json::from_str(&req.client_data_json)
+        .map_err(|_| AppError::unauthorized("invalid client_data_json"))?;
+    if cdj.get("type").and_then(|v| v.as_str()) != Some("webauthn.get") {
+        return Err(AppError::unauthorized("client_data_json type must be 'webauthn.get'"));
+    }
+
+    // 5. Build WebAuthn signed payload: authenticatorData || SHA-256(clientDataJSON).
+    let client_hash = Sha256::digest(req.client_data_json.as_bytes());
+    let mut signed_msg = Vec::with_capacity(auth_data.len() + 32);
+    signed_msg.extend_from_slice(&auth_data);
+    signed_msg.extend_from_slice(&client_hash);
+
     let now_s = now_secs();
     let now_m = now_ms();
     let access_ttl = state.config.access_ttl_secs;
@@ -281,20 +379,20 @@ pub async fn login_finish(
             if expires_at <= now_s {
                 return Err(AppError::unauthorized("passkey challenge expired"));
             }
-            if !req.client_data_json.contains(&challenge) {
+            if cdj.get("challenge").and_then(|v| v.as_str()) != Some(challenge.as_str()) {
                 return Err(AppError::unauthorized("client_data_json challenge mismatch"));
             }
-            let cred: Option<(String, String, String, i64, String, Option<i64>)> = tx
+            let cred: Option<(String, String, String, String, i64, String, Option<i64>)> = tx
                 .query_row(
-                    "SELECT c.id, c.user_id, c.public_key_spki, c.sign_count, u.email, u.suspended_at
+                    "SELECT c.id, c.user_id, c.public_key_spki, c.algorithm, c.sign_count, u.email, u.suspended_at
                      FROM webauthn_credentials c
                      JOIN users u ON u.id = c.user_id
                      WHERE c.credential_id = ?1",
                     [req.credential_id.trim()],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
                 )
                 .optional()?;
-            let Some((cred_pk, uid, pubkey, stored_count, email, suspended_at)) = cred else {
+            let Some((cred_pk, uid, pubkey, alg, stored_count, email, suspended_at)) = cred else {
                 return Err(AppError::unauthorized("unknown passkey credential"));
             };
             if suspended_at.is_some() {
@@ -303,18 +401,15 @@ pub async fn login_finish(
             if ch_uid.as_deref() != Some(uid.as_str()) {
                 return Err(AppError::unauthorized("credential does not match challenge user"));
             }
-            // Monotonic sign_count prevents cloned authenticator replay when counter is active (>0).
-            if stored_count > 0 && req.sign_count <= stored_count {
+            if (stored_count > 0 || sign_count > 0) && sign_count <= stored_count {
                 return Err(AppError::unauthorized("passkey sign_count replay detected"));
             }
-            let expected = compute_passkey_proof(&pubkey, &challenge, &req.client_data_json, req.sign_count);
-            if !ct_eq(expected.as_bytes(), req.authenticator_proof.trim().to_ascii_lowercase().as_bytes()) {
-                return Err(AppError::unauthorized("invalid passkey assertion proof"));
-            }
+            verify_assertion_signature(&alg, &pubkey, &signed_msg, &sig_bytes)?;
+
             tx.execute("DELETE FROM webauthn_challenges WHERE id = ?1", [&req.challenge_id])?;
             tx.execute(
                 "UPDATE webauthn_credentials SET sign_count = ?1, last_used_at = ?2 WHERE id = ?3",
-                params![req.sign_count.max(stored_count), now_m, &cred_pk],
+                params![sign_count.max(stored_count), now_m, &cred_pk],
             )?;
             tx.commit()?;
             Ok((uid, email))
@@ -328,10 +423,7 @@ pub async fn login_finish(
     .await??;
     let (user_id, email, device_name, issued) = issued;
 
-    let ctx = EventCtx::from_request(&headers, &ip).device(Some(&issued.device_id), Some(&device_name));
-    security::record_event(&state, &user_id, kind::LOGIN, ctx).await;
-
-    Ok(Json(AuthTokensResponse {
+    Ok(AuthTokensResponse {
         user_id,
         email,
         device_id: issued.device_id,
@@ -340,5 +432,5 @@ pub async fn login_finish(
         refresh_token: issued.refresh_token,
         access_expires_at: issued.access_expires_at,
         refresh_expires_at: issued.refresh_expires_at,
-    }))
+    })
 }

@@ -97,6 +97,8 @@ pub struct ServerConfig {
     pub secret_key: Option<String>,
     /// Optional bearer token enabling the `/v1/admin/*` HTTP management API.
     pub admin_token: Option<String>,
+    /// Optional comma-separated CIDRs/IPs permitted to call `/v1/admin/*` (empty = any IP with valid token).
+    pub admin_allow: String,
     /// Store composed blobs virtually as tiny `BVIR` recipe files (zero duplication + O(log K)
     /// range seeks). Default: true.
     pub virtual_compose: bool,
@@ -158,6 +160,7 @@ impl Default for ServerConfig {
             max_argon2_concurrent: 4,
             secret_key: None,
             admin_token: None,
+            admin_allow: String::new(),
             virtual_compose: true,
             inline_blob_max_bytes: 0,
             rp_id: "localhost".into(),
@@ -308,6 +311,9 @@ impl ServerConfig {
         }
         if let Ok(v) = std::env::var("BAPER_ADMIN_TOKEN") {
             cfg.admin_token = Some(v);
+        }
+        if let Ok(v) = std::env::var("BAPER_ADMIN_ALLOW") {
+            cfg.admin_allow = v;
         }
         if let Ok(v) = std::env::var("BAPER_VIRTUAL_COMPOSE") {
             cfg.virtual_compose = !matches!(v.trim(), "0" | "false" | "FALSE" | "no" | "off");

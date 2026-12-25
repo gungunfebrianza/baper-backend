@@ -1,4 +1,7 @@
-# Shell scripts run on Linux hosts: keep LF even in Windows checkouts (core.autocrlf).
+# Keep LF line endings across Linux/macOS/Windows checkouts.
 *.sh text eol=lf
-# Shared test fixture: byte-identical with the Baper desktop repo's copy.
+*.rs text eol=lf
+*.sql text eol=lf
+*.toml text eol=lf
 crates/baper-sync-proto/fixtures/*.json text eol=lf
+crates/baper-sync-proto/fixtures/wire/*.json text eol=lf

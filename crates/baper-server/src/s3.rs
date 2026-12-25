@@ -37,9 +37,10 @@ impl S3Config {
         })
     }
 
-    /// Object key in the bucket for CAS blob `hash`.
+    /// Object key in the bucket for raw (original) blob bytes (no `BRAW` header, so
+    /// direct presigned GET URLs hand clients exact file bytes).
     pub fn object_key(&self, hash: &str) -> String {
-        format!("blobs/{}/{hash}.zst", &hash[..2])
+        format!("blobs-raw/{}/{hash}", &hash[..2])
     }
 
     fn host_header(&self) -> String {
@@ -141,6 +142,40 @@ impl S3Config {
             )));
         }
         Ok(())
+    }
+
+    /// Decompress blob `hash` from local `BlobStore` into a temp file (stripping any
+    /// `BRAW`/zstd framing) and upload the clean original bytes to S3/R2.
+    pub async fn put_blob_from_store(&self, hash: &str, store: &crate::blobs::BlobStore) -> AppResult<()> {
+        let tmp = store.root().join(".tmp").join(format!("{}.s3put", uuid::Uuid::new_v4()));
+        let stream = store.open_decompressed_stream(hash).await?;
+        tokio::pin!(stream);
+        let mut file = tokio::fs::File::create(&tmp).await?;
+        use futures_util::StreamExt;
+        use tokio::io::AsyncWriteExt;
+        while let Some(chunk) = stream.next().await {
+            let bytes = chunk?;
+            file.write_all(&bytes).await?;
+        }
+        file.flush().await?;
+        drop(file);
+        let key = self.object_key(hash);
+        let res = self.put_file(&key, &tmp).await;
+        let _ = tokio::fs::remove_file(&tmp).await;
+        res
+    }
+
+    /// Hydrate blob `hash` from S3/R2 back into the local `BlobStore`, verifying SHA-256.
+    pub async fn hydrate_to_store(&self, hash: &str, store: &crate::blobs::BlobStore) -> AppResult<crate::blobs::StoredBlob> {
+        let tmp = store.root().join(".tmp").join(format!("{}.s3get", uuid::Uuid::new_v4()));
+        let key = self.object_key(hash);
+        let res = async {
+            self.get_file(&key, &tmp).await?;
+            store.put_file(hash, &tmp).await
+        }
+        .await;
+        let _ = tokio::fs::remove_file(&tmp).await;
+        res
     }
 
     /// Delete `key` from S3/R2 during garbage collection.

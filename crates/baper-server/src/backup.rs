@@ -190,9 +190,45 @@ pub fn run_backup(db: &Db, blobs: &BlobStore, out_dir: &Path, opts: &BackupOptio
         report.integrity = "not checked (dry run)".into();
     }
 
-    let mut hashes = blobs.list_hashes()?;
-    hashes.sort();
+    // Collect hashes referenced by the backed-up DB snapshot (excluding diskless `inline` blobs)
+    // so we guarantee every referenced disk blob is copied and fail loudly if any is missing.
+    let required_disk: BTreeSet<String>;
+    let collect_required = |conn: &Connection| -> AppResult<BTreeSet<String>> {
+        let mut set = BTreeSet::new();
+        for sql in [
+            "SELECT DISTINCT hash FROM files WHERE hash != ''",
+            "SELECT DISTINCT hash FROM revisions WHERE hash != ''",
+            "SELECT DISTINCT blob_hash FROM vault_snapshots WHERE blob_hash != ''",
+            "SELECT DISTINCT chunk_hash FROM blob_chunks WHERE chunk_hash != ''",
+            "SELECT DISTINCT chunk_hash FROM virtual_blob_chunks WHERE chunk_hash != ''",
+        ] {
+            if let Ok(mut s) = conn.prepare(sql) {
+                for h in s.query_map([], |r| r.get::<_, String>(0))? {
+                    set.insert(h?);
+                }
+            }
+        }
+        // Inline micro-blobs live inside SQLite itself (`blob_inline`), not as files in `blobs/`.
+        let inline: HashSet<String> = conn
+            .prepare("SELECT hash FROM blobs WHERE storage = 'inline'")
+            .ok()
+            .and_then(|mut s| s.query_map([], |r| r.get::<_, String>(0)).ok().map(|it| it.flatten().collect()))
+            .unwrap_or_default();
+        set.retain(|h| !inline.contains(h));
+        Ok(set)
+    };
+    if let Some(ref db_file) = report.db_file {
+        let snap_conn = Connection::open_with_flags(db_file, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+        required_disk = collect_required(&snap_conn)?;
+    } else {
+        required_disk = db.with_read_conn(collect_required)?;
+    }
+
+    let mut hash_set: BTreeSet<String> = blobs.list_hashes()?.into_iter().collect();
+    hash_set.extend(required_disk.iter().cloned());
+    let hashes: Vec<String> = hash_set.into_iter().collect();
     report.blob_count = hashes.len();
+    let mut missing_required: Vec<String> = Vec::new();
     if opts.copy_blobs {
         let dest_root = out_dir.join(BACKUP_BLOBS_DIR);
         for hash in &hashes {
@@ -201,6 +237,9 @@ pub fn run_backup(db: &Db, blobs: &BlobStore, out_dir: &Path, opts: &BackupOptio
                 Ok(m) => m.len(),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     report.blobs_vanished += 1;
+                    if required_disk.contains(hash) {
+                        missing_required.push(hash.clone());
+                    }
                     continue;
                 }
                 Err(e) => return Err(e.into()),
@@ -226,6 +265,9 @@ pub fn run_backup(db: &Db, blobs: &BlobStore, out_dir: &Path, opts: &BackupOptio
                     report.blobs_copied -= 1;
                     report.blobs_copied_bytes -= src_len;
                     report.blobs_vanished += 1;
+                    if required_disk.contains(hash) {
+                        missing_required.push(hash.clone());
+                    }
                 }
                 Err(e) => {
                     let _ = std::fs::remove_file(&tmp);
@@ -233,6 +275,13 @@ pub fn run_backup(db: &Db, blobs: &BlobStore, out_dir: &Path, opts: &BackupOptio
                 }
             }
         }
+    }
+    if !missing_required.is_empty() && !opts.dry_run {
+        return Err(AppError::internal(format!(
+            "backup is incomplete: {} referenced blob(s) missing from store (e.g. {})",
+            missing_required.len(),
+            missing_required.iter().take(5).cloned().collect::<Vec<_>>().join(", ")
+        )));
     }
 
     if !opts.dry_run {
@@ -484,6 +533,7 @@ fn drill_in(
             "SELECT DISTINCT hash FROM revisions WHERE hash != ''",
             "SELECT DISTINCT blob_hash FROM vault_snapshots WHERE blob_hash != ''",
             "SELECT DISTINCT chunk_hash FROM blob_chunks WHERE chunk_hash != ''",
+            "SELECT DISTINCT chunk_hash FROM virtual_blob_chunks WHERE chunk_hash != ''",
         ] {
             let mut s = conn.prepare(sql)?;
             for h in s.query_map([], |r| r.get::<_, String>(0))? {
@@ -497,11 +547,50 @@ fn drill_in(
     }
     report.referenced_blobs = referenced.len();
 
+    // Separate diskless SQLite-inline blobs from disk-backed CAS blobs.
+    let inline_set: HashSet<String> = db.with_conn(|c| {
+        let mut s = c.prepare("SELECT hash FROM blobs WHERE storage = 'inline'")?;
+        let rows = s.query_map([], |r| r.get::<_, String>(0))?.collect::<Result<HashSet<_>, _>>()?;
+        Ok(rows)
+    })?;
+    for hash in referenced.iter().filter(|h| inline_set.contains(*h)) {
+        let row: Option<(Vec<u8>, i64)> = db.with_conn(|c| {
+            Ok(c.query_row(
+                "SELECT bi.data, b.raw_size FROM blob_inline bi JOIN blobs b ON b.hash = bi.hash WHERE bi.hash = ?1",
+                [hash],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+        })?;
+        match row {
+            Some((data, expected_size)) => {
+                report.blobs_present += 1;
+                if verify {
+                    if baper_sync_proto::sha256_hex(&data) == *hash && data.len() as i64 == expected_size {
+                        report.blobs_verified += 1;
+                    } else {
+                        report.corrupt_blobs += 1;
+                        if report.corrupt_examples.len() < LIST_MAX {
+                            report.corrupt_examples.push(hash.clone());
+                        }
+                    }
+                }
+            }
+            None => {
+                report.missing_blobs += 1;
+                if report.missing_examples.len() < LIST_MAX {
+                    report.missing_examples.push(hash.clone());
+                }
+            }
+        }
+    }
+
+    let disk_referenced: Vec<&String> = referenced.iter().filter(|h| !inline_set.contains(*h)).collect();
     let Some(blobs_dir) = blobs_dir else {
-        if !referenced.is_empty() {
+        if !disk_referenced.is_empty() {
             report.problems.push(format!(
                 "the DB references {} blob(s) but the backup has no blobs/ folder (pass --blobs-dir)",
-                referenced.len()
+                disk_referenced.len()
             ));
         }
         return Ok(());
@@ -511,7 +600,7 @@ fn drill_in(
     }
     let check_root = if restore_blobs { root.join("blobs") } else { blobs_dir.to_path_buf() };
 
-    for hash in &referenced {
+    for hash in disk_referenced {
         if !baper_sync_proto::is_valid_sha256(hash) {
             report.problems.push(format!("invalid hash in DB: {hash:?}"));
             continue;

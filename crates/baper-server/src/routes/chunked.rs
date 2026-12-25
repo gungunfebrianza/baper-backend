@@ -17,11 +17,11 @@
 //! that blob any more. Quota counts committed file sizes only, so a composed file counts
 //! once when committed and chunk blobs (never committed) do not count.
 
-use crate::auth::{verify_vault_role, AuthContext};
+use crate::auth::{verify_vault_role, ScopedAuth};
 use crate::blobs::BlobStore;
 use crate::db::now_ms;
 use crate::error::{AppError, AppResult, ErrorCode, ResultExt};
-use crate::routes::blobs::{blob_available, blob_visible, record_blob};
+use crate::routes::blobs::{blob_available, blob_visible, maybe_replicate_to_s3, record_blob};
 use crate::state::AppState;
 use axum::extract::{Path, State};
 use axum::Json;
@@ -200,10 +200,11 @@ fn concat_stream(
 /// already-uploaded chunk blobs and record the recipe.
 pub async fn compose_blob(
     State(state): State<AppState>,
-    auth: AuthContext,
+    ScopedAuth(auth): ScopedAuth,
     Path(vault_id): Path<String>,
     Json(req): Json<ComposeBlobRequest>,
 ) -> AppResult<Json<BlobUploadResponse>> {
+    auth.check_scope(&vault_id, VaultRole::Editor, None)?;
     let (hash, chunks) = validate(req, state.blobs.max_blob_bytes())?;
     let unique = unique_hashes(&chunks);
 
@@ -267,6 +268,14 @@ pub async fn compose_blob(
             record_blob(&tx, &store, &vault_id, &rec, now)?;
             if is_virtual {
                 tx.execute("UPDATE blobs SET storage = 'virtual' WHERE hash = ?1", params![&rec.hash])?;
+                // Record global virtual recipe so GC never deletes chunks while ANY vault references `rec.hash`.
+                tx.execute("DELETE FROM virtual_blob_chunks WHERE hash = ?1", [&rec.hash])?;
+                let mut vins = tx.prepare_cached(
+                    "INSERT INTO virtual_blob_chunks (hash, idx, chunk_hash, chunk_size) VALUES (?1, ?2, ?3, ?4)",
+                )?;
+                for (i, c) in chunks.iter().enumerate() {
+                    vins.execute(params![&rec.hash, i as i64, &c.hash, c.size])?;
+                }
             }
             // Restart the chunks' GC grace windows: until the composed blob is committed,
             // nothing else may reference them.
@@ -295,6 +304,10 @@ pub async fn compose_blob(
         .await
         .context("compose_blob: record composed blob")?;
 
+    if !is_virtual {
+        maybe_replicate_to_s3(&state, stored.hash.clone(), stored.raw_size);
+    }
+
     Ok(Json(BlobUploadResponse {
         hash: stored.hash,
         raw_size: stored.raw_size,
@@ -307,9 +320,10 @@ pub async fn compose_blob(
 /// 404 when the blob is not visible to the vault or was not composed in it.
 pub async fn blob_chunks(
     State(state): State<AppState>,
-    auth: AuthContext,
+    ScopedAuth(auth): ScopedAuth,
     Path((vault_id, hash)): Path<(String, String)>,
 ) -> AppResult<Json<BlobChunksResponse>> {
+    auth.check_scope(&vault_id, VaultRole::Viewer, None)?;
     let hash = hash.trim().to_lowercase();
     if !is_valid_sha256(&hash) {
         return Err(AppError::bad_request("invalid sha256 hash"));

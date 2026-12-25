@@ -45,7 +45,7 @@ pub async fn create_webhook(
         .filter(|p| !p.is_empty());
     let id = uuid::Uuid::new_v4().to_string();
     let secret = generate_token("whsec");
-    let secret_db = secret.clone();
+    let secret_db = crate::security::encrypt_secret_at_rest(&secret, state.secret_key.as_ref())?;
     let now = now_ms();
 
     let webhook = state

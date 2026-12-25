@@ -1,4 +1,4 @@
-use crate::auth::{verify_vault_role, AuthContext};
+use crate::auth::{verify_vault_role, ScopedAuth};
 use crate::db::now_ms;
 use crate::error::{AppError, AppResult};
 use crate::state::AppState;
@@ -12,7 +12,7 @@ const MAX_HANDOFF_PAYLOAD_BYTES: usize = 64 * 1024;
 /// `GET /v1/vaults/{id}/handoff` — fetch the user's latest cross-device "Continue Working" state.
 pub async fn get_handoff(
     State(state): State<AppState>,
-    auth: AuthContext,
+    ScopedAuth(auth): ScopedAuth,
     Path(vault_id): Path<String>,
 ) -> AppResult<Json<Option<HandoffState>>> {
     auth.check_scope(&vault_id, VaultRole::Viewer, None)?;
@@ -53,7 +53,7 @@ pub async fn get_handoff(
 /// for all active devices of the current user (newest first, `feature: multi_handoff`).
 pub async fn list_handoff_devices(
     State(state): State<AppState>,
-    auth: AuthContext,
+    ScopedAuth(auth): ScopedAuth,
     Path(vault_id): Path<String>,
 ) -> AppResult<Json<Vec<HandoffState>>> {
     auth.check_scope(&vault_id, VaultRole::Viewer, None)?;
@@ -118,7 +118,7 @@ fn map_handoff_row(vault_id: &str, r: &rusqlite::Row<'_>, has_payload: bool) -> 
 /// optional extensible workspace payload per device (up to 4096 chars for E2EE paths).
 pub async fn put_handoff(
     State(state): State<AppState>,
-    auth: AuthContext,
+    ScopedAuth(auth): ScopedAuth,
     Path(vault_id): Path<String>,
     Json(req): Json<UpdateHandoffRequest>,
 ) -> AppResult<Json<HandoffState>> {

@@ -1,7 +1,7 @@
-use crate::auth::{vault_member_user_ids, verify_vault_role, AuthContext};
+use crate::auth::{vault_member_user_ids, verify_vault_role, ScopedAuth};
 use crate::db::now_ms;
 use crate::error::{AppError, AppResult, ResultExt};
-use crate::routes::blobs::blob_available;
+use crate::routes::blobs::{blob_available, load_blob_bytes};
 use crate::routes::sync::{check_case_collision, fetch_file_or_purged, manifest_at, normalize_path_for, vault_is_e2ee};
 use crate::state::AppState;
 use crate::state_hash;
@@ -33,7 +33,7 @@ fn default_limit() -> i64 {
 /// `GET /v1/vaults/{id}/history?path=...&limit=...&follow_renames=true` — server-side file revision timeline.
 pub async fn list_history(
     State(state): State<AppState>,
-    auth: AuthContext,
+    ScopedAuth(auth): ScopedAuth,
     Path(vault_id): Path<String>,
     Query(q): Query<HistoryQuery>,
 ) -> AppResult<Json<HistoryResponse>> {
@@ -140,7 +140,7 @@ fn map_rev(r: &rusqlite::Row<'_>) -> rusqlite::Result<RevisionInfo> {
 /// `GET /v1/vaults/{id}/trash` — list soft-deleted files still recoverable from retention history.
 pub async fn list_trash(
     State(state): State<AppState>,
-    auth: AuthContext,
+    ScopedAuth(auth): ScopedAuth,
     Path(vault_id): Path<String>,
 ) -> AppResult<Json<Vec<FileEntry>>> {
     auth.check_scope(&vault_id, VaultRole::Viewer, None)?;
@@ -180,7 +180,7 @@ pub async fn list_trash(
 /// paths) so users can reclaim retention space immediately instead of waiting for GC expiry.
 pub async fn purge_trash(
     State(state): State<AppState>,
-    auth: AuthContext,
+    ScopedAuth(auth): ScopedAuth,
     Path(vault_id): Path<String>,
     body: Option<Json<PurgeTrashRequest>>,
 ) -> AppResult<Json<PurgeTrashResponse>> {
@@ -280,7 +280,7 @@ fn resolve_restore_target(
 /// Enforces vault/account quotas, case-insensitive collision protection, and optional `base_rev` CAS.
 pub async fn restore_revision(
     State(state): State<AppState>,
-    auth: AuthContext,
+    ScopedAuth(auth): ScopedAuth,
     Path(vault_id): Path<String>,
     Json(req): Json<RestoreRevisionRequest>,
 ) -> AppResult<Json<CommittedFile>> {
@@ -432,6 +432,7 @@ pub async fn restore_revision(
     }
     crate::webhooks::dispatch_vault_webhooks(
         state.db.clone(),
+        state.secret_key,
         v_id_ws,
         "restore",
         committed.seq,
@@ -445,7 +446,7 @@ pub async fn restore_revision(
 /// or rewind the vault (or a folder `prefix`) to a point-in-time timestamp `at` (`dry_run` supported).
 pub async fn batch_restore(
     State(state): State<AppState>,
-    auth: AuthContext,
+    ScopedAuth(auth): ScopedAuth,
     Path(vault_id): Path<String>,
     Json(req): Json<BatchRestoreRequest>,
 ) -> AppResult<Json<BatchRestoreResponse>> {
@@ -622,7 +623,7 @@ pub async fn batch_restore(
             state.ws.publish(&uid, ev.clone());
         }
         let paths: Vec<String> = resp.restored.iter().map(|c| c.path.clone()).collect();
-        crate::webhooks::dispatch_vault_webhooks(state.db.clone(), v_id_ws, "restore", resp.latest_seq, paths);
+        crate::webhooks::dispatch_vault_webhooks(state.db.clone(), state.secret_key, v_id_ws, "restore", resp.latest_seq, paths);
     }
 
     Ok(Json(resp))
@@ -639,7 +640,7 @@ pub struct DiffQuery {
 /// between two historical revisions of a plaintext text file (≤ 1 MiB).
 pub async fn diff_revisions(
     State(state): State<AppState>,
-    auth: AuthContext,
+    ScopedAuth(auth): ScopedAuth,
     Path(vault_id): Path<String>,
     Query(q): Query<DiffQuery>,
 ) -> AppResult<Json<DiffResponse>> {
@@ -675,8 +676,8 @@ pub async fn diff_revisions(
         })
         .await?;
 
-    let a_bytes = state.blobs.get_bytes(&from_hash).await?;
-    let b_bytes = state.blobs.get_bytes(&to_hash).await?;
+    let a_bytes = load_blob_bytes(&state, &from_hash).await?;
+    let b_bytes = load_blob_bytes(&state, &to_hash).await?;
     let a_str = String::from_utf8(a_bytes).map_err(|_| AppError::bad_request("from_rev is binary, not UTF-8 text"))?;
     let b_str = String::from_utf8(b_bytes).map_err(|_| AppError::bad_request("to_rev is binary, not UTF-8 text"))?;
 

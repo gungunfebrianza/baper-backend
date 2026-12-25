@@ -1,8 +1,10 @@
-use crate::auth::{vault_member_user_ids, verify_vault_role, AuthContext};
+use crate::auth::{vault_member_user_ids, verify_vault_role, ScopedAuth};
 use crate::db::now_ms;
 use crate::error::{AppError, AppResult, ErrorCode, ResultExt};
 use crate::idempotency;
-use crate::routes::blobs::{blob_available, record_blob};
+use crate::routes::blobs::{
+    blob_available, check_pending_upload_quota, load_blob_bytes, maybe_replicate_to_s3, record_blob, record_inline_blob,
+};
 use crate::routes::coded;
 use crate::state::AppState;
 use crate::state_hash;
@@ -24,6 +26,8 @@ use std::collections::HashMap;
 
 const MAX_COMMIT_OPS: usize = 500;
 const MAX_MANIFEST_PAGE_LIMIT: usize = 5_000;
+/// Cap JSON DOM base blob size during server-side `json_patch` to prevent OOM.
+const MAX_JSON_PATCH_BASE_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, Deserialize)]
 pub struct ManifestQuery {
@@ -53,7 +57,7 @@ fn etag_matches(if_none_match: &str, etag: &str) -> bool {
 /// Sends `ETag: "seq-<N>"`, `X-Vault-State-Hash`, and honours `If-None-Match` (`304 Not Modified`).
 pub async fn get_manifest(
     State(state): State<AppState>,
-    auth: AuthContext,
+    ScopedAuth(auth): ScopedAuth,
     Path(vault_id): Path<String>,
     Query(q): Query<ManifestQuery>,
     headers: HeaderMap,
@@ -485,7 +489,8 @@ fn preflight_ops_readonly(
     conn: &Connection,
     blobs_store: &crate::blobs::BlobStore,
     vault_id: &str,
-    flat: Vec<FlatOp>,
+    flat: &[FlatOp],
+    in_flight_blobs: &HashMap<String, i64>,
 ) -> AppResult<CommitPreflightResponse> {
     let (owner_id, latest_seq, quota_bytes, vault_live): (String, i64, Option<i64>, i64) = conn.query_row(
         "SELECT user_id, latest_seq, quota_bytes, live_bytes FROM vaults WHERE id = ?1",
@@ -508,13 +513,21 @@ fn preflight_ops_readonly(
     for op in flat {
         match op {
             FlatOp::Put { path, base_rev, hash, size, meta, .. } => {
-                if !blob_available(conn, blobs_store, vault_id, &hash)? {
-                    if !missing_blobs.contains(&hash) {
+                let size = *size;
+                let base_rev = *base_rev;
+                if let Some(&patched_sz) = in_flight_blobs.get(hash) {
+                    if patched_sz != size {
+                        return Err(AppError::bad_request(format!(
+                            "declared size {size} for {path} does not match reconstructed blob size {patched_sz}"
+                        )));
+                    }
+                } else if !blob_available(conn, blobs_store, vault_id, hash)? {
+                    if !missing_blobs.contains(hash) {
                         missing_blobs.push(hash.clone());
                     }
                 } else {
                     let actual_size: Option<i64> =
-                        conn.query_row("SELECT raw_size FROM blobs WHERE hash = ?1", [&hash], |r| r.get(0)).optional()?;
+                        conn.query_row("SELECT raw_size FROM blobs WHERE hash = ?1", [hash], |r| r.get(0)).optional()?;
                     if let Some(actual) = actual_size {
                         if actual != size {
                             return Err(AppError::bad_request(format!(
@@ -524,27 +537,27 @@ fn preflight_ops_readonly(
                     }
                 }
 
-                let cur = match overlay.get(&path) {
+                let cur = match overlay.get(path) {
                     Some(r) => Some(r.clone()),
-                    None => fetch_file_or_purged(conn, vault_id, &path)?,
+                    None => fetch_file_or_purged(conn, vault_id, path)?,
                 };
                 let cur_rev = cur.as_ref().map_or(0, |c| c.rev);
                 if !base_rev_matches(cur.as_ref(), base_rev, true) {
-                    conflicts.push(build_conflict(conn, vault_id, path, base_rev, cur.as_ref(), "revision mismatch".into()));
+                    conflicts.push(build_conflict(conn, vault_id, path.clone(), base_rev, cur.as_ref(), "revision mismatch".into()));
                     continue;
                 }
 
-                let path_lower = case_fold_key(&path);
+                let path_lower = case_fold_key(path);
                 let live_collision = match overlay_lower.get(&path_lower) {
-                    Some(Some(other)) if other != &path => Some(other.clone()),
+                    Some(Some(other)) if other != path => Some(other.clone()),
                     Some(_) => None,
-                    None => check_case_collision(conn, vault_id, &path, &path_lower)?,
+                    None => check_case_collision(conn, vault_id, path, &path_lower)?,
                 };
                 if let Some(other) = live_collision {
                     conflicts.push(build_conflict(
                         conn,
                         vault_id,
-                        path,
+                        path.clone(),
                         base_rev,
                         cur.as_ref(),
                         format!("case-insensitive path collision with existing file '{other}'"),
@@ -577,35 +590,36 @@ fn preflight_ops_readonly(
                     path.clone(),
                     CurrentRow {
                         rev: next_rev,
-                        hash,
+                        hash: hash.clone(),
                         size,
                         deleted: false,
                         purged: false,
                         updated_by: None,
                         updated_at: 0,
-                        meta,
+                        meta: meta.clone(),
                     },
                 );
-                overlay_lower.insert(path_lower, Some(path));
+                overlay_lower.insert(path_lower, Some(path.clone()));
                 would_commit += 1;
             }
             FlatOp::Delete { path, base_rev, .. } => {
-                let cur = match overlay.get(&path) {
+                let base_rev = *base_rev;
+                let cur = match overlay.get(path) {
                     Some(r) => Some(r.clone()),
-                    None => fetch_file_or_purged(conn, vault_id, &path)?,
+                    None => fetch_file_or_purged(conn, vault_id, path)?,
                 };
                 let cur_rev = cur.as_ref().map_or(0, |c| c.rev);
                 if !base_rev_matches(cur.as_ref(), base_rev, false) {
-                    conflicts.push(build_conflict(conn, vault_id, path, base_rev, cur.as_ref(), "revision mismatch".into()));
+                    conflicts.push(build_conflict(conn, vault_id, path.clone(), base_rev, cur.as_ref(), "revision mismatch".into()));
                     continue;
                 }
                 if let Some(c) = cur.as_ref().filter(|c| !c.deleted) {
                     delta_total -= c.size;
                 }
                 let next_rev = cur_rev + 1;
-                let path_lower = case_fold_key(&path);
+                let path_lower = case_fold_key(path);
                 overlay.insert(
-                    path,
+                    path.clone(),
                     CurrentRow {
                         rev: next_rev,
                         hash: String::new(),
@@ -842,10 +856,10 @@ fn apply_ops(
     Ok(out)
 }
 
-/// Reconstruct a patched blob from `base_hash` + `patch_b64` using `json_patch` (RFC 6902) or
-/// `zstd_dict` (zstd dictionary delta), verify `sha256 == expected_hash` & `len == expected_size`,
-/// and store the resulting blob into CAS.
-async fn materialize_patch_blob(
+/// Reconstruct a patched blob in memory from `base_hash` + `patch_b64` using `json_patch`
+/// (RFC 6902, capped at 8 MiB base) or `zstd_dict`, verifying `sha256 == expected_hash` &
+/// `len == expected_size`. Supports inline SQLite blobs and S3 hydration; does not write to disk.
+async fn reconstruct_patch_blob(
     state: &AppState,
     vault_id: &str,
     base_hash: &str,
@@ -853,7 +867,7 @@ async fn materialize_patch_blob(
     expected_size: i64,
     codec: &str,
     patch_b64: &str,
-) -> AppResult<crate::blobs::StoredBlob> {
+) -> AppResult<Vec<u8>> {
     let base_h = base_hash.trim().to_lowercase();
     if !is_valid_sha256(&base_h) {
         return Err(AppError::bad_request("invalid base_hash in patch op"));
@@ -871,7 +885,7 @@ async fn materialize_patch_blob(
     let patch_bytes = base64::engine::general_purpose::STANDARD
         .decode(patch_b64.trim())
         .map_err(|_| AppError::bad_request("invalid base64 in patch_b64"))?;
-    let base_bytes = state.blobs.get_bytes(&base_h).await?;
+    let base_bytes = load_blob_bytes(state, &base_h).await?;
     let max_blob = state.blobs.max_blob_bytes();
     let codec_owned = codec.trim().to_ascii_lowercase();
     let expected_sz = expected_size;
@@ -879,6 +893,11 @@ async fn materialize_patch_blob(
     let reconstructed = tokio::task::spawn_blocking(move || -> AppResult<Vec<u8>> {
         match codec_owned.as_str() {
             "json_patch" => {
+                if base_bytes.len() > MAX_JSON_PATCH_BASE_BYTES {
+                    return Err(AppError::payload_too_large(format!(
+                        "json_patch base blob exceeds {MAX_JSON_PATCH_BASE_BYTES} bytes"
+                    )));
+                }
                 let mut doc: serde_json::Value = serde_json::from_slice(&base_bytes)
                     .map_err(|e| AppError::bad_request(format!("base blob is not valid JSON: {e}")))?;
                 let patch_val: serde_json::Value = serde_json::from_slice(&patch_bytes)
@@ -917,14 +936,14 @@ async fn materialize_patch_blob(
             "patched sha256 mismatch: expected {expected_hash}, got {actual_hash}"
         )));
     }
-    state.blobs.put_bytes(expected_hash, bytes::Bytes::from(reconstructed)).await
+    Ok(reconstructed)
 }
 
 /// `POST /v1/vaults/{id}/commit` — atomic batch commit with optimistic `base_rev` CAS.
 /// With `?dry_run=true` it answers a [`CommitPreflightResponse`] read-only on the WAL reader pool.
 pub async fn commit_changes(
     State(state): State<AppState>,
-    auth: AuthContext,
+    ScopedAuth(auth): ScopedAuth,
     Path(vault_id): Path<String>,
     Query(cq): Query<CommitQuery>,
     headers: HeaderMap,
@@ -958,7 +977,8 @@ pub async fn commit_changes(
 
     let max_blob = state.config.max_blob_bytes as i64;
     let mut flat = Vec::with_capacity(req.ops.len());
-    let mut patched_blobs: Vec<crate::blobs::StoredBlob> = Vec::new();
+    let mut pending_patches: HashMap<String, Vec<u8>> = HashMap::new();
+    let mut in_flight_sizes: HashMap<String, i64> = HashMap::new();
     for op in req.ops {
         match op {
             CommitOp::Put { path, base_rev, hash, size, mtime_ms, meta } => {
@@ -1027,11 +1047,10 @@ pub async fn commit_changes(
                 if size < 0 || size > max_blob {
                     return Err(AppError::payload_too_large(format!("invalid size for {path}")));
                 }
-                if !cq.dry_run {
-                    let stored =
-                        materialize_patch_blob(&state, &vault_id, &base_hash, &hash, size, &codec, &patch_b64).await?;
-                    patched_blobs.push(stored);
-                }
+                let reconstructed =
+                    reconstruct_patch_blob(&state, &vault_id, &base_hash, &hash, size, &codec, &patch_b64).await?;
+                in_flight_sizes.insert(hash.clone(), size);
+                pending_patches.entry(hash.clone()).or_insert(reconstructed);
                 flat.push(FlatOp::Put {
                     path,
                     base_rev,
@@ -1051,15 +1070,53 @@ pub async fn commit_changes(
     let device_id = auth.device_id.clone();
 
     if cq.dry_run {
-        // Purely read-only on WAL reader pool: zero writer-lock contention.
+        // Purely read-only on WAL reader pool: zero writer-lock contention and zero disk writes.
         let resp = state
             .db
             .run_read(move |conn| {
                 verify_vault_role(conn, &vault_id, &auth.user_id, VaultRole::Editor)?;
-                preflight_ops_readonly(conn, &blobs_store, &vault_id, flat)
+                preflight_ops_readonly(conn, &blobs_store, &vault_id, &flat, &in_flight_sizes)
             })
             .await?;
         return Ok(Json(resp).into_response());
+    }
+
+    // Before writing any patched blobs to disk, verify CAS `base_rev`, quotas, and pending upload
+    // quota so a conflicting or over-quota patch commit never writes stray blobs.
+    let mut patched_disk_blobs: Vec<crate::blobs::StoredBlob> = Vec::new();
+    let mut patched_inline_blobs: Vec<(String, Vec<u8>)> = Vec::new();
+    if !pending_patches.is_empty() {
+        let total_patch_bytes: i64 = pending_patches.values().map(|v| v.len() as i64).sum();
+        let pending_limit = state.config.max_pending_blob_bytes;
+        let v_pre = vault_id.clone();
+        let u_pre = auth.user_id.clone();
+        let store_pre = state.blobs.clone();
+        // Move `flat` into precheck and return it back to avoid cloning `FlatOp`.
+        let (pre, flat_back) = state
+            .db
+            .run_read(move |conn| {
+                verify_vault_role(conn, &v_pre, &u_pre, VaultRole::Editor)?;
+                check_pending_upload_quota(conn, &v_pre, total_patch_bytes, pending_limit)?;
+                let pre = preflight_ops_readonly(conn, &store_pre, &v_pre, &flat, &in_flight_sizes)?;
+                Ok((pre, flat))
+            })
+            .await?;
+        flat = flat_back;
+        if !pre.conflicts.is_empty() {
+            return Err(AppError::sync_conflict(pre.conflicts));
+        }
+        if let Some(q) = pre.quota {
+            return Err(AppError::quota(q));
+        }
+        let inline_limit = state.config.inline_blob_max_bytes;
+        for (h, bytes) in pending_patches {
+            if inline_limit > 0 && (bytes.len() as u64) <= inline_limit {
+                patched_inline_blobs.push((h, bytes));
+            } else {
+                let stored = state.blobs.put_bytes(&h, bytes::Bytes::from(bytes)).await?;
+                patched_disk_blobs.push(stored);
+            }
+        }
     }
 
     enum CommitOutcome {
@@ -1067,6 +1124,7 @@ pub async fn commit_changes(
         Replayed(Response),
     }
 
+    let s3_targets: Vec<(String, i64)> = patched_disk_blobs.iter().map(|b| (b.hash.clone(), b.raw_size)).collect();
     let outcome = state
         .db
         .run(move |conn| -> AppResult<CommitOutcome> {
@@ -1077,8 +1135,11 @@ pub async fn commit_changes(
                 }
             }
             verify_vault_role(&tx, &vault_id, &auth.user_id, VaultRole::Editor)?;
-            for rec in &patched_blobs {
+            for rec in &patched_disk_blobs {
                 record_blob(&tx, &blobs_store, &vault_id, rec, now)?;
+            }
+            for (h, raw) in &patched_inline_blobs {
+                record_inline_blob(&tx, &vault_id, h, raw, now)?;
             }
             let applied = apply_ops(&tx, &blobs_store, &vault_id, &device_id, flat, now)?;
             if !applied.conflicts.is_empty() {
@@ -1104,6 +1165,10 @@ pub async fn commit_changes(
         CommitOutcome::Committed(resp, members) => (resp, members),
     };
 
+    for (h, sz) in s3_targets {
+        maybe_replicate_to_s3(&state, h, sz);
+    }
+
     let ev = WsEvent::VaultChanged {
         vault_id: resp.vault_id.clone(),
         seq: resp.latest_seq,
@@ -1115,6 +1180,7 @@ pub async fn commit_changes(
     let changed_paths: Vec<String> = resp.committed.iter().map(|c| c.path.clone()).collect();
     crate::webhooks::dispatch_vault_webhooks(
         state.db.clone(),
+        state.secret_key,
         resp.vault_id.clone(),
         "commit",
         resp.latest_seq,

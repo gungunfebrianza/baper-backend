@@ -79,10 +79,10 @@ pub fn scrub_batch(
     quarantine: bool,
 ) -> AppResult<ScrubReport> {
     let after = cursor.clone();
-    let rows: Vec<(String, i64)> = db.with_read_conn(|c| {
-        let mut s = c.prepare("SELECT hash, raw_size FROM blobs WHERE hash > ?1 ORDER BY hash LIMIT ?2")?;
+    let rows: Vec<(String, i64, String)> = db.with_read_conn(|c| {
+        let mut s = c.prepare("SELECT hash, raw_size, storage FROM blobs WHERE hash > ?1 ORDER BY hash LIMIT ?2")?;
         let rows = s
-            .query_map(rusqlite::params![after, limit as i64], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .query_map(rusqlite::params![after, limit as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
     })?;
@@ -96,7 +96,41 @@ pub fn scrub_batch(
         })
         .unwrap_or(true)
     };
-    for (hash, raw_size) in rows {
+    for (hash, raw_size, storage) in rows {
+        if storage == "inline" {
+            let inline_bytes: Option<Vec<u8>> = db
+                .with_read_conn(|c| {
+                    Ok(rusqlite::OptionalExtension::optional(c.query_row(
+                        "SELECT data FROM blob_inline WHERE hash = ?1",
+                        [&hash],
+                        |r| r.get(0),
+                    ))?)
+                })
+                .unwrap_or(None);
+            match inline_bytes {
+                Some(data) => {
+                    report.checked += 1;
+                    report.checked_bytes += data.len() as u64;
+                    let actual = baper_sync_proto::sha256_hex(&data);
+                    if actual != hash || data.len() as i64 != raw_size {
+                        tracing::error!(%hash, %actual, len = data.len(), raw_size, "inline blob failed scrub");
+                        if quarantine {
+                            let _ = db.with_conn(|c| {
+                                c.execute("DELETE FROM blob_inline WHERE hash = ?1", [&hash])?;
+                                Ok(())
+                            });
+                        }
+                        report.corrupt.push(hash);
+                    }
+                }
+                None => {
+                    if still_recorded(&hash) {
+                        report.missing.push(hash);
+                    }
+                }
+            }
+            continue;
+        }
         let path = blobs.blob_path(&hash)?;
         if !path.is_file() {
             if still_recorded(&hash) {

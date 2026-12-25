@@ -7,11 +7,20 @@ use rusqlite::params;
 use serde::Serialize;
 use sha2::Sha256;
 use std::net::{IpAddr, ToSocketAddrs};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
+use tokio::sync::Semaphore;
 
 type HmacSha256 = Hmac<Sha256>;
 
 const WEBHOOK_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_CONCURRENT_WEBHOOKS: usize = 8;
+const WEBHOOK_RETRY_DELAYS_SECS: [u64; 2] = [1, 4];
+
+fn webhook_semaphore() -> &'static Arc<Semaphore> {
+    static SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    SEM.get_or_init(|| Arc::new(Semaphore::new(MAX_CONCURRENT_WEBHOOKS)))
+}
 
 /// Returns true if `ip` is loopback, private (RFC 1918), link-local (169.254.0.0/16 cloud
 /// metadata), CGNAT, multicast, unspecified, or IPv6 ULA/link-local.
@@ -75,29 +84,44 @@ pub fn validate_webhook_url(raw: &str) -> AppResult<String> {
     Ok(url.to_string())
 }
 
-/// Resolve host right before dispatch to defeat DNS rebinding into private/metadata IPs.
-fn verify_resolved_ips(url: &str) -> Result<(), String> {
+/// Resolve host right before dispatch to defeat DNS rebinding into private/metadata IPs,
+/// returning `(host, port, pinned_ip)` so `curl --resolve` connects strictly to the verified IP.
+fn verify_resolved_ips(url: &str) -> Result<(String, u16, IpAddr), String> {
     let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")).ok_or("invalid scheme")?;
     let is_https = url.starts_with("https://");
+    let default_port: u16 = if is_https { 443 } else { 80 };
     let authority = rest.split('/').next().unwrap_or("");
     let host_port = authority.rsplit('@').next().unwrap_or("");
-    let addr_str = if host_port.contains(':') && !host_port.ends_with(']') {
-        host_port.to_string()
+    let (host, port) = if let Some(bracketed) = host_port.strip_prefix('[') {
+        let Some((h, after)) = bracketed.split_once(']') else {
+            return Err("invalid IPv6 literal in webhook URL".into());
+        };
+        let p = match after.strip_prefix(':') {
+            Some(ps) => ps.parse::<u16>().map_err(|_| "invalid port in webhook URL")?,
+            None => default_port,
+        };
+        (h.to_string(), p)
+    } else if let Some((h, ps)) = host_port.rsplit_once(':') {
+        let p = ps.parse::<u16>().map_err(|_| "invalid port in webhook URL")?;
+        (h.to_string(), p)
     } else {
-        format!("{host_port}:{}", if is_https { 443 } else { 80 })
+        (host_port.to_string(), default_port)
     };
-    let addrs = addr_str.to_socket_addrs().map_err(|e| format!("DNS resolution failed: {e}"))?;
-    let mut count = 0usize;
+    let lookup_host = if host.contains(':') { format!("[{host}]:{port}") } else { format!("{host}:{port}") };
+    let addrs = lookup_host.to_socket_addrs().map_err(|e| format!("DNS resolution failed: {e}"))?;
+    let mut pinned: Option<IpAddr> = None;
     for sa in addrs {
-        count += 1;
         if is_blocked_ssrf_ip(sa.ip()) {
             return Err(format!("SSRF blocked: resolved IP {} is private/loopback", sa.ip()));
         }
+        if pinned.is_none() {
+            pinned = Some(sa.ip());
+        }
     }
-    if count == 0 {
+    let Some(ip) = pinned else {
         return Err("DNS returned no addresses".into());
-    }
-    Ok(())
+    };
+    Ok((host, port, ip))
 }
 
 /// Compute `sha256=<hex>` HMAC signature over `body` with `secret`.
@@ -116,8 +140,16 @@ pub struct WebhookPayload {
     pub timestamp_ms: i64,
 }
 
-/// Fire-and-forget dispatch of matching enabled webhooks for `vault_id`.
-pub fn dispatch_vault_webhooks(db: Db, vault_id: String, event: &'static str, seq: i64, paths: Vec<String>) {
+/// Fire-and-forget dispatch of matching enabled webhooks for `vault_id`, bounded by a global
+/// concurrency semaphore with pinned-IP `--resolve`, `--max-redirs 0`, and bounded retries.
+pub fn dispatch_vault_webhooks(
+    db: Db,
+    secret_key: Option<[u8; 32]>,
+    vault_id: String,
+    event: &'static str,
+    seq: i64,
+    paths: Vec<String>,
+) {
     tokio::spawn(async move {
         let hooks: Vec<(String, String, String, String, Option<String>)> = match db
             .run_read({
@@ -143,7 +175,7 @@ pub fn dispatch_vault_webhooks(db: Db, vault_id: String, event: &'static str, se
             return;
         }
         let ts = now_ms();
-        for (id, url, secret, events_csv, path_prefix) in hooks {
+        for (id, url, secret_enc, events_csv, path_prefix) in hooks {
             if !events_csv.split(',').any(|e| e.trim() == event || e.trim() == "*") {
                 continue;
             }
@@ -154,6 +186,13 @@ pub fn dispatch_vault_webhooks(db: Db, vault_id: String, event: &'static str, se
             if matched_paths.is_empty() {
                 continue;
             }
+            let secret = match crate::security::decrypt_secret_at_rest(&secret_enc, secret_key.as_ref()) {
+                Ok(s) => s,
+                Err(e) => {
+                    tracing::error!(webhook_id = %id, error = %e, "cannot decrypt webhook secret");
+                    continue;
+                }
+            };
             let payload = WebhookPayload {
                 event: event.to_string(),
                 vault_id: vault_id.clone(),
@@ -163,7 +202,17 @@ pub fn dispatch_vault_webhooks(db: Db, vault_id: String, event: &'static str, se
             };
             let Ok(body) = serde_json::to_vec(&payload) else { continue };
             let sig = sign_payload(&secret, &body);
-            let res = deliver_once(&url, &sig, event, &body).await;
+            let mut res = deliver_once(&url, &sig, event, &body).await;
+            for &delay_secs in &WEBHOOK_RETRY_DELAYS_SECS {
+                match &res {
+                    Ok(()) => break,
+                    Err(e) if e.starts_with("SSRF blocked") => break,
+                    Err(_) => {
+                        tokio::time::sleep(Duration::from_secs(delay_secs)).await;
+                        res = deliver_once(&url, &sig, event, &body).await;
+                    }
+                }
+            }
             let now = now_ms();
             let _ = db
                 .run(move |conn| {
@@ -189,14 +238,24 @@ pub fn dispatch_vault_webhooks(db: Db, vault_id: String, event: &'static str, se
 }
 
 async fn deliver_once(url: &str, sig: &str, event: &str, body: &[u8]) -> Result<(), String> {
+    let _permit = webhook_semaphore().acquire().await.map_err(|_| "webhook limiter closed".to_string())?;
     let url_owned = url.to_string();
-    tokio::task::spawn_blocking(move || verify_resolved_ips(&url_owned))
+    let (host, port, pinned_ip) = tokio::task::spawn_blocking(move || verify_resolved_ips(&url_owned))
         .await
         .map_err(|e| format!("dns task failed: {e}"))??;
+    let ip_str = match pinned_ip {
+        IpAddr::V4(v4) => v4.to_string(),
+        IpAddr::V6(v6) => format!("[{v6}]"),
+    };
+    let resolve_arg = format!("{host}:{port}:{ip_str}");
 
     let mut cmd = tokio::process::Command::new("curl");
     cmd.args([
         "-fsS",
+        "--max-redirs",
+        "0",
+        "--resolve",
+        &resolve_arg,
         "-m",
         "10",
         "-X",

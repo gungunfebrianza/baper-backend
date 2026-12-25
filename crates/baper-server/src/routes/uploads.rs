@@ -9,11 +9,11 @@
 //! Partial bytes live in `<blobs>/.uploads/<id>.part` (the data volume); the `uploads`
 //! table holds the authoritative offset. Uploads idle for 24 h are removed by GC.
 
-use crate::auth::{verify_vault_role, AuthContext};
+use crate::auth::{verify_vault_role, AuthContext, ScopedAuth};
 use crate::db::now_ms;
 use crate::error::{AppError, AppResult, ErrorCode, LogErr, ResultExt};
 use crate::idempotency;
-use crate::routes::blobs::{blob_available, check_pending_upload_quota, record_blob};
+use crate::routes::blobs::{blob_available, check_pending_upload_quota, maybe_replicate_to_s3, record_blob};
 use crate::routes::coded;
 use crate::state::AppState;
 use axum::body::Body;
@@ -152,11 +152,12 @@ fn offset_response(status: StatusCode, offset: i64, size: i64) -> Response {
 /// `POST /v1/vaults/{id}/uploads` — start a resumable upload.
 pub async fn create_upload(
     State(state): State<AppState>,
-    auth: AuthContext,
+    ScopedAuth(auth): ScopedAuth,
     Path(vault_id): Path<String>,
     headers: HeaderMap,
     Json(req): Json<CreateUploadRequest>,
 ) -> AppResult<Response> {
+    auth.check_scope(&vault_id, VaultRole::Editor, None)?;
     let hash = req.hash.trim().to_lowercase();
     if !is_valid_sha256(&hash) {
         return Err(AppError::bad_request("invalid sha256 hash"));
@@ -279,9 +280,10 @@ pub async fn create_upload(
 /// `HEAD /v1/vaults/{id}/uploads/{upload_id}` — current offset in `Upload-Offset`.
 pub async fn head_upload(
     State(state): State<AppState>,
-    auth: AuthContext,
+    ScopedAuth(auth): ScopedAuth,
     Path((vault_id, upload_id)): Path<(String, String)>,
 ) -> AppResult<Response> {
+    auth.check_scope(&vault_id, VaultRole::Editor, None)?;
     let row = load_upload(&state, &auth, &vault_id, &upload_id).await?;
     Ok(offset_response(StatusCode::OK, row.received, row.size))
 }
@@ -289,11 +291,12 @@ pub async fn head_upload(
 /// `PATCH /v1/vaults/{id}/uploads/{upload_id}` — append bytes at `Upload-Offset`.
 pub async fn patch_upload(
     State(state): State<AppState>,
-    auth: AuthContext,
+    ScopedAuth(auth): ScopedAuth,
     Path((vault_id, upload_id)): Path<(String, String)>,
     headers: HeaderMap,
     body: Body,
 ) -> AppResult<Json<UploadOffsetResponse>> {
+    auth.check_scope(&vault_id, VaultRole::Editor, None)?;
     let claimed: i64 = headers
         .get(UPLOAD_OFFSET)
         .and_then(|v| v.to_str().ok())
@@ -377,9 +380,10 @@ pub async fn patch_upload(
 /// `POST /v1/vaults/{id}/uploads/{upload_id}/complete` — verify and store the blob.
 pub async fn complete_upload(
     State(state): State<AppState>,
-    auth: AuthContext,
+    ScopedAuth(auth): ScopedAuth,
     Path((vault_id, upload_id)): Path<(String, String)>,
 ) -> AppResult<Json<CompleteUploadResponse>> {
+    auth.check_scope(&vault_id, VaultRole::Editor, None)?;
     let row = load_upload(&state, &auth, &vault_id, &upload_id).await?;
     let Some(_guard) = UploadGuard::claim(&upload_id) else {
         return Err(coded::offset_mismatch(row.received).with("busy", true));
@@ -419,6 +423,7 @@ pub async fn complete_upload(
         })
         .await?;
     remove_upload_file(&path).await;
+    maybe_replicate_to_s3(&state, stored.hash.clone(), stored.raw_size);
 
     Ok(Json(CompleteUploadResponse {
         hash: stored.hash,

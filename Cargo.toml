@@ -16,10 +16,12 @@ bytes = "1"
 chacha20poly1305 = "0.10"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive", "env"] }
+ed25519-dalek = { version = "2", features = ["pkcs8"] }
 futures-util = "0.3"
 hex = "0.4"
 hmac = "0.12"
 mimalloc = { version = "0.1", default-features = false }
+p256 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
 rand = "0.8"
 rusqlite = { version = "0.34", features = ["bundled", "backup"] }
 serde = { version = "1", features = ["derive"] }

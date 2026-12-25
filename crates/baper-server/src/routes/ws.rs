@@ -47,6 +47,7 @@ pub async fn ws_handler(
         .ok_or_else(|| AppError::unauthorized("missing WebSocket access token"))?;
 
     let auth = authenticate_access_token(&state.db, &bearer).await?;
+    auth.require_device_session()?;
     let max_per_user = state.config.max_ws_per_user;
     if max_per_user > 0 && state.ws.active_subscribers(&auth.user_id) >= max_per_user {
         return Err(AppError::rate_limited("too many open WebSocket connections for this account", 5));
@@ -84,19 +85,23 @@ enum Session {
     Expired,
 }
 
-/// Re-check the device behind a socket: revocation (also by the CLI, from another process)
+/// Re-check the device behind a socket: revocation (also by the CLI), account suspension,
 /// and access-token expiry end the connection.
 async fn session_state(db: &Db, device_id: &str) -> AppResult<Session> {
     let id = device_id.to_string();
     db.run_read(move |conn| {
-        let row: Option<(Option<i64>, i64)> = conn
-            .query_row("SELECT revoked_at, access_expires_at FROM devices WHERE id = ?1", [&id], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })
+        let row: Option<(Option<i64>, i64, Option<i64>)> = conn
+            .query_row(
+                "SELECT d.revoked_at, d.access_expires_at, u.suspended_at
+                 FROM devices d JOIN users u ON u.id = d.user_id
+                 WHERE d.id = ?1",
+                [&id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
             .optional()?;
         Ok(match row {
-            None | Some((Some(_), _)) => Session::Revoked,
-            Some((None, exp)) if exp <= now_secs() => Session::Expired,
+            None | Some((Some(_), _, _)) | Some((_, _, Some(_))) => Session::Revoked,
+            Some((None, exp, None)) if exp <= now_secs() => Session::Expired,
             Some(_) => Session::Active,
         })
     })

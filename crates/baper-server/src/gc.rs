@@ -41,16 +41,20 @@ const BLOB_GRACE_MS: i64 = 3600 * 1000;
 /// `.tmp/` files untouched this long are leftovers (active uploads write continuously).
 pub const TMP_GRACE: std::time::Duration = std::time::Duration::from_secs(3600);
 
-/// Blob not referenced by any file, kept revision or snapshot, nor a chunk of a live recipe
-/// (`?1` = hash). Uses the `files(hash)`, `revisions(hash)`, `vault_snapshots(blob_hash)`
-/// and `blob_chunks(chunk_hash)` indexes.
+/// Blob not referenced by any file, kept revision or snapshot, nor a chunk of a live per-vault
+/// or global virtual (`BVIR`) recipe (`?1` = hash). Protecting global `virtual_blob_chunks`
+/// prevents cross-vault dedup from losing chunks when the originating vault drops its recipe.
 const UNREFERENCED: &str = "NOT EXISTS (SELECT 1 FROM files f WHERE f.hash = ?1)
      AND NOT EXISTS (SELECT 1 FROM revisions r WHERE r.hash = ?1)
      AND NOT EXISTS (SELECT 1 FROM vault_snapshots s WHERE s.blob_hash = ?1)
      AND NOT EXISTS (SELECT 1 FROM blob_chunks bc WHERE bc.chunk_hash = ?1
        AND (EXISTS (SELECT 1 FROM files f WHERE f.vault_id = bc.vault_id AND f.hash = bc.hash)
          OR EXISTS (SELECT 1 FROM revisions r WHERE r.vault_id = bc.vault_id AND r.hash = bc.hash)
-         OR EXISTS (SELECT 1 FROM vault_snapshots s WHERE s.vault_id = bc.vault_id AND s.blob_hash = bc.hash)))";
+         OR EXISTS (SELECT 1 FROM vault_snapshots s WHERE s.vault_id = bc.vault_id AND s.blob_hash = bc.hash)))
+     AND NOT EXISTS (SELECT 1 FROM virtual_blob_chunks vbc WHERE vbc.chunk_hash = ?1
+       AND (EXISTS (SELECT 1 FROM files f WHERE f.hash = vbc.hash)
+         OR EXISTS (SELECT 1 FROM revisions r WHERE r.hash = vbc.hash)
+         OR EXISTS (SELECT 1 FROM vault_snapshots s WHERE s.blob_hash = vbc.hash)))";
 
 /// `blob_chunks bc` rows whose composed blob is still referenced by the recipe's vault (a
 /// live file, kept revision or snapshot): their chunks stay stored and visible.
@@ -81,6 +85,18 @@ fn count(conn: &rusqlite::Connection, sql: &str, p: impl rusqlite::Params) -> Ap
 ///    shard's worth of hashes instead of the whole store);
 /// 4. partial upload files and `.tmp/` leftovers.
 pub fn run_gc(db: &Db, blobs: &BlobStore, retention_days: u64, dry_run: bool) -> AppResult<GcReport> {
+    run_gc_with_s3(db, blobs, None, retention_days, dry_run)
+}
+
+/// Garbage-collect expired revisions, tombstones, unreferenced local blobs, and (when `s3` is
+/// configured) asynchronously delete unreferenced `s3_synced` objects from S3/R2 cold storage.
+pub fn run_gc_with_s3(
+    db: &Db,
+    blobs: &BlobStore,
+    s3: Option<&crate::s3::S3Config>,
+    retention_days: u64,
+    dry_run: bool,
+) -> AppResult<GcReport> {
     // Never delete blobs while a backup (in this process or another) is between its DB copy and blob copy.
     let lock_dir = db.path().parent().unwrap_or_else(|| blobs.root());
     let _guard = crate::backup::maintenance_lock_dir(lock_dir);
@@ -192,41 +208,38 @@ pub fn run_gc(db: &Db, blobs: &BlobStore, retention_days: u64, dry_run: bool) ->
     }
 
     // --- Phase 2: unreferenced blobs, in batches ---------------------------------------------
+    let mut s3_to_delete: Vec<String> = Vec::new();
     let mut after = String::new();
     loop {
-        let page: Vec<(String, i64)> = db.with_read_conn(|c| {
+        let page: Vec<(String, i64, String, i64)> = db.with_read_conn(|c| {
             let mut s = c.prepare(&format!(
-                "SELECT b.hash, b.stored_size FROM blobs b
+                "SELECT b.hash, b.stored_size, b.storage, b.s3_synced FROM blobs b
                  WHERE b.hash > ?2 AND (?3 OR b.created_at < ?4) AND {}
                  ORDER BY b.hash LIMIT ?5",
                 UNREFERENCED.replace("?1", "b.hash")
             ))?;
             let rows = s
                 .query_map(rusqlite::params![0, after, no_grace, blob_grace, ORPHAN_BATCH], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?))
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(rows)
         })?;
-        let Some((last, _)) = page.last() else { break };
+        let Some((last, _, _, _)) = page.last() else { break };
         after = last.clone();
         let full_page = page.len() as i64 == ORPHAN_BATCH;
 
         if dry_run {
             report.pruned_blobs += page.len();
-            report.freed_bytes += page.iter().map(|(_, s)| s).sum::<i64>();
+            report.freed_bytes += page.iter().map(|(_, s, _, _)| s).sum::<i64>();
         } else {
-            let (n, freed, failed) = db.with_conn(|conn| {
-                // IMMEDIATE holds SQLite's write lock from the re-check to the commit; the
-                // files are removed *before* committing. Uploads and commits check the file
-                // under the same lock, so neither this process (writer mutex) nor a server
-                // running beside a CLI `gc` (SQLite lock) can start using a doomed blob.
+            let (n, freed, failed, s3_batch) = db.with_conn(|conn| {
                 let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
                 let mut gone = 0usize;
                 let mut freed = 0i64;
                 let mut failed = 0usize;
-                for (hash, stored_size) in &page {
-                    // Re-check under the writer: an upload or commit may have claimed it.
+                let mut s3_gone = Vec::new();
+                for (hash, stored_size, storage, s3_synced) in &page {
                     let still: bool = tx.query_row(
                         &format!("SELECT EXISTS(SELECT 1 FROM blobs WHERE hash = ?1 AND (?2 OR created_at < ?3)) AND {UNREFERENCED}"),
                         rusqlite::params![hash, no_grace, blob_grace],
@@ -235,29 +248,48 @@ pub fn run_gc(db: &Db, blobs: &BlobStore, retention_days: u64, dry_run: bool) ->
                     if !still {
                         continue;
                     }
-                    // Delete the file first: if removal fails, keep the DB row so the next
-                    // GC run retries instead of leaving an unreachable file on disk.
-                    if let Err(e) = blobs.delete(hash) {
-                        tracing::error!(%hash, error = %e, "gc failed to delete blob file; keeping row for retry");
-                        failed += 1;
-                        continue;
+                    // Inline blobs have no file on disk; delete disk file for file/virtual blobs.
+                    if storage != "inline" {
+                        if let Err(e) = blobs.delete(hash) {
+                            tracing::error!(%hash, error = %e, "gc failed to delete blob file; keeping row for retry");
+                            failed += 1;
+                            continue;
+                        }
                     }
                     tx.execute("DELETE FROM blobs WHERE hash = ?1", [hash])?;
                     tx.execute("DELETE FROM vault_blobs WHERE hash = ?1", [hash])?;
+                    if *s3_synced != 0 {
+                        s3_gone.push(hash.clone());
+                    }
                     gone += 1;
                     freed += stored_size;
                 }
-                // If this commit failed the rows would survive without files: harmless, as
-                // nothing references them and `blobs/missing` reports them for re-upload.
                 tx.commit()?;
-                Ok((gone, freed, failed))
+                Ok((gone, freed, failed, s3_gone))
             })?;
             report.pruned_blobs += n;
             report.freed_bytes += freed;
             report.delete_failures += failed;
+            s3_to_delete.extend(s3_batch);
         }
         if !full_page {
             break;
+        }
+    }
+
+    if !dry_run && !s3_to_delete.is_empty() {
+        if let Some(s3_cfg) = s3 {
+            let s3_c = s3_cfg.clone();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    for hash in s3_to_delete {
+                        let key = s3_c.object_key(&hash);
+                        if let Err(e) = s3_c.delete_object(&key).await {
+                            tracing::warn!(%hash, error = %e, "gc failed to delete S3 cold-tier object");
+                        }
+                    }
+                });
+            }
         }
     }
 

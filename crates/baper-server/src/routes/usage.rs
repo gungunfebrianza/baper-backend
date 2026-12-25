@@ -1,4 +1,4 @@
-use crate::auth::{verify_vault_role, AuthContext};
+use crate::auth::{verify_vault_role, AuthContext, ScopedAuth};
 use crate::error::AppResult;
 use crate::state::AppState;
 use axum::extract::{Path, State};
@@ -58,7 +58,7 @@ pub async fn get_usage(State(state): State<AppState>, auth: AuthContext) -> AppR
 /// and top-10 largest files (paths redacted on E2EE vaults).
 pub async fn get_vault_breakdown(
     State(state): State<AppState>,
-    auth: AuthContext,
+    ScopedAuth(auth): ScopedAuth,
     Path(vault_id): Path<String>,
 ) -> AppResult<Json<VaultUsageBreakdown>> {
     auth.check_scope(&vault_id, VaultRole::Viewer, None)?;

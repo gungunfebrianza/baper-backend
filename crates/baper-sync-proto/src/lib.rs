@@ -1377,12 +1377,23 @@ pub struct PasskeyLoginFinishRequest {
     pub challenge_id: String,
     pub credential_id: String,
     pub client_data_json: String,
-    /// Hex HMAC-SHA256 / signature assertion over `challenge || sign_count` (verified server-side).
-    pub authenticator_proof: String,
-    pub sign_count: i64,
+    /// Base64/base64url WebAuthn `authenticatorData` (>= 37 bytes: rpIdHash || flags || signCount).
+    pub authenticator_data_b64: String,
+    /// Base64/base64url asymmetric signature (`ES256` DER/raw-64 or `EdDSA` raw-64) over
+    /// `authenticatorData || SHA-256(clientDataJSON)`.
+    pub signature_b64: String,
     pub device_name: String,
     #[serde(default)]
     pub platform: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PairingLookupResponse {
+    pub status: String,
+    pub requester_pubkey: String,
+    pub device_name: String,
+    pub platform: String,
+    pub expires_at: i64,
 }
 
 #[cfg(test)]

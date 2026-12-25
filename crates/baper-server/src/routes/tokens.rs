@@ -1,9 +1,9 @@
 //! Scoped Personal Access Tokens (`bpt_...`) and one-shot Quick-Capture `/inbox` endpoint.
 
-use crate::auth::{generate_token, hash_token, vault_member_user_ids, verify_vault_role, AuthContext};
+use crate::auth::{generate_token, hash_token, vault_member_user_ids, verify_vault_role, AuthContext, ScopedAuth};
 use crate::db::{now_ms, now_secs};
 use crate::error::{AppError, AppResult};
-use crate::routes::blobs::record_blob;
+use crate::routes::blobs::{load_blob_bytes, maybe_replicate_to_s3, record_blob};
 use crate::routes::sync::{check_case_collision, fetch_file_or_purged, validate_write_path, vault_is_e2ee};
 use crate::state::AppState;
 use crate::state_hash;
@@ -150,7 +150,7 @@ fn slugify_title(title: &str) -> String {
 /// to run the two-phase CAS upload + commit protocol.
 pub async fn capture_inbox(
     State(state): State<AppState>,
-    auth: AuthContext,
+    ScopedAuth(auth): ScopedAuth,
     Path(vault_id): Path<String>,
     Json(req): Json<InboxCaptureRequest>,
 ) -> AppResult<(StatusCode, Json<InboxCaptureResponse>)> {
@@ -194,7 +194,7 @@ pub async fn capture_inbox(
     auth.check_inbox_scope(&vault_id, &norm_path)?;
 
     let mut content = if let Some(ref eh) = existing_hash {
-        let mut prev = String::from_utf8(state.blobs.get_bytes(eh).await?)
+        let mut prev = String::from_utf8(load_blob_bytes(&state, eh).await?)
             .map_err(|_| AppError::bad_request("cannot append to non-UTF-8 file"))?;
         if !prev.ends_with('\n') && !prev.is_empty() {
             prev.push('\n');
@@ -329,12 +329,14 @@ pub async fn capture_inbox(
         })
         .await?;
 
+    maybe_replicate_to_s3(&state, resp.hash.clone(), resp.size);
     let ev = WsEvent::VaultChanged { vault_id: v_id_ws.clone(), seq: resp.seq, origin_device_id: Some(dev_ws) };
     for uid in members {
         state.ws.publish(&uid, ev.clone());
     }
     crate::webhooks::dispatch_vault_webhooks(
         state.db.clone(),
+        state.secret_key,
         v_id_ws,
         "commit",
         resp.seq,

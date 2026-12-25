@@ -1,4 +1,4 @@
-use crate::auth::{verify_vault_role, AuthContext};
+use crate::auth::{verify_vault_role, ScopedAuth};
 use crate::error::{AppResult, ResultExt};
 use crate::state::AppState;
 use axum::extract::{Path, Query, State};
@@ -28,7 +28,7 @@ fn default_limit() -> i64 {
 /// rolling cryptographic state root (`X-Vault-Seq`, `X-Vault-State-Hash`, `ETag`, `304`).
 pub async fn head_seq(
     State(state): State<AppState>,
-    auth: AuthContext,
+    ScopedAuth(auth): ScopedAuth,
     Path(vault_id): Path<String>,
     headers: HeaderMap,
 ) -> AppResult<Response> {
@@ -76,7 +76,7 @@ pub async fn head_seq(
 /// `GET /v1/vaults/{id}/changes?since=N&limit=M&prefix=...` — monotonic cursor-based delta feed.
 pub async fn list_changes(
     State(state): State<AppState>,
-    auth: AuthContext,
+    ScopedAuth(auth): ScopedAuth,
     Path(vault_id): Path<String>,
     Query(q): Query<ChangesQuery>,
     headers: HeaderMap,

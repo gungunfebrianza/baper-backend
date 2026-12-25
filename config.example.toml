@@ -97,6 +97,8 @@ max_argon2_concurrent = 4
 # secret_key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 # Optional bearer token enabling the `/v1/admin/*` HTTP management API
 # admin_token = "long-random-admin-token"
+# Optional comma-separated IP/CIDR allowlist for `/v1/admin/*` (empty = any IP with valid token)
+# admin_allow = "127.0.0.1/32,10.0.0.0/8"
 # Store chunk-composed blobs virtually as tiny BVIR recipes (zero duplication + O(log K) range seeks)
 virtual_compose = true
 # Optional SQLite inline micro-blob ceiling in bytes (0 = disabled, e.g. 4096 for tiny notes)
