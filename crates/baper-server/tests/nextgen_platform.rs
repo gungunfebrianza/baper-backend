@@ -2157,4 +2157,67 @@ async fn hardening_round4_member_e2ee_key_atomic_vault_update_purge_state_hash_b
         .await
         .unwrap();
     assert!(resp_tar.into_body().collect().await.is_err(), "tar.zst export must fail stream when a referenced blob is missing");
+
+    // --- Password reset revokes active PATs and in-flight device pairings, and rejects suspended accounts ---
+    let (st, pat_r) = send_json(
+        &ctx.app,
+        Method::POST,
+        "/v1/auth/tokens",
+        Some(&ctx.token),
+        Some(json!({"name": "PreResetPAT", "vault_id": vb.id, "role": "viewer"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let pat_tok = pat_r["token"].as_str().unwrap().to_string();
+    let (_, ps) = send_json(
+        &ctx.app,
+        Method::POST,
+        "/v1/auth/pair/start",
+        None,
+        Some(json!({"requester_pubkey": "pk-reset-test", "device_name": "Tab", "platform": "ios"})),
+    )
+    .await;
+    let p_code = ps["code"].as_str().unwrap().to_string();
+    let p_id = ps["pairing_id"].as_str().unwrap().to_string();
+    let (st, _) = send_json(&ctx.app, Method::POST, "/v1/auth/pair/approve", Some(&ctx.token), Some(json!({"code": p_code}))).await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (reset_tok, _) = ctx
+        .state
+        .db
+        .with_conn(|c| baper_server::security::create_reset_token_sync(c, &ctx.user_id))
+        .unwrap();
+    let (st, _) = send_json(
+        &ctx.app,
+        Method::POST,
+        "/v1/auth/password-reset/confirm",
+        None,
+        Some(json!({"email": "owner@baper.app", "token": reset_tok, "new_password": "new strong passphrase 2026"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    // Pre-reset PAT is now revoked (401) and approved pairing was wiped (404)!
+    let (st, _) = send_json(&ctx.app, Method::GET, &format!("/v1/vaults/{}/manifest", vb.id), Some(&pat_tok), None).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    let (st, _) = send_json(&ctx.app, Method::GET, &format!("/v1/auth/pair/{p_id}?code={p_code}"), None, None).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // Suspended account cannot confirm a password reset (403).
+    let (reset_tok2, _) = ctx
+        .state
+        .db
+        .with_conn(|c| {
+            c.execute("UPDATE users SET suspended_at = 1 WHERE id = ?1", [&ctx.user_id])?;
+            baper_server::security::create_reset_token_sync(c, &ctx.user_id)
+        })
+        .unwrap();
+    let (st, _) = send_json(
+        &ctx.app,
+        Method::POST,
+        "/v1/auth/password-reset/confirm",
+        None,
+        Some(json!({"email": "owner@baper.app", "token": reset_tok2, "new_password": "another passphrase 2026"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
 }

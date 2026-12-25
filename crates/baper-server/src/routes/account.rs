@@ -187,7 +187,7 @@ pub async fn password_reset_request(
         .db
         .run(move |conn| {
             let uid: Option<String> = rusqlite::OptionalExtension::optional(conn.query_row(
-                "SELECT id FROM users WHERE email = ?1",
+                "SELECT id FROM users WHERE email = ?1 AND suspended_at IS NULL",
                 [&email_db],
                 |r| r.get(0),
             ))?;

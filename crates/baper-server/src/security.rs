@@ -372,22 +372,26 @@ pub struct ResetDone {
     pub revoked_devices: usize,
 }
 
-/// Consume `token` for `email`, set the new password hash and revoke every session.
+/// Consume `token` for `email`, set the new password hash and revoke every active session,
+/// scoped API token, and in-flight device pairing for the account.
 pub fn confirm_reset_sync(conn: &mut Connection, email: &str, token: &str, new_hash: &str) -> AppResult<ResetDone> {
     let invalid = || AppError::unauthorized("invalid or expired password reset token");
     let tx = conn.transaction()?;
-    let row: Option<(String, String, i64, Option<i64>)> = tx
+    let row: Option<(String, String, i64, Option<i64>, Option<i64>)> = tx
         .query_row(
-            "SELECT r.user_id, u.email, r.expires_at, r.used_at
+            "SELECT r.user_id, u.email, r.expires_at, r.used_at, u.suspended_at
              FROM password_resets r JOIN users u ON u.id = r.user_id
              WHERE r.token_hash = ?1",
             [reset_token_hash(token)],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .optional()?;
-    let Some((user_id, user_email, expires_at, used_at)) = row else {
+    let Some((user_id, user_email, expires_at, used_at, suspended_at)) = row else {
         return Err(invalid());
     };
+    if suspended_at.is_some() {
+        return Err(AppError::forbidden("account has been suspended"));
+    }
     if !user_email.eq_ignore_ascii_case(email.trim()) || used_at.is_some() || expires_at <= now_secs() {
         return Err(invalid());
     }
@@ -399,6 +403,12 @@ pub fn confirm_reset_sync(conn: &mut Connection, email: &str, token: &str, new_h
         "UPDATE devices SET revoked_at = ?1 WHERE user_id = ?2 AND revoked_at IS NULL",
         params![now, &user_id],
     )?;
+    // Also revoke scoped PATs and cancel any in-flight device pairings on password reset.
+    tx.execute(
+        "UPDATE api_tokens SET revoked_at = ?1 WHERE user_id = ?2 AND revoked_at IS NULL",
+        params![now, &user_id],
+    )?;
+    tx.execute("DELETE FROM device_pairings WHERE user_id = ?1", [&user_id])?;
     tx.commit()?;
     Ok(ResetDone { user_id, revoked_devices })
 }
