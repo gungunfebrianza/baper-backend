@@ -396,6 +396,12 @@ pub fn run_gc_with_s3(
             let now_s = crate::db::now_secs();
             c.execute("DELETE FROM device_pairings WHERE expires_at < ?1", [now_s])?;
             c.execute("DELETE FROM webauthn_challenges WHERE expires_at < ?1", [now_s])?;
+            let audit_cutoff = now - 180 * 24 * 3600 * 1000;
+            c.execute(
+                "DELETE FROM admin_audit_log WHERE created_at < ?1
+                 OR id NOT IN (SELECT id FROM admin_audit_log ORDER BY id DESC LIMIT 10000)",
+                [audit_cutoff],
+            )?;
             // Verify & repair any drifted vault rolling state hashes.
             let vault_ids: Vec<(String, String)> = {
                 let mut s = c.prepare("SELECT id, state_hash FROM vaults")?;

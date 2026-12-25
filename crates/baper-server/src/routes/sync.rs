@@ -1,4 +1,4 @@
-use crate::auth::{vault_member_user_ids, verify_vault_role, ScopedAuth};
+use crate::auth::{path_matches_prefix, sql_prefix_bounds, vault_member_user_ids, verify_vault_role, ScopedAuth};
 use crate::db::now_ms;
 use crate::error::{AppError, AppResult, ErrorCode, ResultExt};
 use crate::idempotency;
@@ -28,6 +28,8 @@ const MAX_COMMIT_OPS: usize = 500;
 const MAX_MANIFEST_PAGE_LIMIT: usize = 5_000;
 /// Cap JSON DOM base blob size during server-side `json_patch` to prevent OOM.
 const MAX_JSON_PATCH_BASE_BYTES: usize = 8 * 1024 * 1024;
+/// Cumulative RAM ceiling across all `CommitOp::Patch` reconstructions in one commit batch.
+const MAX_COMMIT_PATCH_TOTAL_BYTES: i64 = 32 * 1024 * 1024;
 
 #[derive(Debug, Deserialize)]
 pub struct ManifestQuery {
@@ -66,6 +68,7 @@ pub async fn get_manifest(
     let page_limit = q.limit.map(|l| l.clamp(1, MAX_MANIFEST_PAGE_LIMIT));
     let after = q.after.unwrap_or_default();
     let prefix = q.prefix.map(|p| p.trim().trim_start_matches('/').to_string()).filter(|p| !p.is_empty());
+    let scope_prefix = auth.path_prefix_restriction().map(str::to_string);
 
     if let Some(at) = q.at {
         let oldest = now_ms() - (state.config.retention_days as i64) * 24 * 3600 * 1000;
@@ -80,7 +83,19 @@ pub async fn get_manifest(
             .db
             .run_read(move |conn| {
                 verify_vault_role(conn, &vault_id, &auth.user_id, VaultRole::Viewer)?;
-                manifest_at(conn, vault_id, at, include_deleted, &after, page_limit, prefix.as_deref())
+                let mut snap = manifest_at(conn, vault_id, at, include_deleted, &after, None, prefix.as_deref())?;
+                if let Some(ref sp) = scope_prefix {
+                    snap.files.retain(|f| path_matches_prefix(&f.path, sp));
+                }
+                if let Some(limit) = page_limit {
+                    let more = snap.files.len() > limit;
+                    if more {
+                        snap.files.truncate(limit);
+                    }
+                    snap.has_more = Some(more);
+                    snap.next_cursor = if more { snap.files.last().map(|f| f.path.clone()) } else { None };
+                }
+                Ok(snap)
             })
             .await
             .context("get_manifest: load historical manifest")?;
@@ -88,7 +103,7 @@ pub async fn get_manifest(
     }
 
     let if_none_match = headers.get(IF_NONE_MATCH).and_then(|v| v.to_str().ok()).map(str::to_string);
-    let paginated = page_limit.is_some() || !after.is_empty() || prefix.is_some();
+    let paginated = page_limit.is_some() || !after.is_empty() || prefix.is_some() || scope_prefix.is_some();
     let include_deleted = q.include_deleted;
 
     enum ManifestOutcome {
@@ -130,7 +145,33 @@ pub async fn get_manifest(
             };
 
             let pref_like = prefix.as_deref().map(|p| format!("{}%", p.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")));
-            let (files, has_more, next_cursor) = if let Some(limit) = page_limit {
+            let (files, has_more, next_cursor) = if let Some(ref sp) = scope_prefix {
+                let (exact, like) = sql_prefix_bounds(sp);
+                let sql = if include_deleted {
+                    "SELECT path, rev, hash, size, mtime_ms, deleted, updated_by, updated_at, meta
+                     FROM files WHERE vault_id = ?1 AND path > ?2 AND (path = ?3 OR path LIKE ?4 ESCAPE '\\') ORDER BY path ASC"
+                } else {
+                    "SELECT path, rev, hash, size, mtime_ms, deleted, updated_by, updated_at, meta
+                     FROM files WHERE vault_id = ?1 AND deleted = 0 AND path > ?2 AND (path = ?3 OR path LIKE ?4 ESCAPE '\\') ORDER BY path ASC"
+                };
+                let mut stmt = conn.prepare_cached(sql)?;
+                let mut rows = stmt
+                    .query_map(params![&vault_id, &after, exact, like], map_row)?
+                    .collect::<Result<Vec<_>, _>>()?;
+                if let Some(ref pref) = prefix {
+                    rows.retain(|f| f.path.starts_with(pref.as_str()));
+                }
+                if let Some(limit) = page_limit {
+                    let more = rows.len() > limit;
+                    if more {
+                        rows.truncate(limit);
+                    }
+                    let cursor = if more { rows.last().map(|f| f.path.clone()) } else { None };
+                    (rows, Some(more), cursor)
+                } else {
+                    (rows, None, None)
+                }
+            } else if let Some(limit) = page_limit {
                 let sql = match (include_deleted, pref_like.is_some()) {
                     (true, true) => {
                         "SELECT path, rev, hash, size, mtime_ms, deleted, updated_by, updated_at, meta
@@ -979,6 +1020,7 @@ pub async fn commit_changes(
     let mut flat = Vec::with_capacity(req.ops.len());
     let mut pending_patches: HashMap<String, Vec<u8>> = HashMap::new();
     let mut in_flight_sizes: HashMap<String, i64> = HashMap::new();
+    let mut patch_ram_total: i64 = 0;
     for op in req.ops {
         match op {
             CommitOp::Put { path, base_rev, hash, size, mtime_ms, meta } => {
@@ -1046,6 +1088,12 @@ pub async fn commit_changes(
                 }
                 if size < 0 || size > max_blob {
                     return Err(AppError::payload_too_large(format!("invalid size for {path}")));
+                }
+                patch_ram_total = patch_ram_total.saturating_add(size);
+                if patch_ram_total > MAX_COMMIT_PATCH_TOTAL_BYTES {
+                    return Err(AppError::payload_too_large(format!(
+                        "total patched bytes in one commit exceeds {MAX_COMMIT_PATCH_TOTAL_BYTES} bytes; split into smaller commits"
+                    )));
                 }
                 let reconstructed =
                     reconstruct_patch_blob(&state, &vault_id, &base_hash, &hash, size, &codec, &patch_b64).await?;

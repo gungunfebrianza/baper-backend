@@ -164,12 +164,13 @@ pub fn run_backup(db: &Db, blobs: &BlobStore, out_dir: &Path, opts: &BackupOptio
     let db_dest = out_dir.join(&db_name);
     let manifest_path = out_dir.join(format!("manifest-{stamp}.json"));
 
+    let mut pending_db_tmp: Option<PathBuf> = None;
     if !opts.dry_run {
         std::fs::create_dir_all(out_dir)?;
         if db_dest.exists() {
             return Err(AppError::conflict(format!("{} already exists; retry in a second", db_dest.display())));
         }
-        // Written under a temporary name so `latest_backup` never sees a partial or bad copy.
+        // Written under a temporary name so `latest_backup` never sees a partial or incomplete copy.
         let tmp = out_dir.join(format!(".{db_name}.partial"));
         let _ = std::fs::remove_file(&tmp);
         db.backup_to(&tmp)?;
@@ -182,10 +183,8 @@ pub fn run_backup(db: &Db, blobs: &BlobStore, out_dir: &Path, opts: &BackupOptio
                 corrupt.display()
             )));
         }
-        std::fs::rename(&tmp, &db_dest)?;
-        report.db_bytes = std::fs::metadata(&db_dest)?.len();
         report.integrity = integrity;
-        report.db_file = Some(db_dest);
+        pending_db_tmp = Some(tmp);
     } else {
         report.integrity = "not checked (dry run)".into();
     }
@@ -217,8 +216,8 @@ pub fn run_backup(db: &Db, blobs: &BlobStore, out_dir: &Path, opts: &BackupOptio
         set.retain(|h| !inline.contains(h));
         Ok(set)
     };
-    if let Some(ref db_file) = report.db_file {
-        let snap_conn = Connection::open_with_flags(db_file, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+    if let Some(ref tmp_db) = pending_db_tmp {
+        let snap_conn = Connection::open_with_flags(tmp_db, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
         required_disk = collect_required(&snap_conn)?;
     } else {
         required_disk = db.with_read_conn(collect_required)?;
@@ -277,6 +276,10 @@ pub fn run_backup(db: &Db, blobs: &BlobStore, out_dir: &Path, opts: &BackupOptio
         }
     }
     if !missing_required.is_empty() && !opts.dry_run {
+        // Delete the staged partial DB so an incomplete backup is never published as latest.
+        if let Some(tmp_db) = pending_db_tmp {
+            let _ = std::fs::remove_file(tmp_db);
+        }
         return Err(AppError::internal(format!(
             "backup is incomplete: {} referenced blob(s) missing from store (e.g. {})",
             missing_required.len(),
@@ -285,6 +288,11 @@ pub fn run_backup(db: &Db, blobs: &BlobStore, out_dir: &Path, opts: &BackupOptio
     }
 
     if !opts.dry_run {
+        if let Some(tmp_db) = pending_db_tmp {
+            std::fs::rename(&tmp_db, &db_dest)?;
+            report.db_bytes = std::fs::metadata(&db_dest)?.len();
+            report.db_file = Some(db_dest);
+        }
         let manifest = BackupManifest {
             created_at: now_ms(),
             db_file: db_name,

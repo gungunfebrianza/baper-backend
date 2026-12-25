@@ -917,6 +917,127 @@ async fn phase4_s3_presign_shares_e2ee_snapshots_export_webhooks_pairing_passkey
     .await;
     assert_eq!(st, StatusCode::CREATED);
 
+    // Forged signature with a different P-256 key must be rejected (401) AND burn the challenge!
+    let (st, ls_bad) = send_json(
+        &ctx.app,
+        Method::POST,
+        "/v1/auth/passkeys/login/start",
+        None,
+        Some(json!({"email": "owner@baper.app"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let ch_bad = ls_bad["challenge"].as_str().unwrap();
+    let cdj_bad = format!(r#"{{"type":"webauthn.get","challenge":"{ch_bad}","origin":"https://localhost"}}"#);
+    let attacker_sk = p256::ecdsa::SigningKey::random(&mut rand::rngs::OsRng);
+    let ad1 = make_auth_data("localhost", 0x01, 1);
+    let mut msg_bad = ad1.clone();
+    msg_bad.extend_from_slice(&Sha256::digest(cdj_bad.as_bytes()));
+    let bad_sig: p256::ecdsa::DerSignature = attacker_sk.sign(&msg_bad);
+    let (st, _) = send_json(
+        &ctx.app,
+        Method::POST,
+        "/v1/auth/passkeys/login/finish",
+        None,
+        Some(json!({
+            "challenge_id": ls_bad["challenge_id"],
+            "credential_id": "cred-es256",
+            "client_data_json": cdj_bad,
+            "authenticator_data_b64": base64::engine::general_purpose::STANDARD.encode(&ad1),
+            "signature_b64": base64::engine::general_purpose::STANDARD.encode(bad_sig.as_bytes()),
+            "device_name": "Attacker",
+            "platform": "linux"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    // Reusing the burned challenge even with a valid signature MUST fail (single-use challenge)!
+    let burned_good: p256::ecdsa::DerSignature = es_sk.sign(&msg_bad);
+    let (st, _) = send_json(
+        &ctx.app,
+        Method::POST,
+        "/v1/auth/passkeys/login/finish",
+        None,
+        Some(json!({
+            "challenge_id": ls_bad["challenge_id"],
+            "credential_id": "cred-es256",
+            "client_data_json": cdj_bad,
+            "authenticator_data_b64": base64::engine::general_purpose::STANDARD.encode(&ad1),
+            "signature_b64": base64::engine::general_purpose::STANDARD.encode(burned_good.as_bytes()),
+            "device_name": "Reuse",
+            "platform": "macos"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    // Wrong origin in clientDataJSON must be rejected (401)!
+    let (_, ls_orig) = send_json(
+        &ctx.app,
+        Method::POST,
+        "/v1/auth/passkeys/login/start",
+        None,
+        Some(json!({"email": "owner@baper.app"})),
+    )
+    .await;
+    let ch_orig = ls_orig["challenge"].as_str().unwrap();
+    let cdj_evil = format!(r#"{{"type":"webauthn.get","challenge":"{ch_orig}","origin":"https://evil.example"}}"#);
+    let mut msg_evil = ad1.clone();
+    msg_evil.extend_from_slice(&Sha256::digest(cdj_evil.as_bytes()));
+    let sig_evil: p256::ecdsa::DerSignature = es_sk.sign(&msg_evil);
+    let (st, _) = send_json(
+        &ctx.app,
+        Method::POST,
+        "/v1/auth/passkeys/login/finish",
+        None,
+        Some(json!({
+            "challenge_id": ls_orig["challenge_id"],
+            "credential_id": "cred-es256",
+            "client_data_json": cdj_evil,
+            "authenticator_data_b64": base64::engine::general_purpose::STANDARD.encode(&ad1),
+            "signature_b64": base64::engine::general_purpose::STANDARD.encode(sig_evil.as_bytes()),
+            "device_name": "PhishOrigin",
+            "platform": "macos"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    // Wrong RP ID hash must be rejected (401)!
+    let (_, ls_rp) = send_json(
+        &ctx.app,
+        Method::POST,
+        "/v1/auth/passkeys/login/start",
+        None,
+        Some(json!({"email": "owner@baper.app"})),
+    )
+    .await;
+    let ch_rp = ls_rp["challenge"].as_str().unwrap();
+    let cdj_rp = format!(r#"{{"type":"webauthn.get","challenge":"{ch_rp}","origin":"https://localhost"}}"#);
+    let bad_rp_ad = make_auth_data("evil.example", 0x01, 1);
+    let mut bad_rp_msg = bad_rp_ad.clone();
+    bad_rp_msg.extend_from_slice(&Sha256::digest(cdj_rp.as_bytes()));
+    let bad_rp_sig: p256::ecdsa::DerSignature = es_sk.sign(&bad_rp_msg);
+    let (st, _) = send_json(
+        &ctx.app,
+        Method::POST,
+        "/v1/auth/passkeys/login/finish",
+        None,
+        Some(json!({
+            "challenge_id": ls_rp["challenge_id"],
+            "credential_id": "cred-es256",
+            "client_data_json": cdj_rp,
+            "authenticator_data_b64": base64::engine::general_purpose::STANDARD.encode(&bad_rp_ad),
+            "signature_b64": base64::engine::general_purpose::STANDARD.encode(bad_rp_sig.as_bytes()),
+            "device_name": "Phish",
+            "platform": "macos"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    // Valid ES256 signature with matching RP ID, origin & sign_count=1 succeeds!
     let (st, ls) = send_json(
         &ctx.app,
         Method::POST,
@@ -928,55 +1049,8 @@ async fn phase4_s3_presign_shares_e2ee_snapshots_export_webhooks_pairing_passkey
     assert_eq!(st, StatusCode::OK);
     let ch = ls["challenge"].as_str().unwrap();
     let cdj = format!(r#"{{"type":"webauthn.get","challenge":"{ch}","origin":"https://localhost"}}"#);
-
-    // Forged signature with a different P-256 key must be rejected (401)!
-    let attacker_sk = p256::ecdsa::SigningKey::random(&mut rand::rngs::OsRng);
-    let ad1 = make_auth_data("localhost", 0x01, 1);
     let mut msg1 = ad1.clone();
     msg1.extend_from_slice(&Sha256::digest(cdj.as_bytes()));
-    let bad_sig: p256::ecdsa::DerSignature = attacker_sk.sign(&msg1);
-    let (st, _) = send_json(
-        &ctx.app,
-        Method::POST,
-        "/v1/auth/passkeys/login/finish",
-        None,
-        Some(json!({
-            "challenge_id": ls["challenge_id"],
-            "credential_id": "cred-es256",
-            "client_data_json": cdj,
-            "authenticator_data_b64": base64::engine::general_purpose::STANDARD.encode(&ad1),
-            "signature_b64": base64::engine::general_purpose::STANDARD.encode(bad_sig.as_bytes()),
-            "device_name": "Attacker",
-            "platform": "linux"
-        })),
-    )
-    .await;
-    assert_eq!(st, StatusCode::UNAUTHORIZED);
-
-    // Wrong RP ID hash must be rejected (401)!
-    let bad_rp_ad = make_auth_data("evil.example", 0x01, 1);
-    let mut bad_rp_msg = bad_rp_ad.clone();
-    bad_rp_msg.extend_from_slice(&Sha256::digest(cdj.as_bytes()));
-    let bad_rp_sig: p256::ecdsa::DerSignature = es_sk.sign(&bad_rp_msg);
-    let (st, _) = send_json(
-        &ctx.app,
-        Method::POST,
-        "/v1/auth/passkeys/login/finish",
-        None,
-        Some(json!({
-            "challenge_id": ls["challenge_id"],
-            "credential_id": "cred-es256",
-            "client_data_json": cdj,
-            "authenticator_data_b64": base64::engine::general_purpose::STANDARD.encode(&bad_rp_ad),
-            "signature_b64": base64::engine::general_purpose::STANDARD.encode(bad_rp_sig.as_bytes()),
-            "device_name": "Phish",
-            "platform": "macos"
-        })),
-    )
-    .await;
-    assert_eq!(st, StatusCode::UNAUTHORIZED);
-
-    // Valid ES256 signature with matching RP ID & sign_count=1 succeeds!
     let good_sig: p256::ecdsa::DerSignature = es_sk.sign(&msg1);
     let (st, pk_tok) = send_json(
         &ctx.app,
@@ -1448,13 +1522,230 @@ async fn hardening_fixes_bvir_gc_pat_scoping_inline_diskless_export_pax_patch_dr
     .await;
     assert_eq!(st, StatusCode::OK);
 
-    // --- Fix #13: Backup fails when a referenced disk blob is missing ---
+    // --- Fix #13 & Round-2 Fix #4: Backup fails on missing blob AND leaves NO orphaned .db ---
     ctx.state.blobs.delete(&hw).unwrap();
+    let bak_fail_dir = ctx._dir.path().join("bak-fail");
     let bak_fail = baper_server::backup::run_backup(
         &ctx.state.db,
         &ctx.state.blobs,
-        &ctx._dir.path().join("bak-fail"),
+        &bak_fail_dir,
         &baper_server::backup::BackupOptions { copy_blobs: true, dry_run: false },
     );
     assert!(bak_fail.is_err(), "backup must fail when a referenced disk blob is missing");
+    let leaked_dbs: Vec<_> = std::fs::read_dir(&bak_fail_dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".db"))
+        .collect();
+    assert!(leaked_dbs.is_empty(), "incomplete backup must NOT publish an orphaned .db file: {leaked_dbs:?}");
+}
+
+#[tokio::test]
+async fn hardening_round2_pat_prefix_isolation_inline_heal_s3_config_export_dos_time_and_webhook_userinfo() {
+    let ctx = setup_with(|c| {
+        c.inline_blob_max_bytes = 256;
+        c.admin_token = Some("adm-r2-tok".into());
+        c.s3_endpoint = Some("   ".into()); // Empty whitespace must disable S3 cleanly!
+        c.s3_bucket = Some("b".into());
+        c.s3_access_key = Some("k".into());
+        c.s3_secret_key = Some("s".into());
+    });
+    // Fix #6: whitespace/empty S3 config does NOT produce a broken S3Config!
+    assert!(ctx.state.s3.is_none());
+
+    let v = create_vault(&ctx, "ScopeVault", false).await;
+    let b_ok = b"allowed inbox file";
+    let b_sib = b"sibling folder secret!";
+    let b_root = b"root secret note!";
+    let h_ok = put_blob(&ctx, &v.id, b_ok).await;
+    let h_sib = put_blob(&ctx, &v.id, b_sib).await;
+    let h_root = put_blob(&ctx, &v.id, b_root).await;
+
+    let (st, _) = send_json(
+        &ctx.app,
+        Method::POST,
+        &format!("/v1/vaults/{}/commit", v.id),
+        Some(&ctx.token),
+        Some(json!({"ops": [
+            {"op":"put","path":"inbox/ok.md","base_rev":0,"hash":h_ok,"size":b_ok.len(),"mtime_ms":1_735_171_200_000i64},
+            {"op":"put","path":"inbox-private/secret.md","base_rev":0,"hash":h_sib,"size":b_sib.len(),"mtime_ms":1_735_171_200_000i64},
+            {"op":"put","path":"root.md","base_rev":0,"hash":h_root,"size":b_root.len(),"mtime_ms":1_735_171_200_000i64}
+        ]})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // --- Fix #1: Viewer PAT scoped to `path_prefix = "inbox"` (NO trailing slash) ---
+    let (st, pat_res) = send_json(
+        &ctx.app,
+        Method::POST,
+        "/v1/auth/tokens",
+        Some(&ctx.token),
+        Some(json!({"name": "InboxReader", "vault_id": v.id, "role": "viewer", "path_prefix": "inbox"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let pat = pat_res["token"].as_str().unwrap().to_string();
+    let pat_id = pat_res["info"]["id"].as_str().unwrap().to_string();
+
+    // GET /manifest WITHOUT ?prefix= returns ONLY inbox/ok.md (no inbox-private/ or root.md)!
+    let (st, man) = send_json(&ctx.app, Method::GET, &format!("/v1/vaults/{}/manifest", v.id), Some(&pat), None).await;
+    assert_eq!(st, StatusCode::OK, "{man}");
+    let paths: Vec<&str> = man["files"].as_array().unwrap().iter().map(|f| f["path"].as_str().unwrap()).collect();
+    assert_eq!(paths, vec!["inbox/ok.md"]);
+
+    // GET /changes WITHOUT ?prefix= returns ONLY inbox/ok.md!
+    let (st, ch) = send_json(&ctx.app, Method::GET, &format!("/v1/vaults/{}/changes?since=0", v.id), Some(&pat), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let ch_paths: Vec<&str> = ch["changes"].as_array().unwrap().iter().map(|c| c["path"].as_str().unwrap()).collect();
+    assert_eq!(ch_paths, vec!["inbox/ok.md"]);
+
+    // GET /history WITHOUT ?path= returns ONLY inbox/ok.md!
+    let (st, hi) = send_json(&ctx.app, Method::GET, &format!("/v1/vaults/{}/history", v.id), Some(&pat), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let hi_paths: Vec<&str> = hi["revisions"].as_array().unwrap().iter().map(|r| r["path"].as_str().unwrap()).collect();
+    assert_eq!(hi_paths, vec!["inbox/ok.md"]);
+
+    // GET /export WITHOUT ?prefix= contains ONLY inbox/ok.md, plus non-zero DOS date & RFC 5987 header!
+    let (st, hdrs, zip_raw) = send(&ctx.app, Method::GET, &format!("/v1/vaults/{}/export?format=zip", v.id), Some(&pat), &[], Body::empty()).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(zip_raw.windows(b"inbox/ok.md".len()).any(|w| w == b"inbox/ok.md"));
+    assert!(!zip_raw.windows(b"inbox-private/secret.md".len()).any(|w| w == b"inbox-private/secret.md"));
+    assert!(!zip_raw.windows(b"root.md".len()).any(|w| w == b"root.md"));
+    // Fix #11: non-zero DOS date in ZIP Local File Header (offset 12..14) + RFC 5987 filename*!
+    let dos_date = u16::from_le_bytes([zip_raw[12], zip_raw[13]]);
+    assert!(dos_date > 0, "expected real DOS date in ZIP LFH, got 0");
+    let cd_hdr = hdrs.get("content-disposition").unwrap().to_str().unwrap();
+    assert!(cd_hdr.contains("filename*=UTF-8''"), "{cd_hdr}");
+
+    // GET /blobs/{h_sib} is FORBIDDEN, GET /blobs/{h_ok} is OK, batch-get hides h_sib!
+    let (st, _, _) = send(&ctx.app, Method::GET, &format!("/v1/vaults/{}/blobs/{h_sib}", v.id), Some(&pat), &[], Body::empty()).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _, ok_data) = send(&ctx.app, Method::GET, &format!("/v1/vaults/{}/blobs/{h_ok}", v.id), Some(&pat), &[], Body::empty()).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ok_data, b_ok);
+    let (st, bg) = send_json(
+        &ctx.app,
+        Method::POST,
+        &format!("/v1/vaults/{}/blobs/batch-get", v.id),
+        Some(&pat),
+        Some(json!({"hashes": [h_ok, h_sib]})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(bg["blobs"].as_array().unwrap().len(), 1);
+    assert_eq!(bg["missing"], json!([h_sib]));
+
+    // --- Fix #9: PAT `last_used_at` is batched via `flush_last_seen` ---
+    let flushed = baper_server::auth::flush_last_seen(&ctx.state.db).await.unwrap();
+    assert!(flushed >= 1);
+    let last_used: Option<i64> = ctx
+        .state
+        .db
+        .with_read_conn(|c| Ok(c.query_row("SELECT last_used_at FROM api_tokens WHERE id = ?1", [&pat_id], |r| r.get(0))?))
+        .unwrap();
+    assert!(last_used.is_some());
+
+    // --- Fix #3: Quarantined inline blob heals cleanly when re-uploaded via Content-Encoding: zstd (disk path) ---
+    ctx.state
+        .db
+        .with_conn(|c| {
+            c.execute("UPDATE blob_inline SET data = X'deadbeef' WHERE hash = ?1", [&h_ok])?;
+            Ok(())
+        })
+        .unwrap();
+    let mut cur = String::new();
+    let sc = baper_server::scrub::scrub_batch(&ctx.state.db, &ctx.state.blobs, &mut cur, 100, true).unwrap();
+    assert_eq!(sc.corrupt, vec![h_ok.clone()]);
+    let zstd_heal = zstd::bulk::compress(b_ok, 3).unwrap();
+    let (st, _, _) = send(
+        &ctx.app,
+        Method::PUT,
+        &format!("/v1/vaults/{}/blobs/{h_ok}", v.id),
+        Some(&ctx.token),
+        &[(CONTENT_ENCODING.as_str(), "zstd")],
+        Body::from(zstd_heal),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let storage_after: String = ctx
+        .state
+        .db
+        .with_read_conn(|c| Ok(c.query_row("SELECT storage FROM blobs WHERE hash = ?1", [&h_ok], |r| r.get(0))?))
+        .unwrap();
+    assert_eq!(storage_after, "file", "healing disk upload must transition storage from inline -> file");
+    let (st, _, healed) = send(&ctx.app, Method::GET, &format!("/v1/vaults/{}/blobs/{h_ok}", v.id), Some(&ctx.token), &[], Body::empty()).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(healed, b_ok);
+
+    // --- Fix #6: `scrub_batch` skips locally evicted blobs that are `s3_synced = 1` ---
+    ctx.state.blobs.delete(&h_ok).unwrap();
+    ctx.state
+        .db
+        .with_conn(|c| {
+            c.execute("UPDATE blobs SET s3_synced = 1 WHERE hash = ?1", [&h_ok])?;
+            Ok(())
+        })
+        .unwrap();
+    let mut cur2 = String::new();
+    let sc2 = baper_server::scrub::scrub_batch(&ctx.state.db, &ctx.state.blobs, &mut cur2, 100, false).unwrap();
+    assert!(!sc2.missing.contains(&h_ok), "s3_synced blob must not be flagged missing: {sc2:?}");
+
+    // --- Fix #7: Per-IP admin lockout does NOT lock out real admin on another IP ---
+    for _ in 0..5 {
+        let (st, _, _) = send(&ctx.app, Method::GET, "/v1/admin/status", Some("wrong"), &[("x-forwarded-for", "203.0.113.10")], Body::empty()).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+    }
+    let (st, _, _) = send(&ctx.app, Method::GET, "/v1/admin/status", Some("adm-r2-tok"), &[("x-forwarded-for", "203.0.113.10")], Body::empty()).await;
+    assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
+    // Real admin IP is unaffected!
+    let (st, _, _) = send(&ctx.app, Method::GET, "/v1/admin/status", Some("adm-r2-tok"), &[("x-forwarded-for", "198.51.100.77")], Body::empty()).await;
+    assert_eq!(st, StatusCode::OK);
+
+    // --- Fix #10: Webhook rejects embedded userinfo credentials ---
+    let (st, _) = send_json(
+        &ctx.app,
+        Method::POST,
+        &format!("/v1/vaults/{}/webhooks", v.id),
+        Some(&ctx.token),
+        Some(json!({"url": "https://user:pass@hooks.example.com/hook"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // --- Fix #2: WebAuthn registration rejects missing `type` and mismatched `origin` ---
+    use p256::pkcs8::EncodePublicKey as _;
+    let sk = p256::ecdsa::SigningKey::random(&mut rand::rngs::OsRng);
+    let spki = base64::engine::general_purpose::STANDARD.encode(sk.verifying_key().to_public_key_der().unwrap().as_bytes());
+    let (_, rs1) = send_json(&ctx.app, Method::POST, "/v1/auth/passkeys/register/start", Some(&ctx.token), None).await;
+    let (st, _) = send_json(
+        &ctx.app,
+        Method::POST,
+        "/v1/auth/passkeys/register/finish",
+        Some(&ctx.token),
+        Some(json!({
+            "challenge_id": rs1["challenge_id"],
+            "credential_id": "cred-notype",
+            "public_key_spki": spki,
+            "name": "NoType",
+            "client_data_json": format!(r#"{{"challenge":"{}","origin":"https://localhost"}}"#, rs1["challenge"].as_str().unwrap())
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let (st, _) = send_json(
+        &ctx.app,
+        Method::POST,
+        "/v1/auth/passkeys/register/finish",
+        Some(&ctx.token),
+        Some(json!({
+            "challenge_id": rs1["challenge_id"],
+            "credential_id": "cred-badorig",
+            "public_key_spki": spki,
+            "name": "BadOrig",
+            "client_data_json": format!(r#"{{"type":"webauthn.create","challenge":"{}","origin":"https://evil.example"}}"#, rs1["challenge"].as_str().unwrap())
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
 }

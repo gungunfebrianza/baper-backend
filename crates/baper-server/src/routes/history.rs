@@ -1,4 +1,4 @@
-use crate::auth::{vault_member_user_ids, verify_vault_role, ScopedAuth};
+use crate::auth::{path_matches_prefix, sql_prefix_bounds, vault_member_user_ids, verify_vault_role, ScopedAuth};
 use crate::db::now_ms;
 use crate::error::{AppError, AppResult, ResultExt};
 use crate::routes::blobs::{blob_available, load_blob_bytes};
@@ -37,9 +37,10 @@ pub async fn list_history(
     Path(vault_id): Path<String>,
     Query(q): Query<HistoryQuery>,
 ) -> AppResult<Json<HistoryResponse>> {
-    auth.check_scope(&vault_id, VaultRole::Viewer, q.path.as_deref())?;
+    auth.check_scope(&vault_id, VaultRole::Viewer, None)?;
     let limit = q.limit.clamp(1, 500);
     let follow = q.follow_renames;
+    let scope_prefix = auth.path_prefix_restriction().map(str::to_string);
 
     let resp = state
         .db
@@ -47,7 +48,9 @@ pub async fn list_history(
             verify_vault_role(conn, &vault_id, &auth.user_id, VaultRole::Viewer)?;
             let path_norm = match q.path {
                 Some(ref raw) if !raw.trim().is_empty() => {
-                    Some(normalize_path_for(raw, vault_is_e2ee(conn, &vault_id)?)?)
+                    let norm = normalize_path_for(raw, vault_is_e2ee(conn, &vault_id)?)?;
+                    auth.check_scope(&vault_id, VaultRole::Viewer, Some(&norm))?;
+                    Some(norm)
                 }
                 _ => None,
             };
@@ -65,12 +68,18 @@ pub async fn list_history(
                         .collect::<Result<Vec<_>, _>>()?;
                     rows
                 } else {
-                    // Walk rename chain backwards through `prev_path` (bounded to 32 hops).
+                    // Walk rename chain backwards through `prev_path` (bounded to 32 hops),
+                    // stopping if a path-scoped PAT leaves its allowed prefix.
                     let mut collected = Vec::new();
                     let mut cur_path = p.clone();
                     let mut max_created = i64::MAX;
                     let mut visited = std::collections::HashSet::new();
                     for _ in 0..32 {
+                        if let Some(ref sp) = scope_prefix {
+                            if !path_matches_prefix(&cur_path, sp) {
+                                break;
+                            }
+                        }
                         if !visited.insert(cur_path.clone()) || collected.len() as i64 >= limit {
                             break;
                         }
@@ -100,6 +109,19 @@ pub async fn list_history(
                     }
                     collected
                 }
+            } else if let Some(ref sp) = scope_prefix {
+                let (exact, like) = sql_prefix_bounds(sp);
+                let mut stmt = conn.prepare_cached(
+                    "SELECT id, path, rev, hash, size, mtime_ms, deleted, device_id, created_at, meta, prev_path
+                     FROM revisions
+                     WHERE vault_id = ?1 AND (path = ?2 OR path LIKE ?3 ESCAPE '\\')
+                     ORDER BY id DESC
+                     LIMIT ?4",
+                )?;
+                let rows = stmt
+                    .query_map(params![&vault_id, exact, like, limit], map_rev)?
+                    .collect::<Result<Vec<_>, _>>()?;
+                rows
             } else {
                 let mut stmt = conn.prepare_cached(
                     "SELECT id, path, rev, hash, size, mtime_ms, deleted, device_id, created_at, meta, prev_path
@@ -144,6 +166,7 @@ pub async fn list_trash(
     Path(vault_id): Path<String>,
 ) -> AppResult<Json<Vec<FileEntry>>> {
     auth.check_scope(&vault_id, VaultRole::Viewer, None)?;
+    let scope_prefix = auth.path_prefix_restriction().map(str::to_string);
     let items = state
         .db
         .run_read(move |conn| {
@@ -169,6 +192,10 @@ pub async fn list_trash(
                     })
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
+            let rows = match scope_prefix {
+                Some(ref sp) => rows.into_iter().filter(|f| path_matches_prefix(&f.path, sp)).collect(),
+                None => rows,
+            };
             Ok(rows)
         })
         .await
@@ -186,6 +213,7 @@ pub async fn purge_trash(
 ) -> AppResult<Json<PurgeTrashResponse>> {
     auth.check_scope(&vault_id, VaultRole::Editor, None)?;
     let req_paths = body.map(|b| b.0.paths).unwrap_or_default();
+    let scope_prefix = auth.path_prefix_restriction().map(str::to_string);
 
     let resp = state
         .db
@@ -196,11 +224,16 @@ pub async fn purge_trash(
             let target_paths: Vec<String> = if req_paths.is_empty() {
                 let mut stmt = tx.prepare("SELECT path FROM files WHERE vault_id = ?1 AND deleted = 1")?;
                 let rows = stmt.query_map([&vault_id], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
-                rows
+                match scope_prefix {
+                    Some(ref sp) => rows.into_iter().filter(|p| path_matches_prefix(p, sp)).collect(),
+                    None => rows,
+                }
             } else {
                 let mut norm = Vec::with_capacity(req_paths.len());
                 for p in req_paths {
-                    norm.push(normalize_path_for(&p, e2ee)?);
+                    let np = normalize_path_for(&p, e2ee)?;
+                    auth.check_scope(&vault_id, VaultRole::Editor, Some(&np))?;
+                    norm.push(np);
                 }
                 norm
             };
@@ -284,7 +317,7 @@ pub async fn restore_revision(
     Path(vault_id): Path<String>,
     Json(req): Json<RestoreRevisionRequest>,
 ) -> AppResult<Json<CommittedFile>> {
-    auth.check_scope(&vault_id, VaultRole::Editor, Some(&req.path))?;
+    auth.check_scope(&vault_id, VaultRole::Editor, None)?;
     let now = now_ms();
     let blobs_store = state.blobs.clone();
     let device_id_ws = auth.device_id.clone();
@@ -296,6 +329,7 @@ pub async fn restore_revision(
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             verify_vault_role(&tx, &vault_id, &auth.user_id, VaultRole::Editor)?;
             let path = normalize_path_for(&req.path, vault_is_e2ee(&tx, &vault_id)?)?;
+            auth.check_scope(&vault_id, VaultRole::Editor, Some(&path))?;
 
             let (hash, size, meta) = resolve_restore_target(&tx, &blobs_store, &vault_id, &path, req.rev)?;
 
@@ -513,6 +547,7 @@ pub async fn batch_restore(
 
             for item in items {
                 let path = normalize_path_for(&item.path, e2ee)?;
+                auth.check_scope(&vault_id, VaultRole::Editor, Some(&path))?;
                 let (hash, size, meta) = match resolve_restore_target(&tx, &blobs_store, &vault_id, &path, item.rev) {
                     Ok(v) => v,
                     Err(_) => {
@@ -644,19 +679,19 @@ pub async fn diff_revisions(
     Path(vault_id): Path<String>,
     Query(q): Query<DiffQuery>,
 ) -> AppResult<Json<DiffResponse>> {
-    auth.check_scope(&vault_id, VaultRole::Viewer, Some(&q.path))?;
+    auth.check_scope(&vault_id, VaultRole::Viewer, None)?;
     let v_id = vault_id.clone();
-    let u_id = auth.user_id.clone();
     let raw_path = q.path.clone();
     let (from_rev, to_rev) = (q.from_rev, q.to_rev);
     let (norm_path, from_hash, to_hash) = state
         .db
         .run_read(move |conn| {
-            verify_vault_role(conn, &v_id, &u_id, VaultRole::Viewer)?;
+            verify_vault_role(conn, &v_id, &auth.user_id, VaultRole::Viewer)?;
             if vault_is_e2ee(conn, &v_id)? {
                 return Err(AppError::bad_request("server-side diff is disabled on E2EE vaults"));
             }
             let p = normalize_path_for(&raw_path, false)?;
+            auth.check_scope(&v_id, VaultRole::Viewer, Some(&p))?;
             let fetch = |rev: i64| -> AppResult<(String, i64)> {
                 conn.query_row(
                     "SELECT hash, size FROM revisions WHERE vault_id = ?1 AND path = ?2 AND rev = ?3 AND deleted = 0 ORDER BY id DESC LIMIT 1",

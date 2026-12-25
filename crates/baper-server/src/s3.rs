@@ -27,12 +27,15 @@ pub struct S3Config {
 
 impl S3Config {
     pub fn from_server(cfg: &ServerConfig) -> Option<Self> {
+        fn non_empty(opt: &Option<String>) -> Option<&str> {
+            opt.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        }
         Some(Self {
-            endpoint: cfg.s3_endpoint.as_ref()?.trim().trim_end_matches('/').to_string(),
-            bucket: cfg.s3_bucket.as_ref()?.trim().trim_matches('/').to_string(),
+            endpoint: non_empty(&cfg.s3_endpoint)?.trim_end_matches('/').to_string(),
+            bucket: non_empty(&cfg.s3_bucket)?.trim_matches('/').to_string(),
             region: cfg.s3_region.trim().to_string(),
-            access_key: cfg.s3_access_key.as_ref()?.trim().to_string(),
-            secret_key: cfg.s3_secret_key.as_ref()?.trim().to_string(),
+            access_key: non_empty(&cfg.s3_access_key)?.to_string(),
+            secret_key: non_empty(&cfg.s3_secret_key)?.to_string(),
             cold_threshold_bytes: cfg.s3_cold_threshold_bytes,
         })
     }
@@ -94,24 +97,30 @@ impl S3Config {
         format!("{}{uri}?{query}&X-Amz-Signature={sig}", self.endpoint)
     }
 
-    /// Upload local file `local_path` to S3/R2 under `key` using a short-lived presigned PUT.
-    pub async fn put_file(&self, key: &str, local_path: &Path) -> AppResult<()> {
-        let url = self.presign_at("PUT", key, 300, Utc::now());
+    /// Run `curl` passing the presigned URL on stdin via `--config -` so SigV4 credentials
+    /// and signatures never appear in process `argv` (`/proc/<pid>/cmdline`).
+    async fn run_curl_with_url(url: &str, args: &[&std::ffi::OsStr], timeout: Duration, op: &str) -> AppResult<()> {
+        use tokio::io::AsyncWriteExt;
+        let escaped = url.replace('\\', "\\\\").replace('"', "\\\"");
+        let cfg_line = format!("url = \"{escaped}\"\n");
         let mut cmd = tokio::process::Command::new("curl");
-        cmd.args(["-fsS", "-m", "300", "-X", "PUT", "-T"])
-            .arg(local_path)
-            .arg(&url)
-            .stdin(std::process::Stdio::null())
+        cmd.args(["-fsS", "--config", "-"])
+            .args(args)
+            .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
-        let out = tokio::time::timeout(Duration::from_secs(310), cmd.output())
+        let mut child = cmd.spawn().map_err(|e| AppError::internal_source(format!("{op} spawn failed"), e))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(cfg_line.as_bytes()).await;
+        }
+        let out = tokio::time::timeout(timeout, child.wait_with_output())
             .await
-            .map_err(|_| AppError::internal("S3 PUT timed out"))?
-            .map_err(|e| AppError::internal_source("S3 PUT spawn failed", e))?;
+            .map_err(|_| AppError::internal(format!("{op} timed out")))?
+            .map_err(|e| AppError::internal_source(format!("{op} failed"), e))?;
         if !out.status.success() {
             return Err(AppError::internal(format!(
-                "S3 PUT failed ({}): {}",
+                "{op} failed ({}): {}",
                 out.status,
                 String::from_utf8_lossy(&out.stderr).trim()
             )));
@@ -119,29 +128,30 @@ impl S3Config {
         Ok(())
     }
 
+    /// Upload local file `local_path` to S3/R2 under `key` using a short-lived presigned PUT.
+    pub async fn put_file(&self, key: &str, local_path: &Path) -> AppResult<()> {
+        use std::ffi::OsStr;
+        let url = self.presign_at("PUT", key, 300, Utc::now());
+        Self::run_curl_with_url(
+            &url,
+            &[OsStr::new("-m"), OsStr::new("300"), OsStr::new("-X"), OsStr::new("PUT"), OsStr::new("-T"), local_path.as_os_str()],
+            Duration::from_secs(310),
+            "S3 PUT",
+        )
+        .await
+    }
+
     /// Download `key` from S3/R2 to `dest_path` (hydrating local hot cache).
     pub async fn get_file(&self, key: &str, dest_path: &Path) -> AppResult<()> {
+        use std::ffi::OsStr;
         let url = self.presign_get(key, 300);
-        let mut cmd = tokio::process::Command::new("curl");
-        cmd.args(["-fsS", "-m", "300", "-o"])
-            .arg(dest_path)
-            .arg(&url)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true);
-        let out = tokio::time::timeout(Duration::from_secs(310), cmd.output())
-            .await
-            .map_err(|_| AppError::internal("S3 GET timed out"))?
-            .map_err(|e| AppError::internal_source("S3 GET spawn failed", e))?;
-        if !out.status.success() {
-            return Err(AppError::internal(format!(
-                "S3 GET failed ({}): {}",
-                out.status,
-                String::from_utf8_lossy(&out.stderr).trim()
-            )));
-        }
-        Ok(())
+        Self::run_curl_with_url(
+            &url,
+            &[OsStr::new("-m"), OsStr::new("300"), OsStr::new("-o"), dest_path.as_os_str()],
+            Duration::from_secs(310),
+            "S3 GET",
+        )
+        .await
     }
 
     /// Decompress blob `hash` from local `BlobStore` into a temp file (stripping any
@@ -180,25 +190,15 @@ impl S3Config {
 
     /// Delete `key` from S3/R2 during garbage collection.
     pub async fn delete_object(&self, key: &str) -> AppResult<()> {
+        use std::ffi::OsStr;
         let url = self.presign_at("DELETE", key, 120, Utc::now());
-        let mut cmd = tokio::process::Command::new("curl");
-        cmd.args(["-fsS", "-m", "30", "-X", "DELETE", &url])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true);
-        let out = tokio::time::timeout(Duration::from_secs(35), cmd.output())
-            .await
-            .map_err(|_| AppError::internal("S3 DELETE timed out"))?
-            .map_err(|e| AppError::internal_source("S3 DELETE spawn failed", e))?;
-        if !out.status.success() {
-            return Err(AppError::internal(format!(
-                "S3 DELETE failed ({}): {}",
-                out.status,
-                String::from_utf8_lossy(&out.stderr).trim()
-            )));
-        }
-        Ok(())
+        Self::run_curl_with_url(
+            &url,
+            &[OsStr::new("-m"), OsStr::new("30"), OsStr::new("-X"), OsStr::new("DELETE")],
+            Duration::from_secs(35),
+            "S3 DELETE",
+        )
+        .await
     }
 }
 

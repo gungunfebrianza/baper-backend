@@ -27,6 +27,7 @@ use rusqlite::{params, OptionalExtension};
 use serde::Deserialize;
 
 const PAIRING_TTL_SECS: i64 = 10 * 60;
+const MAX_ACTIVE_PAIRINGS: i64 = 1_000;
 const CODE_ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 
 fn generate_pairing_code() -> String {
@@ -46,7 +47,7 @@ pub async fn start_pairing(
     ClientIp(ip): ClientIp,
     Json(req): Json<StartPairingRequest>,
 ) -> AppResult<(StatusCode, Json<StartPairingResponse>)> {
-    guard_check(&state, "pair:start", &ip)?;
+    guard_check(&state, &format!("pair:start:{ip}"), &ip)?;
     let pubkey = req.requester_pubkey.trim().to_string();
     if pubkey.is_empty() || pubkey.len() > 2048 {
         return Err(AppError::bad_request("requester_pubkey must be 1..=2048 characters"));
@@ -69,6 +70,10 @@ pub async fn start_pairing(
         .db
         .run(move |conn| {
             conn.execute("DELETE FROM device_pairings WHERE expires_at <= ?1", [now_s])?;
+            let active: i64 = conn.query_row("SELECT COUNT(*) FROM device_pairings", [], |r| r.get(0))?;
+            if active >= MAX_ACTIVE_PAIRINGS {
+                return Err(AppError::rate_limited("too many active pairing sessions; retry shortly", 10));
+            }
             conn.execute(
                 "INSERT INTO device_pairings (id, code_hash, requester_pubkey, device_name, platform, status, expires_at, created_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, 'pending', ?6, ?7)",
@@ -89,13 +94,14 @@ pub struct CodeQuery {
 /// pairing details (`requester_pubkey`, `device_name`, `platform`) BEFORE sealing its E2EE bundle.
 pub async fn lookup_pairing(
     State(state): State<AppState>,
-    _auth: AuthContext,
+    auth: AuthContext,
     ClientIp(ip): ClientIp,
     headers: HeaderMap,
     Query(q): Query<CodeQuery>,
 ) -> AppResult<Json<PairingLookupResponse>> {
     let ctx = EventCtx::from_request(&headers, &ip);
-    guard_check(&state, "pair:lookup", &ip)?;
+    let guard_key = format!("pair:lookup:{}", auth.user_id);
+    guard_check(&state, &guard_key, &ip)?;
     let norm = normalize_code(&q.code);
     let code_hash = hash_token(&format!("pair:{norm}"));
     let now_s = now_secs();
@@ -120,7 +126,7 @@ pub async fn lookup_pairing(
             Ok(PairingLookupResponse { status, requester_pubkey, device_name, platform, expires_at })
         })
         .await;
-    guard_record(&state, "pair:lookup", &ip, &ctx, &res, |e| e.is(ErrorCode::NotFound).then_some("other")).await;
+    guard_record(&state, &guard_key, &ip, &ctx, &res, |e| e.is(ErrorCode::NotFound).then_some("other")).await;
     Ok(Json(res?))
 }
 
@@ -135,7 +141,8 @@ pub async fn approve_pairing(
     Json(req): Json<ApprovePairingRequest>,
 ) -> AppResult<Json<PairingStatusResponse>> {
     let ctx = EventCtx::from_request(&headers, &ip);
-    guard_check(&state, "pair:approve", &ip)?;
+    let guard_key = format!("pair:approve:{}", auth.user_id);
+    guard_check(&state, &guard_key, &ip)?;
     let norm = normalize_code(&req.code);
     if norm.len() < 6 {
         return Err(AppError::bad_request("invalid pairing code"));
@@ -178,7 +185,7 @@ pub async fn approve_pairing(
             Ok(pubkey)
         })
         .await;
-    guard_record(&state, "pair:approve", &ip, &ctx, &res, |e| e.is(ErrorCode::NotFound).then_some("other")).await;
+    guard_record(&state, &guard_key, &ip, &ctx, &res, |e| e.is(ErrorCode::NotFound).then_some("other")).await;
     let requester_pubkey = res?;
 
     Ok(Json(PairingStatusResponse {

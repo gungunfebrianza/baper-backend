@@ -26,6 +26,43 @@ use rusqlite::{params, OptionalExtension};
 use sha2::{Digest, Sha256};
 
 const CHALLENGE_TTL_SECS: i64 = 5 * 60;
+const MAX_ACTIVE_WEBAUTHN_CHALLENGES: i64 = 5_000;
+
+/// Validate WebAuthn `clientDataJSON.origin` against `rp_id`:
+/// - Requires `https://` unless `rp_id` is `localhost` or `127.0.0.1` (where `http://` is allowed).
+/// - Host must equal `rp_id` or be a subdomain of `rp_id`.
+fn verify_client_data_origin(cdj: &serde_json::Value, rp_id: &str) -> AppResult<()> {
+    let origin = cdj
+        .get("origin")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AppError::unauthorized("client_data_json missing origin"))?;
+    let rp_low = rp_id.trim().to_ascii_lowercase();
+    let allow_http = rp_low == "localhost" || rp_low == "127.0.0.1";
+    let rest = if let Some(r) = origin.strip_prefix("https://") {
+        r
+    } else if allow_http {
+        origin
+            .strip_prefix("http://")
+            .ok_or_else(|| AppError::unauthorized("client_data_json origin must use https:// or http://localhost"))?
+    } else {
+        return Err(AppError::unauthorized("client_data_json origin must use https://"));
+    };
+    if rest.contains('/') || rest.contains('@') {
+        return Err(AppError::unauthorized("invalid client_data_json origin format"));
+    }
+    let host = if let Some(b) = rest.strip_prefix('[') {
+        b.split(']').next().unwrap_or("")
+    } else {
+        rest.split(':').next().unwrap_or("")
+    }
+    .to_ascii_lowercase();
+    if host != rp_low && !host.ends_with(&format!(".{rp_low}")) {
+        return Err(AppError::unauthorized("client_data_json origin does not match rp_id"));
+    }
+    Ok(())
+}
 
 fn random_challenge() -> String {
     let mut bytes = [0u8; 32];
@@ -159,9 +196,10 @@ pub async fn register_finish(
 
     let cdj: serde_json::Value = serde_json::from_str(&req.client_data_json)
         .map_err(|_| AppError::bad_request("client_data_json must be valid JSON"))?;
-    if cdj.get("type").and_then(|v| v.as_str()).is_some_and(|t| t != "webauthn.create") {
+    if cdj.get("type").and_then(|v| v.as_str()) != Some("webauthn.create") {
         return Err(AppError::bad_request("client_data_json type must be 'webauthn.create'"));
     }
+    verify_client_data_origin(&cdj, &state.config.rp_id)?;
 
     let now_s = now_secs();
     let now_m = now_ms();
@@ -262,8 +300,10 @@ pub async fn delete_passkey(
 /// `POST /v1/auth/passkeys/login/start` — start passwordless passkey sign-in for `email`.
 pub async fn login_start(
     State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
     Json(req): Json<PasskeyLoginStartRequest>,
 ) -> AppResult<Json<PasskeyLoginStartResponse>> {
+    guard_check(&state, &format!("passkey:start:{ip}"), &ip)?;
     let email = req.email.trim().to_lowercase();
     if email.is_empty() || !email.contains('@') {
         return Err(AppError::bad_request("valid email is required"));
@@ -278,6 +318,10 @@ pub async fn login_start(
         .db
         .run(move |conn| {
             conn.execute("DELETE FROM webauthn_challenges WHERE expires_at <= ?1", [now_s])?;
+            let active: i64 = conn.query_row("SELECT COUNT(*) FROM webauthn_challenges", [], |r| r.get(0))?;
+            if active >= MAX_ACTIVE_WEBAUTHN_CHALLENGES {
+                return Err(AppError::rate_limited("too many active passkey challenges; retry shortly", 5));
+            }
             let uid: Option<String> =
                 conn.query_row("SELECT id FROM users WHERE email = ?1", [&email], |r| r.get(0)).optional()?;
             let allow_credentials = if let Some(ref u) = uid {
@@ -337,12 +381,13 @@ async fn login_finish_inner(state: &AppState, req: PasskeyLoginFinishRequest) ->
     // 3. Extract big-endian 32-bit sign_count.
     let sign_count = u32::from_be_bytes(auth_data[33..37].try_into().unwrap()) as i64;
 
-    // 4. Parse & verify clientDataJSON structure.
+    // 4. Parse & verify clientDataJSON structure + origin binding.
     let cdj: serde_json::Value = serde_json::from_str(&req.client_data_json)
         .map_err(|_| AppError::unauthorized("invalid client_data_json"))?;
     if cdj.get("type").and_then(|v| v.as_str()) != Some("webauthn.get") {
         return Err(AppError::unauthorized("client_data_json type must be 'webauthn.get'"));
     }
+    verify_client_data_origin(&cdj, &state.config.rp_id)?;
 
     // 5. Build WebAuthn signed payload: authenticatorData || SHA-256(clientDataJSON).
     let client_hash = Sha256::digest(req.client_data_json.as_bytes());
@@ -376,10 +421,14 @@ async fn login_finish_inner(state: &AppState, req: PasskeyLoginFinishRequest) ->
             let Some((ch_uid, challenge, expires_at)) = ch else {
                 return Err(AppError::unauthorized("invalid or expired passkey challenge"));
             };
+            // Burn the challenge unconditionally once fetched (single-use per WebAuthn spec).
+            tx.execute("DELETE FROM webauthn_challenges WHERE id = ?1", [&req.challenge_id])?;
             if expires_at <= now_s {
+                tx.commit()?;
                 return Err(AppError::unauthorized("passkey challenge expired"));
             }
             if cdj.get("challenge").and_then(|v| v.as_str()) != Some(challenge.as_str()) {
+                tx.commit()?;
                 return Err(AppError::unauthorized("client_data_json challenge mismatch"));
             }
             let cred: Option<(String, String, String, String, i64, String, Option<i64>)> = tx
@@ -393,20 +442,26 @@ async fn login_finish_inner(state: &AppState, req: PasskeyLoginFinishRequest) ->
                 )
                 .optional()?;
             let Some((cred_pk, uid, pubkey, alg, stored_count, email, suspended_at)) = cred else {
+                tx.commit()?;
                 return Err(AppError::unauthorized("unknown passkey credential"));
             };
             if suspended_at.is_some() {
+                tx.commit()?;
                 return Err(AppError::forbidden("account has been suspended"));
             }
             if ch_uid.as_deref() != Some(uid.as_str()) {
+                tx.commit()?;
                 return Err(AppError::unauthorized("credential does not match challenge user"));
             }
             if (stored_count > 0 || sign_count > 0) && sign_count <= stored_count {
+                tx.commit()?;
                 return Err(AppError::unauthorized("passkey sign_count replay detected"));
             }
-            verify_assertion_signature(&alg, &pubkey, &signed_msg, &sig_bytes)?;
+            if let Err(e) = verify_assertion_signature(&alg, &pubkey, &signed_msg, &sig_bytes) {
+                tx.commit()?;
+                return Err(e);
+            }
 
-            tx.execute("DELETE FROM webauthn_challenges WHERE id = ?1", [&req.challenge_id])?;
             tx.execute(
                 "UPDATE webauthn_credentials SET sign_count = ?1, last_used_at = ?2 WHERE id = ?3",
                 params![sign_count.max(stored_count), now_m, &cred_pk],

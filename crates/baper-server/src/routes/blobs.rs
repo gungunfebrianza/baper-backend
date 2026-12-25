@@ -1,4 +1,4 @@
-use crate::auth::{verify_vault_role, ScopedAuth};
+use crate::auth::{sql_prefix_bounds, verify_vault_role, ScopedAuth};
 use crate::blobs::{BlobStore, StoredBlob};
 use crate::db::now_ms;
 use crate::error::{AppError, AppResult, ErrorCode, QuotaInfo, ResultExt};
@@ -14,12 +14,34 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use baper_sync_proto::{is_valid_sha256, sha256_hex, BlobUploadResponse, MissingBlobsRequest, MissingBlobsResponse, VaultRole};
 use base64::Engine;
+use futures_util::StreamExt;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::sync::{Arc, OnceLock};
+use tokio::sync::Semaphore;
 
 const MAX_MISSING_CHECK_BATCH: usize = 5_000;
 const MAX_BATCH_BLOBS: usize = 256;
+const MAX_CONCURRENT_S3_UPLOADS: usize = 4;
+
+fn s3_replication_semaphore() -> &'static Arc<Semaphore> {
+    static SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    SEM.get_or_init(|| Arc::new(Semaphore::new(MAX_CONCURRENT_S3_UPLOADS)))
+}
+
+fn blob_in_prefix(conn: &Connection, vault_id: &str, hash: &str, prefix: &str) -> AppResult<bool> {
+    let (exact, like) = sql_prefix_bounds(prefix);
+    Ok(conn.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM files WHERE vault_id = ?1 AND hash = ?2 AND (path = ?3 OR path LIKE ?4 ESCAPE '\\')
+            UNION ALL
+            SELECT 1 FROM revisions WHERE vault_id = ?1 AND hash = ?2 AND (path = ?3 OR path LIKE ?4 ESCAPE '\\')
+        )",
+        params![vault_id, hash, exact, like],
+        |r| r.get(0),
+    )?)
+}
 
 fn client_accepts_zstd(headers: &HeaderMap) -> bool {
     headers
@@ -90,7 +112,8 @@ pub(crate) fn retry_upload_error(hash: &str) -> AppError {
 }
 
 /// Record a stored blob's metadata and make it visible to `vault_id`. Re-uploads refresh
-/// `created_at` so garbage collection's grace window restarts.
+/// `created_at` so garbage collection's grace window restarts, and transition any stale
+/// `'inline'` row cleanly to `'file'` so quarantined inline blobs can always heal via disk upload.
 pub(crate) fn record_blob(
     conn: &Connection,
     store: &BlobStore,
@@ -102,11 +125,17 @@ pub(crate) fn record_blob(
         return Err(retry_upload_error(&stored.hash));
     }
     conn.execute(
-        "INSERT INTO blobs (hash, raw_size, stored_size, compressed, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5)
-         ON CONFLICT(hash) DO UPDATE SET created_at = MAX(blobs.created_at, excluded.created_at)",
+        "INSERT INTO blobs (hash, raw_size, stored_size, compressed, created_at, storage)
+         VALUES (?1, ?2, ?3, ?4, ?5, 'file')
+         ON CONFLICT(hash) DO UPDATE SET
+            raw_size = excluded.raw_size,
+            stored_size = excluded.stored_size,
+            compressed = excluded.compressed,
+            storage = CASE WHEN blobs.storage = 'virtual' THEN 'virtual' ELSE 'file' END,
+            created_at = MAX(blobs.created_at, excluded.created_at)",
         params![stored.hash, stored.raw_size, stored.stored_size, stored.compressed as i64, now],
     )?;
+    conn.execute("DELETE FROM blob_inline WHERE hash = ?1", [&stored.hash])?;
     conn.execute(
         "INSERT INTO vault_blobs (vault_id, hash, created_at) VALUES (?1, ?2, ?3)
          ON CONFLICT(vault_id, hash) DO UPDATE SET created_at = excluded.created_at",
@@ -116,6 +145,8 @@ pub(crate) fn record_blob(
 }
 
 /// Record a diskless inline micro-blob inside `blobs` + `blob_inline` and make it visible to `vault_id`.
+/// Preserves existing `'file'`/`'virtual'` storage if already on disk; replaces missing/quarantined
+/// `blob_inline` rows cleanly when `storage = 'inline'`.
 pub(crate) fn record_inline_blob(
     conn: &Connection,
     vault_id: &str,
@@ -123,15 +154,28 @@ pub(crate) fn record_inline_blob(
     raw_bytes: &[u8],
     now: i64,
 ) -> AppResult<bool> {
-    let existed: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM blobs WHERE hash = ?1)", [hash], |r| r.get(0))?;
+    let existing_storage: Option<String> =
+        conn.query_row("SELECT storage FROM blobs WHERE hash = ?1", [hash], |r| r.get(0)).optional()?;
+    let existed = existing_storage.is_some();
     let sz = raw_bytes.len() as i64;
-    conn.execute(
-        "INSERT INTO blobs (hash, raw_size, stored_size, compressed, created_at, storage)
-         VALUES (?1, ?2, ?2, 0, ?3, 'inline')
-         ON CONFLICT(hash) DO UPDATE SET created_at = MAX(blobs.created_at, excluded.created_at)",
-        params![hash, sz, now],
-    )?;
-    conn.execute("INSERT OR IGNORE INTO blob_inline (hash, data) VALUES (?1, ?2)", params![hash, raw_bytes])?;
+    match existing_storage.as_deref() {
+        None | Some("inline") => {
+            conn.execute(
+                "INSERT INTO blobs (hash, raw_size, stored_size, compressed, created_at, storage)
+                 VALUES (?1, ?2, ?2, 0, ?3, 'inline')
+                 ON CONFLICT(hash) DO UPDATE SET
+                    raw_size = excluded.raw_size,
+                    stored_size = excluded.stored_size,
+                    storage = 'inline',
+                    created_at = MAX(blobs.created_at, excluded.created_at)",
+                params![hash, sz, now],
+            )?;
+            conn.execute("INSERT OR REPLACE INTO blob_inline (hash, data) VALUES (?1, ?2)", params![hash, raw_bytes])?;
+        }
+        Some(_) => {
+            conn.execute("UPDATE blobs SET created_at = MAX(created_at, ?2) WHERE hash = ?1", params![hash, now])?;
+        }
+    }
     conn.execute(
         "INSERT INTO vault_blobs (vault_id, hash, created_at) VALUES (?1, ?2, ?3)
          ON CONFLICT(vault_id, hash) DO UPDATE SET created_at = excluded.created_at",
@@ -266,8 +310,8 @@ pub(crate) fn check_pending_upload_quota(
     Ok(used)
 }
 
-/// Spawn background S3 cold-tier replication when `state.s3` is configured and blob size
-/// meets `s3_cold_threshold_bytes`.
+/// Spawn bounded background S3 cold-tier replication (max 4 concurrent uploads with 1 retry)
+/// when `state.s3` is configured and blob size meets `s3_cold_threshold_bytes`.
 pub(crate) fn maybe_replicate_to_s3(state: &AppState, hash: String, raw_size: i64) {
     let Some(ref s3) = state.s3 else {
         return;
@@ -279,7 +323,15 @@ pub(crate) fn maybe_replicate_to_s3(state: &AppState, hash: String, raw_size: i6
     let store = state.blobs.clone();
     let db = state.db.clone();
     tokio::spawn(async move {
-        match s3_c.put_blob_from_store(&hash, &store).await {
+        let Ok(_permit) = s3_replication_semaphore().acquire().await else {
+            return;
+        };
+        let mut res = s3_c.put_blob_from_store(&hash, &store).await;
+        if res.is_err() {
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            res = s3_c.put_blob_from_store(&hash, &store).await;
+        }
+        match res {
             Ok(()) => {
                 let h = hash.clone();
                 let _ = db
@@ -365,29 +417,84 @@ pub async fn upload_blob(
     }
 
     let stored = if wire_zstd {
+        // Stream compressed upload into a temp file, then stream-decompress in O(1) RAM into CAS.
         let max_bytes = state.blobs.max_blob_bytes();
-        let compressed_bytes = axum::body::to_bytes(body, max_bytes as usize)
-            .await
-            .map_err(|e| AppError::bad_request(format!("upload stream interrupted: {e}")))?;
-        let raw = tokio::task::spawn_blocking(move || -> AppResult<Vec<u8>> {
-            use std::io::Read;
-            let mut dec = zstd::stream::read::Decoder::new(&compressed_bytes[..])
-                .map_err(|e| AppError::bad_request(format!("invalid zstd upload body: {e}")))?;
-            let mut out = Vec::new();
-            let mut limited = (&mut dec).take(max_bytes + 1);
-            limited
-                .read_to_end(&mut out)
-                .map_err(|e| AppError::bad_request(format!("invalid zstd upload body: {e}")))?;
-            if out.len() as u64 > max_bytes {
-                return Err(AppError::payload_too_large(format!("blob exceeds maximum size of {max_bytes} bytes")));
+        let zst_tmp = state.blobs.root().join(".tmp").join(format!("{}.zstin", uuid::Uuid::new_v4()));
+        let mut f = tokio::fs::File::create(&zst_tmp).await?;
+        let mut comp_written = 0u64;
+        let mut in_stream = body.into_data_stream();
+        let write_res: AppResult<()> = async {
+            use tokio::io::AsyncWriteExt;
+            while let Some(item) = in_stream.next().await {
+                let chunk = item.map_err(|e| AppError::bad_request(format!("upload stream interrupted: {e}")))?;
+                comp_written = comp_written.saturating_add(chunk.len() as u64);
+                if comp_written > max_bytes.saturating_add(1024 * 1024) {
+                    return Err(AppError::payload_too_large(format!(
+                        "compressed upload exceeds maximum size of {max_bytes} bytes"
+                    )));
+                }
+                f.write_all(&chunk).await?;
             }
-            Ok(out)
-        })
-        .await??;
-        let stream = futures_util::stream::iter(std::iter::once(Ok::<bytes::Bytes, std::io::Error>(
-            bytes::Bytes::from(raw),
-        )));
-        state.blobs.put_stream_with_pending_quota(&hash, stream, pending_quota).await?
+            f.flush().await?;
+            Ok(())
+        }
+        .await;
+        drop(f);
+        if let Err(e) = write_res {
+            let _ = tokio::fs::remove_file(&zst_tmp).await;
+            return Err(e);
+        }
+
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(4);
+        let zst_path = zst_tmp.clone();
+        let decode_handle = tokio::task::spawn_blocking(move || -> AppResult<()> {
+            use std::io::Read;
+            let file = std::fs::File::open(&zst_path)?;
+            let mut dec = zstd::stream::read::Decoder::new(file)
+                .map_err(|e| AppError::bad_request(format!("invalid zstd upload body: {e}")))?;
+            let mut buf = vec![0u8; 64 * 1024];
+            let mut total = 0u64;
+            loop {
+                match dec.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        total = total.saturating_add(n as u64);
+                        if total > max_bytes {
+                            let _ = tx.blocking_send(Err(std::io::Error::new(
+                                std::io::ErrorKind::FileTooLarge,
+                                "decompressed blob exceeds max_blob_bytes",
+                            )));
+                            return Err(AppError::payload_too_large(format!(
+                                "blob exceeds maximum size of {max_bytes} bytes"
+                            )));
+                        }
+                        if tx.blocking_send(Ok(bytes::Bytes::copy_from_slice(&buf[..n]))).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.blocking_send(Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!("invalid zstd upload body: {e}"),
+                        )));
+                        return Err(AppError::bad_request(format!("invalid zstd upload body: {e}")));
+                    }
+                }
+            }
+            Ok(())
+        });
+
+        let out_stream =
+            Box::pin(futures_util::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|item| (item, rx)) }));
+        let put_res = state.blobs.put_stream_with_pending_quota(&hash, out_stream, pending_quota).await;
+        let dec_res = decode_handle.await;
+        let _ = tokio::fs::remove_file(&zst_tmp).await;
+        match (dec_res, put_res) {
+            (Ok(Err(e)), _) => return Err(e),
+            (_, Err(e)) => return Err(e),
+            (Err(e), _) => return Err(AppError::internal_source("zstd decode join error", e)),
+            (Ok(Ok(())), Ok(s)) => s,
+        }
     } else {
         state.blobs.put_stream_with_pending_quota(&hash, body.into_data_stream(), pending_quota).await?
     };
@@ -476,10 +583,18 @@ pub async fn download_blob(
     let v_id = vault_id.clone();
     let u_id = auth.user_id.clone();
     let h_check = hash.clone();
+    let scope_prefix = auth.path_prefix_restriction().map(str::to_string);
     let meta_row: Option<(i64, String, bool, Option<Vec<u8>>)> = state
         .db
         .run_read(move |conn| {
             verify_vault_role(conn, &v_id, &u_id, VaultRole::Viewer)?;
+            if let Some(ref sp) = scope_prefix {
+                if !blob_in_prefix(conn, &v_id, &h_check, sp)? {
+                    return Err(AppError::forbidden(format!(
+                        "API token is restricted to blobs referenced under '{sp}'"
+                    )));
+                }
+            }
             let row: Option<(i64, String, i64)> = conn
                 .query_row(
                     "SELECT b.raw_size, b.storage, b.s3_synced FROM vault_blobs vb JOIN blobs b ON b.hash = vb.hash
@@ -669,6 +784,7 @@ pub async fn batch_upload_blobs(
 
     let now = now_ms();
     let store = state.blobs.clone();
+    let s3_targets: Vec<(String, i64)> = disk_stored.iter().map(|b| (b.hash.clone(), b.raw_size)).collect();
     let uploaded = state
         .db
         .run(move |conn| {
@@ -692,6 +808,10 @@ pub async fn batch_upload_blobs(
             Ok(out)
         })
         .await?;
+
+    for (h, sz) in s3_targets {
+        maybe_replicate_to_s3(&state, h, sz);
+    }
 
     Ok(Json(BatchPutBlobsResponse { uploaded }))
 }
@@ -740,6 +860,7 @@ pub async fn batch_download_blobs(
     let hashes_json = serde_json::to_string(&unique)?;
     let v_id = vault_id.clone();
     let u_id = auth.user_id.clone();
+    let scope_prefix = auth.path_prefix_restriction().map(str::to_string);
     let visible: std::collections::HashMap<String, i64> = state
         .db
         .run_read(move |conn| {
@@ -753,6 +874,11 @@ pub async fn batch_download_blobs(
             let mut map = std::collections::HashMap::new();
             for row in stmt.query_map(params![hashes_json, &v_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
                 let (h, sz) = row?;
+                if let Some(ref sp) = scope_prefix {
+                    if !blob_in_prefix(conn, &v_id, &h, sp)? {
+                        continue;
+                    }
+                }
                 map.insert(h, sz);
             }
             Ok(map)

@@ -1,4 +1,4 @@
-use crate::auth::{verify_vault_role, ScopedAuth};
+use crate::auth::{path_matches_prefix, sql_prefix_bounds, verify_vault_role, ScopedAuth};
 use crate::error::{AppResult, ResultExt};
 use crate::state::AppState;
 use axum::extract::{Path, Query, State};
@@ -85,6 +85,7 @@ pub async fn list_changes(
     let since = q.since.max(0);
     let limit = q.limit.clamp(1, 2000);
     let prefix = q.prefix.map(|p| p.trim().trim_start_matches('/').to_string()).filter(|p| !p.is_empty());
+    let scope_prefix = auth.path_prefix_restriction().map(str::to_string);
 
     let resp = state
         .db
@@ -110,7 +111,24 @@ pub async fn list_changes(
                 })
             };
 
-            let mut rows = if let Some(ref pref) = prefix {
+            let mut rows = if let Some(ref sp) = scope_prefix {
+                let (exact, like) = sql_prefix_bounds(sp);
+                let mut stmt = conn.prepare_cached(
+                    "SELECT seq, path, rev, hash, size, mtime_ms, deleted, device_id, created_at, meta, prev_path, op
+                     FROM changes
+                     WHERE vault_id = ?1 AND seq > ?2 AND (path = ?3 OR path LIKE ?4 ESCAPE '\\')
+                     ORDER BY seq ASC
+                     LIMIT ?5",
+                )?;
+                let rows = stmt
+                    .query_map(params![&vault_id, since, exact, like, limit + 1], map_row)?
+                    .collect::<Result<Vec<_>, _>>()?;
+                if let Some(ref pref) = prefix {
+                    rows.into_iter().filter(|c| path_matches_prefix(&c.path, pref) || c.path.starts_with(pref.as_str())).collect()
+                } else {
+                    rows
+                }
+            } else if let Some(ref pref) = prefix {
                 let like = format!("{}%", pref.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
                 let mut stmt = conn.prepare_cached(
                     "SELECT seq, path, rev, hash, size, mtime_ms, deleted, device_id, created_at, meta, prev_path, op

@@ -6,7 +6,7 @@
 //!   path lengths > 100 bytes) directly through a streaming `zstd::stream::write::Encoder`
 //!   into a bounded channel—never buffers the vault in RAM.
 
-use crate::auth::{verify_vault_role, ScopedAuth};
+use crate::auth::{path_matches_prefix, verify_vault_role, ScopedAuth};
 use crate::db::now_ms;
 use crate::error::{AppError, AppResult};
 use crate::routes::sync::manifest_at;
@@ -17,6 +17,7 @@ use axum::http::header::{CONTENT_DISPOSITION, CONTENT_TYPE};
 use axum::http::HeaderValue;
 use axum::response::Response;
 use baper_sync_proto::VaultRole;
+use chrono::{Datelike, Timelike};
 use futures_util::StreamExt;
 use rusqlite::OptionalExtension;
 use serde::Deserialize;
@@ -56,13 +57,14 @@ pub async fn export_vault(
         }
     }
     let prefix = q.prefix.map(|p| p.trim().trim_start_matches('/').to_string()).filter(|p| !p.is_empty());
+    let scope_prefix = auth.path_prefix_restriction().map(str::to_string);
 
     let (vault_name, entries): (String, Vec<(String, String, i64, i64)>) = state
         .db
         .run_read(move |conn| {
             verify_vault_role(conn, &vault_id, &auth.user_id, VaultRole::Viewer)?;
             let name: String = conn.query_row("SELECT name FROM vaults WHERE id = ?1", [&vault_id], |r| r.get(0))?;
-            let list = if let Some(at) = q.at {
+            let mut list: Vec<(String, String, i64, i64)> = if let Some(at) = q.at {
                 let snap = manifest_at(conn, vault_id, at, false, "", None, prefix.as_deref())?;
                 snap.files.into_iter().map(|f| (f.path, f.hash, f.size, f.mtime_ms)).collect()
             } else {
@@ -78,6 +80,9 @@ pub async fn export_vault(
                     .filter(|(p, _, _, _)| prefix.as_deref().is_none_or(|pref| p.starts_with(pref)))
                     .collect()
             };
+            if let Some(ref sp) = scope_prefix {
+                list.retain(|(p, _, _, _)| path_matches_prefix(p, sp));
+            }
             Ok((name, list))
         })
         .await?;
@@ -111,10 +116,24 @@ pub async fn export_vault(
     let mut resp = Response::new(Body::from_stream(stream));
     let ct = if is_zip { "application/zip" } else { "application/zstd" };
     resp.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static(ct));
-    if let Ok(v) = HeaderValue::from_str(&format!("attachment; filename=\"{filename}\"")) {
+    if let Ok(v) = HeaderValue::from_str(&format!("attachment; filename=\"{filename}\"; filename*=UTF-8''{filename}")) {
         resp.headers_mut().insert(CONTENT_DISPOSITION, v);
     }
     Ok(resp)
+}
+
+fn ms_to_dos_time_date(mtime_ms: i64) -> (u16, u16) {
+    let dt = chrono::DateTime::from_timestamp_millis(mtime_ms)
+        .unwrap_or_else(|| chrono::DateTime::from_timestamp(315_532_800, 0).unwrap());
+    let year = (dt.year().clamp(1980, 2107) - 1980) as u16;
+    let month = dt.month().clamp(1, 12) as u16;
+    let day = dt.day().clamp(1, 31) as u16;
+    let hour = dt.hour().clamp(0, 23) as u16;
+    let min = dt.minute().clamp(0, 59) as u16;
+    let sec = (dt.second().clamp(0, 59) / 2) as u16;
+    let dos_time = (hour << 11) | (min << 5) | sec;
+    let dos_date = (year << 9) | (month << 5) | day;
+    (dos_time, dos_date)
 }
 
 fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
@@ -139,41 +158,66 @@ async fn stream_zip(
         crc: u32,
         size: u64,
         offset: u64,
+        dos_time: u16,
+        dos_date: u16,
     }
     let mut cd = Vec::with_capacity(entries.len());
     let mut offset: u64 = 0;
 
-    for (path, hash, _declared_size, _mtime_ms) in entries {
+    for (path, hash, declared_size, mtime_ms) in entries {
         let name = path.as_bytes().to_vec();
         if name.len() > u16::MAX as usize {
             continue;
         }
-        // Check inline micro-blob first; otherwise stream chunk-by-chunk from CAS.
+        // Check inline micro-blob and S3 sync status first; hydrate from S3 if evicted locally.
         let h_c = hash.clone();
-        let inline: Option<Vec<u8>> = state
+        let (inline, s3_synced): (Option<Vec<u8>>, bool) = state
             .db
             .run_read(move |c| {
-                Ok(c.query_row("SELECT data FROM blob_inline WHERE hash = ?1", [&h_c], |r| r.get(0)).optional()?)
+                let s3: bool = c
+                    .query_row("SELECT s3_synced != 0 FROM blobs WHERE hash = ?1", [&h_c], |r| r.get(0))
+                    .optional()?
+                    .unwrap_or(false);
+                let inline = c
+                    .query_row("SELECT data FROM blob_inline WHERE hash = ?1", [&h_c], |r| r.get(0))
+                    .optional()?;
+                Ok((inline, s3))
             })
             .await
-            .ok()
-            .flatten();
+            .unwrap_or((None, false));
+
+        if inline.is_none() && !state.blobs.exists(&hash) && s3_synced {
+            if let Some(ref s3) = state.s3 {
+                let _ = s3.hydrate_to_store(&hash, &state.blobs).await;
+            }
+        }
+
+        let (dos_time, dos_date) = ms_to_dos_time_date(mtime_ms);
+        let use_zip64_entry = (declared_size.max(0) as u64) >= u64::from(u32::MAX);
+        // PKWARE APPNOTE §4.3.9.2: include ZIP64 extra field in Local File Header whenever the
+        // following Data Descriptor uses 64-bit sizes so unzippers parse the descriptor cleanly.
+        let lfh_extra: &[u8] = if use_zip64_entry {
+            &[0x01, 0x00, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        } else {
+            &[]
+        };
 
         let local_offset = offset;
         // Local File Header with bit 3 (0x0008 = data descriptor follows) + bit 11 (0x0800 = UTF-8).
-        let mut hdr = Vec::with_capacity(30 + name.len());
+        let mut hdr = Vec::with_capacity(30 + name.len() + lfh_extra.len());
         hdr.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
-        hdr.extend_from_slice(&45u16.to_le_bytes()); // Version needed 4.5 (ZIP64 capable)
+        hdr.extend_from_slice(&(if use_zip64_entry { 45u16 } else { 20u16 }).to_le_bytes());
         hdr.extend_from_slice(&0x0808u16.to_le_bytes()); // UTF-8 + Data Descriptor
         hdr.extend_from_slice(&0u16.to_le_bytes()); // Method 0 = STORED
-        hdr.extend_from_slice(&0u16.to_le_bytes());
-        hdr.extend_from_slice(&0u16.to_le_bytes());
+        hdr.extend_from_slice(&dos_time.to_le_bytes());
+        hdr.extend_from_slice(&dos_date.to_le_bytes());
         hdr.extend_from_slice(&0u32.to_le_bytes()); // CRC in descriptor
         hdr.extend_from_slice(&0u32.to_le_bytes()); // Size in descriptor
         hdr.extend_from_slice(&0u32.to_le_bytes()); // Uncompressed size in descriptor
         hdr.extend_from_slice(&(name.len() as u16).to_le_bytes());
-        hdr.extend_from_slice(&0u16.to_le_bytes());
+        hdr.extend_from_slice(&(lfh_extra.len() as u16).to_le_bytes());
         hdr.extend_from_slice(&name);
+        hdr.extend_from_slice(lfh_extra);
 
         let mut crc = 0xFFFF_FFFFu32;
         let mut actual_size = 0u64;
@@ -210,11 +254,11 @@ async fn stream_zip(
         }
         crc = !crc;
 
-        // Data Descriptor (ZIP64 if size >= u32::MAX, else standard 16-byte descriptor).
+        // Data Descriptor matches LFH ZIP64 mode (24-byte 64-bit if LFH had ZIP64 extra, else 16-byte).
         let mut dd = Vec::with_capacity(24);
         dd.extend_from_slice(&0x0807_4b50u32.to_le_bytes());
         dd.extend_from_slice(&crc.to_le_bytes());
-        if actual_size >= u64::from(u32::MAX) {
+        if use_zip64_entry {
             dd.extend_from_slice(&actual_size.to_le_bytes());
             dd.extend_from_slice(&actual_size.to_le_bytes());
         } else {
@@ -225,7 +269,7 @@ async fn stream_zip(
         if tx.send(Ok(bytes::Bytes::from(dd))).await.is_err() {
             return Ok(());
         }
-        cd.push(CdEntry { name, crc, size: actual_size, offset: local_offset });
+        cd.push(CdEntry { name, crc, size: actual_size, offset: local_offset, dos_time, dos_date });
     }
 
     let cd_start = offset;
@@ -264,8 +308,8 @@ async fn stream_zip(
         cd_buf.extend_from_slice(&45u16.to_le_bytes());
         cd_buf.extend_from_slice(&0x0808u16.to_le_bytes());
         cd_buf.extend_from_slice(&0u16.to_le_bytes());
-        cd_buf.extend_from_slice(&0u16.to_le_bytes());
-        cd_buf.extend_from_slice(&0u16.to_le_bytes());
+        cd_buf.extend_from_slice(&e.dos_time.to_le_bytes());
+        cd_buf.extend_from_slice(&e.dos_date.to_le_bytes());
         cd_buf.extend_from_slice(&e.crc.to_le_bytes());
         cd_buf.extend_from_slice(&size32.to_le_bytes());
         cd_buf.extend_from_slice(&size32.to_le_bytes());
@@ -396,13 +440,27 @@ fn stream_tar_zst_blocking(
     let mut buf = vec![0u8; 64 * 1024];
 
     for (path, hash, declared_size, mtime_ms) in entries {
-        let inline: Option<Vec<u8>> = state
+        let (inline, s3_synced): (Option<Vec<u8>>, bool) = state
             .db
             .with_read_conn(|c| {
-                Ok(c.query_row("SELECT data FROM blob_inline WHERE hash = ?1", [&hash], |r| r.get(0)).optional()?)
+                let s3: bool = c
+                    .query_row("SELECT s3_synced != 0 FROM blobs WHERE hash = ?1", [&hash], |r| r.get(0))
+                    .optional()?
+                    .unwrap_or(false);
+                let inline = c
+                    .query_row("SELECT data FROM blob_inline WHERE hash = ?1", [&hash], |r| r.get(0))
+                    .optional()?;
+                Ok((inline, s3))
             })
-            .ok()
-            .flatten();
+            .unwrap_or((None, false));
+
+        if inline.is_none() && !state.blobs.exists(&hash) && s3_synced {
+            if let Some(ref s3) = state.s3 {
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    let _ = handle.block_on(s3.hydrate_to_store(&hash, &state.blobs));
+                }
+            }
+        }
 
         let size = if let Some(ref raw) = inline {
             raw.len() as u64
@@ -446,9 +504,19 @@ fn stream_tar_zst_blocking(
                 if n == 0 {
                     break;
                 }
-                enc.write_all(&buf[..n])?;
                 written += n as u64;
+                if written > size {
+                    return Err(AppError::internal(format!(
+                        "tar export blob {hash} exceeded declared size {size}"
+                    )));
+                }
+                enc.write_all(&buf[..n])?;
             }
+        }
+        if written != size {
+            return Err(AppError::internal(format!(
+                "tar export blob {hash} size mismatch: read {written} bytes, expected {size}"
+            )));
         }
         let pad = (512 - ((written as usize) % 512)) % 512;
         if pad > 0 {

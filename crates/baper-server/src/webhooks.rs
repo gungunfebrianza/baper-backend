@@ -61,7 +61,10 @@ pub fn validate_webhook_url(raw: &str) -> AppResult<String> {
         return Err(AppError::bad_request("invalid webhook URL"));
     }
     let authority = rest.split('/').next().unwrap_or("");
-    let host_port = authority.rsplit('@').next().unwrap_or("");
+    if authority.contains('@') {
+        return Err(AppError::bad_request("webhook URL must not contain embedded userinfo credentials"));
+    }
+    let host_port = authority;
     let host = if host_port.starts_with('[') {
         host_port.trim_start_matches('[').split(']').next().unwrap_or("")
     } else {
@@ -91,7 +94,10 @@ fn verify_resolved_ips(url: &str) -> Result<(String, u16, IpAddr), String> {
     let is_https = url.starts_with("https://");
     let default_port: u16 = if is_https { 443 } else { 80 };
     let authority = rest.split('/').next().unwrap_or("");
-    let host_port = authority.rsplit('@').next().unwrap_or("");
+    if authority.contains('@') {
+        return Err("webhook URL must not contain embedded userinfo credentials".into());
+    }
+    let host_port = authority;
     let (host, port) = if let Some(bracketed) = host_port.strip_prefix('[') {
         let Some((h, after)) = bracketed.split_once(']') else {
             return Err("invalid IPv6 literal in webhook URL".into());
@@ -202,37 +208,42 @@ pub fn dispatch_vault_webhooks(
             };
             let Ok(body) = serde_json::to_vec(&payload) else { continue };
             let sig = sign_payload(&secret, &body);
-            let mut res = deliver_once(&url, &sig, event, &body).await;
-            for &delay_secs in &WEBHOOK_RETRY_DELAYS_SECS {
-                match &res {
-                    Ok(()) => break,
-                    Err(e) if e.starts_with("SSRF blocked") => break,
-                    Err(_) => {
-                        tokio::time::sleep(Duration::from_secs(delay_secs)).await;
-                        res = deliver_once(&url, &sig, event, &body).await;
+            let db_hook = db.clone();
+            // Deliver each webhook concurrently (bounded by the global semaphore) so one slow
+            // endpoint never head-of-line blocks healthy webhooks on the same vault.
+            tokio::spawn(async move {
+                let mut res = deliver_once(&url, &sig, event, &body).await;
+                for &delay_secs in &WEBHOOK_RETRY_DELAYS_SECS {
+                    match &res {
+                        Ok(()) => break,
+                        Err(e) if e.starts_with("SSRF blocked") => break,
+                        Err(_) => {
+                            tokio::time::sleep(Duration::from_secs(delay_secs)).await;
+                            res = deliver_once(&url, &sig, event, &body).await;
+                        }
                     }
                 }
-            }
-            let now = now_ms();
-            let _ = db
-                .run(move |conn| {
-                    match res {
-                        Ok(()) => {
-                            conn.execute(
-                                "UPDATE vault_webhooks SET failure_count = 0, last_error = NULL, last_delivered_at = ?1 WHERE id = ?2",
-                                params![now, &id],
-                            )?;
+                let now = now_ms();
+                let _ = db_hook
+                    .run(move |conn| {
+                        match res {
+                            Ok(()) => {
+                                conn.execute(
+                                    "UPDATE vault_webhooks SET failure_count = 0, last_error = NULL, last_delivered_at = ?1 WHERE id = ?2",
+                                    params![now, &id],
+                                )?;
+                            }
+                            Err(err) => {
+                                conn.execute(
+                                    "UPDATE vault_webhooks SET failure_count = failure_count + 1, last_error = ?1 WHERE id = ?2",
+                                    params![err.chars().take(500).collect::<String>(), &id],
+                                )?;
+                            }
                         }
-                        Err(err) => {
-                            conn.execute(
-                                "UPDATE vault_webhooks SET failure_count = failure_count + 1, last_error = ?1 WHERE id = ?2",
-                                params![err.chars().take(500).collect::<String>(), &id],
-                            )?;
-                        }
-                    }
-                    Ok(())
-                })
-                .await;
+                        Ok(())
+                    })
+                    .await;
+            });
         }
     });
 }
@@ -243,19 +254,19 @@ async fn deliver_once(url: &str, sig: &str, event: &str, body: &[u8]) -> Result<
     let (host, port, pinned_ip) = tokio::task::spawn_blocking(move || verify_resolved_ips(&url_owned))
         .await
         .map_err(|e| format!("dns task failed: {e}"))??;
-    let ip_str = match pinned_ip {
-        IpAddr::V4(v4) => v4.to_string(),
-        IpAddr::V6(v6) => format!("[{v6}]"),
-    };
-    let resolve_arg = format!("{host}:{port}:{ip_str}");
 
     let mut cmd = tokio::process::Command::new("curl");
+    cmd.args(["-fsS", "--max-redirs", "0"]);
+    // Pin resolved IP for domain names to defeat DNS rebinding; literal IPs need no `--resolve`
+    // (and omitting it avoids curl's `--resolve` parser choking on unbracketed IPv6 host literals).
+    if host.parse::<IpAddr>().is_err() {
+        let ip_str = match pinned_ip {
+            IpAddr::V4(v4) => v4.to_string(),
+            IpAddr::V6(v6) => format!("[{v6}]"),
+        };
+        cmd.args(["--resolve", &format!("{host}:{port}:{ip_str}")]);
+    }
     cmd.args([
-        "-fsS",
-        "--max-redirs",
-        "0",
-        "--resolve",
-        &resolve_arg,
         "-m",
         "10",
         "-X",

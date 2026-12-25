@@ -39,7 +39,9 @@ fn require_admin(state: &AppState, headers: &HeaderMap, ip: &str) -> AppResult<(
             return Err(AppError::forbidden("admin API access denied from this IP"));
         }
     }
-    if let Err(block) = state.login_guard.check("admin_api", ip) {
+    // Key per client IP so external scanners cannot trigger a global lockout against the real admin.
+    let guard_key = format!("admin_ip:{ip}");
+    if let Err(block) = state.login_guard.check(&guard_key, ip) {
         return Err(AppError::rate_limited(
             "too many failed admin authentication attempts; try again later",
             block.as_secs().max(1),
@@ -52,10 +54,10 @@ fn require_admin(state: &AppState, headers: &HeaderMap, ip: &str) -> AppResult<(
         .map(str::trim)
         .unwrap_or("");
     if !ct_eq(provided.as_bytes(), expected.as_bytes()) {
-        state.login_guard.record_failure("admin_api", ip);
+        state.login_guard.record_failure(&guard_key, ip);
         return Err(AppError::unauthorized("invalid admin token"));
     }
-    state.login_guard.record_success("admin_api", ip);
+    state.login_guard.record_success(&guard_key, ip);
     Ok(())
 }
 
@@ -441,6 +443,12 @@ pub async fn admin_prune_expired(
             let pruned_tokens = tx.execute(
                 "DELETE FROM api_tokens WHERE (revoked_at IS NOT NULL AND revoked_at < ?1) OR (expires_at IS NOT NULL AND expires_at < ?2)",
                 params![cutoff_ms, now_s],
+            )?;
+            let audit_cutoff = now_ms() - 180 * 24 * 3600 * 1000;
+            tx.execute(
+                "DELETE FROM admin_audit_log WHERE created_at < ?1
+                 OR id NOT IN (SELECT id FROM admin_audit_log ORDER BY id DESC LIMIT 10000)",
+                [audit_cutoff],
             )?;
             let detail = format!("devices={pruned_devices}, invites={pruned_invites}, tokens={pruned_tokens}");
             record_admin_audit(&tx, "prune_expired", None, &ip, Some(&detail));

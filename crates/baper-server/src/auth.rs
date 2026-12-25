@@ -22,11 +22,32 @@ const LAST_SEEN_CACHE_CAP: usize = 8_192;
 struct LastSeenBatch {
     last_queued: HashMap<String, i64>,
     dirty: HashMap<String, i64>,
+    pat_last_queued: HashMap<String, i64>,
+    pat_dirty: HashMap<String, i64>,
 }
 
 fn last_seen_batch() -> &'static Mutex<LastSeenBatch> {
     static BATCH: OnceLock<Mutex<LastSeenBatch>> = OnceLock::new();
     BATCH.get_or_init(|| Mutex::new(LastSeenBatch::default()))
+}
+
+fn queue_pat_last_used(token_id: &str, now_ms: i64) {
+    let mut guard = last_seen_batch().lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(&prev) = guard.pat_last_queued.get(token_id) {
+        if now_ms - prev < LAST_SEEN_TOUCH_INTERVAL_MS {
+            return;
+        }
+    }
+    if guard.pat_last_queued.len() >= LAST_SEEN_CACHE_CAP {
+        guard.pat_last_queued.retain(|_, &mut ts| now_ms - ts < LAST_SEEN_TOUCH_INTERVAL_MS);
+        if guard.pat_last_queued.len() >= LAST_SEEN_CACHE_CAP {
+            guard.pat_last_queued.clear();
+        }
+    }
+    guard.pat_last_queued.insert(token_id.to_string(), now_ms);
+    if guard.pat_dirty.len() < LAST_SEEN_CACHE_CAP {
+        guard.pat_dirty.insert(token_id.to_string(), now_ms);
+    }
 }
 
 fn queue_last_seen_touch(device_id: &str, now_ms: i64) {
@@ -52,23 +73,32 @@ fn queue_last_seen_touch(device_id: &str, now_ms: i64) {
 /// If the write fails transiently (e.g. `SQLITE_BUSY`), the batch is re-queued so timestamps
 /// are retried on the next tick instead of dropped.
 pub async fn flush_last_seen(db: &Db) -> AppResult<usize> {
-    let updates: Vec<(String, i64)> = {
+    let (updates, pat_updates): (Vec<(String, i64)>, Vec<(String, i64)>) = {
         let mut guard = last_seen_batch().lock().unwrap_or_else(|p| p.into_inner());
-        guard.dirty.drain().collect()
+        (guard.dirty.drain().collect(), guard.pat_dirty.drain().collect())
     };
-    if updates.is_empty() {
+    if updates.is_empty() && pat_updates.is_empty() {
         return Ok(0);
     }
-    let count = updates.len();
+    let count = updates.len() + pat_updates.len();
     let batch = updates.clone();
+    let pat_batch = pat_updates.clone();
     let res = db
         .run(move |conn| {
             let tx = conn.transaction()?;
-            {
+            if !batch.is_empty() {
                 let mut stmt =
                     tx.prepare_cached("UPDATE devices SET last_seen_at = ?1 WHERE id = ?2 AND last_seen_at < ?1")?;
                 for (device_id, ts) in batch {
                     stmt.execute(params![ts, device_id])?;
+                }
+            }
+            if !pat_batch.is_empty() {
+                let mut stmt = tx.prepare_cached(
+                    "UPDATE api_tokens SET last_used_at = ?1 WHERE id = ?2 AND (last_used_at IS NULL OR last_used_at < ?1)",
+                )?;
+                for (token_id, ts) in pat_batch {
+                    stmt.execute(params![ts, token_id])?;
                 }
             }
             tx.commit()?;
@@ -83,8 +113,33 @@ pub async fn flush_last_seen(db: &Db) -> AppResult<usize> {
             }
             guard.dirty.entry(device_id).and_modify(|cur| *cur = (*cur).max(ts)).or_insert(ts);
         }
+        for (token_id, ts) in pat_updates {
+            if guard.pat_dirty.len() >= LAST_SEEN_CACHE_CAP && !guard.pat_dirty.contains_key(&token_id) {
+                break;
+            }
+            guard.pat_dirty.entry(token_id).and_modify(|cur| *cur = (*cur).max(ts)).or_insert(ts);
+        }
     }
     res
+}
+
+/// Boundary-safe vault path prefix matching: `prefix = "inbox"` matches `"inbox"` and
+/// `"inbox/a.md"`, NOT sibling folder `"inbox-private/secret.md"`.
+pub fn path_matches_prefix(path: &str, prefix: &str) -> bool {
+    let pref = prefix.trim().trim_matches('/');
+    if pref.is_empty() {
+        return true;
+    }
+    let p = path.trim().trim_start_matches('/');
+    p == pref || p.starts_with(&format!("{pref}/"))
+}
+
+/// Escape SQLite `LIKE` wildcards (`\`, `%`, `_`) and produce `(exact, like_prefix)` for
+/// boundary-safe `(path = ?1 OR path LIKE ?2 ESCAPE '\')` queries.
+pub fn sql_prefix_bounds(prefix: &str) -> (String, String) {
+    let pref = prefix.trim().trim_matches('/').to_string();
+    let escaped = pref.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+    (pref, format!("{escaped}/%"))
 }
 
 /// Scope restriction for a Personal Access Token (`bpt_...`). Regular device sessions
@@ -109,6 +164,15 @@ pub struct AuthContext {
 }
 
 impl AuthContext {
+    /// Returns the normalized path-prefix restriction if this request uses a path-scoped PAT.
+    pub fn path_prefix_restriction(&self) -> Option<&str> {
+        self.token_scope
+            .as_ref()
+            .and_then(|s| s.path_prefix.as_deref())
+            .map(|p| p.trim().trim_matches('/'))
+            .filter(|p| !p.is_empty())
+    }
+
     /// Enforce that a scoped PAT (`bpt_...`) permits access to `vault_id` at `min_role`
     /// (and optional `path`). Regular device tokens always pass.
     pub fn check_scope(&self, vault_id: &str, min_role: baper_sync_proto::VaultRole, path: Option<&str>) -> AppResult<()> {
@@ -132,7 +196,7 @@ impl AuthContext {
             return Err(AppError::forbidden(format!("API token requires '{}' role", min_role.as_str())));
         }
         if let (Some(ref pref), Some(p)) = (&scope.path_prefix, path) {
-            if !p.starts_with(pref.as_str()) {
+            if !path_matches_prefix(p, pref) {
                 return Err(AppError::forbidden(format!("API token is restricted to paths under '{pref}'")));
             }
         }
@@ -153,7 +217,7 @@ impl AuthContext {
             return Err(AppError::forbidden("API token does not allow inbox capture"));
         }
         if let Some(ref pref) = scope.path_prefix {
-            if !path.starts_with(pref.as_str()) {
+            if !path_matches_prefix(path, pref) {
                 return Err(AppError::forbidden(format!("API token is restricted to paths under '{pref}'")));
             }
         }
@@ -337,20 +401,20 @@ pub async fn authenticate_access_token(db: &Db, token: &str) -> AppResult<AuthCo
     // Scoped Personal Access Token (`bpt_...`)
     if token.starts_with("bpt_") {
         let th = token_hash.clone();
-        let ctx = db
+        let (ctx, db_last_used) = db
             .run_read(move |conn| {
-                let row: Option<(String, String, String, String, Option<String>, String, Option<String>, Option<i64>, Option<i64>, Option<i64>)> = conn
+                let row: Option<(String, String, String, String, Option<String>, String, Option<String>, Option<i64>, Option<i64>, Option<i64>, Option<i64>)> = conn
                     .query_row(
                         "SELECT t.id, t.user_id, u.email, t.name, t.vault_id, t.role, t.path_prefix,
-                                t.expires_at, t.revoked_at, u.suspended_at
+                                t.expires_at, t.revoked_at, u.suspended_at, t.last_used_at
                          FROM api_tokens t
                          JOIN users u ON u.id = t.user_id
                          WHERE t.token_hash = ?1",
                         [&th],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?)),
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?)),
                     )
                     .optional()?;
-                let Some((id, user_id, email, name, vault_id, role, path_prefix, expires_at, revoked_at, suspended_at)) = row else {
+                let Some((id, user_id, email, name, vault_id, role, path_prefix, expires_at, revoked_at, suspended_at, last_used_at)) = row else {
                     return Err(AppError::unauthorized("invalid API token"));
                 };
                 if suspended_at.is_some() {
@@ -362,26 +426,22 @@ pub async fn authenticate_access_token(db: &Db, token: &str) -> AppResult<AuthCo
                 if expires_at.is_some_and(|e| e <= now_s) {
                     return Err(AppError::unauthorized("API token expired"));
                 }
-                Ok(AuthContext {
-                    user_id,
-                    email,
-                    device_id: format!("pat:{id}"),
-                    device_name: format!("Token: {name}"),
-                    token_scope: Some(TokenScope { token_id: id, vault_id, role, path_prefix }),
-                })
+                Ok((
+                    AuthContext {
+                        user_id,
+                        email,
+                        device_id: format!("pat:{id}"),
+                        device_name: format!("Token: {name}"),
+                        token_scope: Some(TokenScope { token_id: id, vault_id, role, path_prefix }),
+                    },
+                    last_used_at,
+                ))
             })
             .await?;
         if let Some(ref scope) = ctx.token_scope {
-            let tid = scope.token_id.clone();
-            let db_bg = db.clone();
-            tokio::spawn(async move {
-                let _ = db_bg
-                    .run(move |c| {
-                        c.execute("UPDATE api_tokens SET last_used_at = ?1 WHERE id = ?2", params![now_m, tid])?;
-                        Ok(())
-                    })
-                    .await;
-            });
+            if db_last_used.is_none_or(|prev| now_m - prev >= LAST_SEEN_TOUCH_INTERVAL_MS) {
+                queue_pat_last_used(&scope.token_id, now_m);
+            }
         }
         return Ok(ctx);
     }
