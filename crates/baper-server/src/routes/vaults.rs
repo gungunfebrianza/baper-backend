@@ -17,15 +17,17 @@ pub struct ListVaultsQuery {
     pub include_archived: bool,
 }
 
-fn load_vault_info(conn: &Connection, vault_id: &str, role: VaultRole) -> AppResult<Option<VaultInfo>> {
+fn load_vault_info(conn: &Connection, vault_id: &str, user_id: &str, role: VaultRole) -> AppResult<Option<VaultInfo>> {
     conn.query_row(
-        "SELECT v.id, v.name, v.e2ee, v.e2ee_salt, v.e2ee_check, v.e2ee_wrapped_key, v.e2ee_key_version,
+        "SELECT v.id, v.name, v.e2ee, v.e2ee_salt, v.e2ee_check,
+                COALESCE(m.e2ee_wrapped_key, v.e2ee_wrapped_key), v.e2ee_key_version,
                 v.state_hash, v.archived, v.latest_seq,
                 v.quota_bytes, v.created_at, v.updated_at,
                 v.live_files, v.live_bytes
          FROM vaults v
+         LEFT JOIN vault_members m ON m.vault_id = v.id AND m.user_id = ?2
          WHERE v.id = ?1",
-        [vault_id],
+        params![vault_id, user_id],
         |r| {
             let e2ee = r.get::<_, i64>(2)? != 0;
             let wrapped: Option<String> = r.get(5)?;
@@ -176,7 +178,7 @@ pub async fn create_vault(
                 "INSERT OR IGNORE INTO vault_members (vault_id, user_id, role, added_at) VALUES (?1, ?2, 'owner', ?3)",
                 params![&id, &auth.user_id, now],
             )?;
-            let info = load_vault_info(&tx, &id, VaultRole::Owner)?
+            let info = load_vault_info(&tx, &id, &auth.user_id, VaultRole::Owner)?
                 .ok_or_else(|| AppError::internal("created vault missing"))?;
             if let Some(check) = &idem {
                 idempotency::save_in_tx(&tx, &auth.user_id, "create_vault", check, StatusCode::CREATED, &info, now)?;
@@ -203,7 +205,7 @@ pub async fn get_vault(
         .db
         .run_read(move |conn| {
             let role = verify_vault_role(conn, &vault_id, &auth.user_id, VaultRole::Viewer)?;
-            load_vault_info(conn, &vault_id, role)?
+            load_vault_info(conn, &vault_id, &auth.user_id, role)?
                 .ok_or_else(|| AppError::not_found(format!("vault {vault_id} not found")))
         })
         .await?;
@@ -221,30 +223,31 @@ pub async fn update_vault(
     let info = state
         .db
         .run(move |conn| {
-            verify_vault_owner(conn, &vault_id, &auth.user_id)?;
+            let tx = conn.transaction()?;
+            verify_vault_owner(&tx, &vault_id, &auth.user_id)?;
             if let Some(ref name) = req.name {
                 let trimmed = name.trim();
                 if trimmed.is_empty() || trimmed.len() > 200 {
                     return Err(AppError::bad_request("vault name must be 1..=200 characters"));
                 }
-                conn.execute(
+                tx.execute(
                     "UPDATE vaults SET name = ?1, updated_at = ?2 WHERE id = ?3",
-                    params![trimmed, now, vault_id],
+                    params![trimmed, now, &vault_id],
                 )?;
             }
             if let Some(archived) = req.archived {
-                conn.execute(
+                tx.execute(
                     "UPDATE vaults SET archived = ?1, updated_at = ?2 WHERE id = ?3",
-                    params![if archived { 1i64 } else { 0i64 }, now, vault_id],
+                    params![if archived { 1i64 } else { 0i64 }, now, &vault_id],
                 )?;
             }
             if req.e2ee_wrapped_key.is_some() || req.e2ee_salt.is_some() || req.e2ee_check.is_some() {
                 let is_e2ee: bool =
-                    conn.query_row("SELECT e2ee != 0 FROM vaults WHERE id = ?1", [&vault_id], |r| r.get(0))?;
+                    tx.query_row("SELECT e2ee != 0 FROM vaults WHERE id = ?1", [&vault_id], |r| r.get(0))?;
                 if !is_e2ee {
                     return Err(AppError::bad_request("cannot rotate E2EE keys on a non-E2EE vault"));
                 }
-                conn.execute(
+                tx.execute(
                     "UPDATE vaults SET
                         e2ee_salt = COALESCE(?1, e2ee_salt),
                         e2ee_check = COALESCE(?2, e2ee_check),
@@ -252,11 +255,13 @@ pub async fn update_vault(
                         e2ee_key_version = e2ee_key_version + 1,
                         updated_at = ?4
                      WHERE id = ?5",
-                    params![req.e2ee_salt, req.e2ee_check, req.e2ee_wrapped_key, now, vault_id],
+                    params![req.e2ee_salt, req.e2ee_check, req.e2ee_wrapped_key, now, &vault_id],
                 )?;
             }
-            load_vault_info(conn, &vault_id, VaultRole::Owner)?
-                .ok_or_else(|| AppError::not_found(format!("vault {vault_id} not found")))
+            let info = load_vault_info(&tx, &vault_id, &auth.user_id, VaultRole::Owner)?
+                .ok_or_else(|| AppError::not_found(format!("vault {vault_id} not found")))?;
+            tx.commit()?;
+            Ok(info)
         })
         .await?;
     Ok(Json(info))

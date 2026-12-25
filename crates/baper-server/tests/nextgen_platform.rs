@@ -1997,3 +1997,164 @@ async fn hardening_round3_pat_endpoints_changes_pagination_inbox_hardening_inlin
     .await;
     assert_eq!(st, StatusCode::UNAUTHORIZED);
 }
+
+#[tokio::test]
+async fn hardening_round4_member_e2ee_key_atomic_vault_update_purge_state_hash_bvir_status_and_export_abort() {
+    let ctx = setup_with(|c| {
+        c.virtual_compose = true;
+    });
+
+    // --- Fix #1a: Collaborator gets their own per-member `e2ee_wrapped_key` on GET /v1/vaults/{id} ---
+    let collab_uid = create_user_sync(&ctx.state.db, "collab@baper.app", "correct horse battery", None).unwrap();
+    let collab_dev = issue_device_sync(&ctx.state.db, &collab_uid, "Collab-PC", "linux", 3600, 7200).unwrap();
+    let (st, ev_val) = send_json(
+        &ctx.app,
+        Method::POST,
+        "/v1/vaults",
+        Some(&ctx.token),
+        Some(json!({
+            "name": "SharedZK",
+            "e2ee": true,
+            "e2ee_salt": VaultKey::generate_salt_b64(),
+            "e2ee_wrapped_key": "OWNER_WRAPPED_KEY"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{ev_val}");
+    let ev_id = ev_val["id"].as_str().unwrap().to_string();
+    let (st, _) = send_json(
+        &ctx.app,
+        Method::POST,
+        &format!("/v1/vaults/{ev_id}/members"),
+        Some(&ctx.token),
+        Some(json!({"email": "collab@baper.app", "role": "editor", "e2ee_wrapped_key": "COLLAB_WRAPPED_KEY"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let (st, got_v) = send_json(&ctx.app, Method::GET, &format!("/v1/vaults/{ev_id}"), Some(&collab_dev.access_token), None).await;
+    assert_eq!(st, StatusCode::OK, "{got_v}");
+    assert_eq!(got_v["e2ee_wrapped_key"], "COLLAB_WRAPPED_KEY");
+
+    // --- Fix #1b: PATCH /v1/vaults/{id} rolls back `name`/`archived` when `e2ee_*` fails on plain vault ---
+    let pv = create_vault(&ctx, "PlainOriginal", false).await;
+    let (st, _) = send_json(
+        &ctx.app,
+        Method::PATCH,
+        &format!("/v1/vaults/{}", pv.id),
+        Some(&ctx.token),
+        Some(json!({"name": "ShouldRollBack", "archived": true, "e2ee_wrapped_key": "NOPE"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let (st, pv_after) = send_json(&ctx.app, Method::GET, &format!("/v1/vaults/{}", pv.id), Some(&ctx.token), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(pv_after["name"], "PlainOriginal");
+    assert_eq!(pv_after["archived"], false);
+
+    // --- Fix #2: `ops::purge_excluded` keeps `vaults.state_hash` exact ---
+    let keep_b = b"keep me";
+    let junk_b = b"git junk";
+    let h_keep = put_blob(&ctx, &pv.id, keep_b).await;
+    let h_junk = put_blob(&ctx, &pv.id, junk_b).await;
+    let (st, _) = send_json(
+        &ctx.app,
+        Method::POST,
+        &format!("/v1/vaults/{}/commit", pv.id),
+        Some(&ctx.token),
+        Some(json!({"ops": [{"op":"put","path":"notes/keep.md","base_rev":0,"hash":h_keep,"size":keep_b.len(),"mtime_ms":1}]})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    // Insert a legacy excluded file directly into DB (as if synced by an older client) and update state_hash.
+    ctx.state
+        .db
+        .with_conn(|c| {
+            c.execute(
+                "INSERT INTO files (vault_id, path, path_lower, rev, hash, size, mtime_ms, deleted, updated_at)
+                 VALUES (?1, '.git/HEAD', '.git/head', 1, ?2, ?3, 2, 0, 2)",
+                rusqlite::params![&pv.id, &h_junk, junk_b.len() as i64],
+            )?;
+            let sh = baper_server::state_hash::recompute_vault_state_hash(c, &pv.id)?;
+            c.execute("UPDATE vaults SET state_hash = ?1 WHERE id = ?2", rusqlite::params![sh, &pv.id])?;
+            Ok(())
+        })
+        .unwrap();
+    let pr = baper_server::ops::purge_excluded(&ctx.state.db, Some(&pv.id), false).unwrap();
+    assert_eq!(pr.tombstoned, 1);
+    let (stored_sh, recomputed_sh): (String, String) = ctx
+        .state
+        .db
+        .with_read_conn(|c| {
+            let s: String = c.query_row("SELECT state_hash FROM vaults WHERE id = ?1", [&pv.id], |r| r.get(0))?;
+            let r = baper_server::state_hash::recompute_vault_state_hash(c, &pv.id)?;
+            Ok((s, r))
+        })
+        .unwrap();
+    assert_eq!(stored_sh, recomputed_sh, "purge_excluded must update vaults.state_hash");
+
+    // --- Fix #4: `ops::run_status` does NOT miscount cross-vault BVIR chunks as orphans ---
+    let va = create_vault(&ctx, "BvirOrigin", false).await;
+    let vb = create_vault(&ctx, "BvirConsumer", false).await;
+    let c1 = b"chunk-status-1-".repeat(100);
+    let c2 = b"chunk-status-2-".repeat(100);
+    let whole = [&c1[..], &c2].concat();
+    let hc1 = put_blob(&ctx, &va.id, &c1).await;
+    let hc2 = put_blob(&ctx, &va.id, &c2).await;
+    let hw = sha256_hex(&whole);
+    let (st, _) = send_json(
+        &ctx.app,
+        Method::POST,
+        &format!("/v1/vaults/{}/blobs/compose", va.id),
+        Some(&ctx.token),
+        Some(json!({"hash": hw, "size": whole.len(), "chunks": [{"hash": hc1, "size": c1.len()}, {"hash": hc2, "size": c2.len()}]})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let _ = put_blob(&ctx, &vb.id, &whole).await;
+    let (st, _) = send_json(
+        &ctx.app,
+        Method::POST,
+        &format!("/v1/vaults/{}/commit", vb.id),
+        Some(&ctx.token),
+        Some(json!({"ops": [{"op":"put","path":"file.bin","base_rev":0,"hash":hw,"size":whole.len(),"mtime_ms":1}]})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    // Delete originating vault so only `virtual_blob_chunks` protects hc1 & hc2.
+    let (st, _) = send_json(&ctx.app, Method::DELETE, &format!("/v1/vaults/{}", va.id), Some(&ctx.token), None).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    // Prune unrelated tombstoned blob `h_junk` first via GC so only live files + BVIR chunks exist.
+    let _ = baper_server::gc::run_gc(&ctx.state.db, &ctx.state.blobs, 0, false).unwrap();
+    let status = baper_server::ops::run_status(&ctx.state.db, &ctx.state.blobs, None).unwrap();
+    assert_eq!(status.orphan_blobs, 0, "BVIR chunks referenced by live vault must NOT be counted as orphans: {status:?}");
+
+    // --- Fix #3: Streaming export aborts with stream error when a blob is missing instead of silently omitting ---
+    ctx.state.blobs.delete(&h_keep).unwrap();
+    let resp_zip = ctx
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/v1/vaults/{}/export?format=zip", pv.id))
+                .header(AUTHORIZATION, format!("Bearer {}", ctx.token))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(resp_zip.into_body().collect().await.is_err(), "ZIP export must fail stream when a referenced blob is missing");
+
+    let resp_tar = ctx
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/v1/vaults/{}/export?format=tar.zst", pv.id))
+                .header(AUTHORIZATION, format!("Bearer {}", ctx.token))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(resp_tar.into_body().collect().await.is_err(), "tar.zst export must fail stream when a referenced blob is missing");
+}

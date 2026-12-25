@@ -234,9 +234,7 @@ async fn stream_zip(
                 return Ok(());
             }
         } else {
-            let Ok(stream) = state.blobs.open_decompressed_stream(&hash).await else {
-                continue;
-            };
+            let stream = state.blobs.open_decompressed_stream(&hash).await?;
             tokio::pin!(stream);
             offset += hdr.len() as u64;
             if tx.send(Ok(bytes::Bytes::from(hdr))).await.is_err() {
@@ -466,7 +464,7 @@ fn stream_tar_zst_blocking(
             raw.len() as u64
         } else {
             if !state.blobs.exists(&hash) {
-                continue;
+                return Err(AppError::not_found(format!("export missing blob {hash} for {path}")));
             }
             declared_size.max(0) as u64
         };
@@ -498,7 +496,7 @@ fn stream_tar_zst_blocking(
             written = raw.len() as u64;
         } else {
             let blob_path = state.blobs.blob_path(&hash)?;
-            let mut reader = open_for_export(&blob_path)?;
+            let mut reader = open_for_export(&state, &blob_path)?;
             loop {
                 let n = reader.read(&mut buf)?;
                 if n == 0 {
@@ -530,7 +528,7 @@ fn stream_tar_zst_blocking(
     Ok(())
 }
 
-fn open_for_export(path: &std::path::Path) -> std::io::Result<Box<dyn std::io::Read>> {
+fn open_for_export(state: &AppState, path: &std::path::Path) -> std::io::Result<Box<dyn std::io::Read>> {
     use std::io::{Read, Seek, SeekFrom};
     let mut f = std::fs::File::open(path)?;
     let mut magic = [0u8; 4];
@@ -543,15 +541,14 @@ fn open_for_export(path: &std::path::Path) -> std::io::Result<Box<dyn std::io::R
         f.read_to_end(&mut raw)?;
         let chunks: Vec<baper_sync_proto::ChunkRef> =
             serde_json::from_slice(&raw).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        let root = path.parent().and_then(std::path::Path::parent).unwrap_or(path).to_path_buf();
-        return Ok(Box::new(ChunkConcatReader { root, chunks, idx: 0, cur: None }));
+        return Ok(Box::new(ChunkConcatReader { state: state.clone(), chunks, idx: 0, cur: None }));
     }
     f.seek(SeekFrom::Start(0))?;
     Ok(Box::new(zstd::stream::read::Decoder::new(f)?))
 }
 
 struct ChunkConcatReader {
-    root: std::path::PathBuf,
+    state: AppState,
     chunks: Vec<baper_sync_proto::ChunkRef>,
     idx: usize,
     cur: Option<Box<dyn std::io::Read>>,
@@ -562,8 +559,15 @@ impl std::io::Read for ChunkConcatReader {
         loop {
             if self.cur.is_none() {
                 let Some(c) = self.chunks.get(self.idx) else { return Ok(0) };
-                let p = self.root.join(&c.hash[..2]).join(format!("{}.zst", c.hash));
-                self.cur = Some(open_for_export(&p)?);
+                let p = self.state.blobs.root().join(&c.hash[..2]).join(format!("{}.zst", c.hash));
+                if !p.is_file() {
+                    if let Some(ref s3) = self.state.s3 {
+                        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                            let _ = handle.block_on(s3.hydrate_to_store(&c.hash, &self.state.blobs));
+                        }
+                    }
+                }
+                self.cur = Some(open_for_export(&self.state, &p)?);
             }
             let n = self.cur.as_mut().unwrap().read(buf)?;
             if n == 0 {

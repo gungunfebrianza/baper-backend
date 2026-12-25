@@ -409,12 +409,14 @@ pub fn purge_excluded(db: &Db, vault: Option<&str>, dry_run: bool) -> AppResult<
     let mut report = PurgeReport { dry_run, ..Default::default() };
     db.with_conn(|conn| {
         let tx = conn.transaction()?;
-        let vaults: Vec<(String, String, bool, i64)> = {
+        let vaults: Vec<(String, String, bool, i64, String)> = {
             let mut s = tx.prepare(
-                "SELECT id, name, e2ee, latest_seq FROM vaults WHERE (?1 IS NULL OR id = ?1) ORDER BY created_at",
+                "SELECT id, name, e2ee, latest_seq, state_hash FROM vaults WHERE (?1 IS NULL OR id = ?1) ORDER BY created_at",
             )?;
             let rows = s
-                .query_map([vault], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0, r.get(3)?)))?
+                .query_map([vault], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0, r.get(3)?, r.get(4)?))
+                })?
                 .collect::<Result<Vec<_>, _>>()?;
             rows
         };
@@ -422,7 +424,7 @@ pub fn purge_excluded(db: &Db, vault: Option<&str>, dry_run: bool) -> AppResult<
             return Err(AppError::not_found(format!("vault {id} not found")));
         }
         let now = now_ms();
-        for (id, name, e2ee, mut seq) in vaults {
+        for (id, name, e2ee, mut seq, cur_state_hex) in vaults {
             report.vaults_scanned += 1;
             if e2ee {
                 report.e2ee_skipped += 1;
@@ -439,9 +441,11 @@ pub fn purge_excluded(db: &Db, vault: Option<&str>, dry_run: bool) -> AppResult<
                 continue;
             }
             if !dry_run {
+                let mut state_root = crate::state_hash::decode_root(&cur_state_hex);
                 for (path, rev, hash) in &hits {
                     seq += 1;
                     let next = rev + 1;
+                    crate::state_hash::apply_transition(&mut state_root, path, Some((*rev, hash.as_str())), None);
                     tx.execute(
                         "UPDATE files SET rev = ?3, hash = '', size = 0, mtime_ms = ?4, deleted = 1, deleted_at = ?4,
                                           updated_by = NULL, updated_at = ?4
@@ -459,7 +463,10 @@ pub fn purge_excluded(db: &Db, vault: Option<&str>, dry_run: bool) -> AppResult<
                         params![&id, path, next, hash, now],
                     )?;
                 }
-                tx.execute("UPDATE vaults SET latest_seq = ?1, updated_at = ?2 WHERE id = ?3", params![seq, now, &id])?;
+                tx.execute(
+                    "UPDATE vaults SET latest_seq = ?1, state_hash = ?2, updated_at = ?3 WHERE id = ?4",
+                    params![seq, crate::state_hash::encode_root(&state_root), now, &id],
+                )?;
             }
             report.tombstoned += hits.len();
             report.vaults.push(PurgedVault { id, name, paths: hits.into_iter().map(|(p, _, _)| p).collect() });
@@ -649,7 +656,11 @@ pub fn run_status(db: &Db, blobs: &BlobStore, backup_dir: Option<&Path>) -> AppR
                  WHERE NOT EXISTS (SELECT 1 FROM files f WHERE f.hash = b.hash)
                    AND NOT EXISTS (SELECT 1 FROM revisions r WHERE r.hash = b.hash)
                    AND NOT EXISTS (SELECT 1 FROM vault_snapshots s WHERE s.blob_hash = b.hash)
-                   AND NOT EXISTS (SELECT 1 FROM blob_chunks bc WHERE bc.chunk_hash = b.hash)",
+                   AND NOT EXISTS (SELECT 1 FROM blob_chunks bc WHERE bc.chunk_hash = b.hash)
+                   AND NOT EXISTS (SELECT 1 FROM virtual_blob_chunks vbc WHERE vbc.chunk_hash = b.hash
+                     AND (EXISTS (SELECT 1 FROM files f WHERE f.hash = vbc.hash)
+                       OR EXISTS (SELECT 1 FROM revisions r WHERE r.hash = vbc.hash)
+                       OR EXISTS (SELECT 1 FROM vault_snapshots s WHERE s.blob_hash = vbc.hash)))",
             [],
             |r| r.get(0),
         )?;
