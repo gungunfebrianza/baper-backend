@@ -223,18 +223,16 @@ impl VirtualReader {
     }
 
     fn open_chunk(&mut self) -> std::io::Result<bool> {
-        while self.idx < self.chunks.len() {
+        if self.idx < self.chunks.len() {
             let chunk = &self.chunks[self.idx];
             let chunk_path = self.root.join(&chunk.hash[..2]).join(format!("{}.zst", chunk.hash));
-            let (mut reader, mut intra_skip) = open_blob_reader_at(&chunk_path, self.skip_in_first)?;
+            let (mut reader, intra_skip) = open_blob_reader_at(&chunk_path, self.skip_in_first)?;
             self.skip_in_first = 0;
             if intra_skip > 0 {
                 let skipped = std::io::copy(&mut (&mut reader).take(intra_skip), &mut std::io::sink())?;
                 if skipped < intra_skip {
                     return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "chunk shorter than recipe"));
                 }
-                intra_skip = 0;
-                let _ = intra_skip;
             }
             self.current = Some(reader);
             return Ok(true);
@@ -588,11 +586,8 @@ impl BlobStore {
                 let cpath = root.join(&chunk.hash[..2]).join(format!("{}.zst", chunk.hash));
                 let mut reader = open_blob_reader(&cpath).map_err(|e| {
                     if e.kind() == std::io::ErrorKind::NotFound {
-                        AppError::new(
-                            ErrorCode::MissingChunks,
-                            format!("1 chunk(s) must be uploaded to this vault first"),
-                        )
-                        .with("missing", vec![chunk.hash.clone()])
+                        AppError::new(ErrorCode::MissingChunks, "1 chunk(s) must be uploaded to this vault first")
+                            .with("missing", vec![chunk.hash.clone()])
                     } else {
                         AppError::from(e)
                     }
@@ -629,9 +624,7 @@ impl BlobStore {
             }
             let actual = hex::encode(hasher.finalize());
             if actual != expected_owned {
-                return Err(AppError::bad_request(format!(
-                    "sha256 mismatch: expected {expected_owned}, got {actual}"
-                )));
+                return Err(AppError::bad_request(format!("sha256 mismatch: expected {expected_owned}, got {actual}")));
             }
             if target.is_file() {
                 let meta = std::fs::metadata(&target)?;

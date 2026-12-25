@@ -502,8 +502,12 @@ async fn d1_viewers_cannot_start_uploads() {
         Method::POST,
         &format!("/v1/vaults/{v}/members"),
         Some(
-            serde_json::to_value(AddMemberRequest { email: "viewer@baper.app".into(), role: VaultRole::Viewer, e2ee_wrapped_key: None })
-                .unwrap(),
+            serde_json::to_value(AddMemberRequest {
+                email: "viewer@baper.app".into(),
+                role: VaultRole::Viewer,
+                e2ee_wrapped_key: None,
+            })
+            .unwrap(),
         ),
     )
     .await;

@@ -16,8 +16,8 @@ use axum::http::StatusCode;
 use axum::Json;
 use baper_sync_proto::paths::case_fold_key;
 use baper_sync_proto::{
-    sha256_hex, ApiTokenInfo, CreateApiTokenRequest, CreateApiTokenResponse, InboxCaptureRequest,
-    InboxCaptureResponse, QuotaInfo, VaultRole, WsEvent,
+    sha256_hex, ApiTokenInfo, CreateApiTokenRequest, CreateApiTokenResponse, InboxCaptureRequest, InboxCaptureResponse,
+    QuotaInfo, VaultRole, WsEvent,
 };
 use rusqlite::{params, OptionalExtension};
 
@@ -36,14 +36,9 @@ pub async fn create_token(
     if !matches!(role.as_str(), "viewer" | "editor" | "inbox") {
         return Err(AppError::bad_request("token role must be 'viewer', 'editor', or 'inbox'"));
     }
-    let path_prefix = req
-        .path_prefix
-        .as_deref()
-        .map(|p| p.trim().trim_start_matches('/').to_string())
-        .filter(|p| !p.is_empty());
-    let expires_at = req
-        .expires_in_days
-        .map(|d| now_secs() + d.clamp(1, 3650) * 86_400);
+    let path_prefix =
+        req.path_prefix.as_deref().map(|p| p.trim().trim_start_matches('/').to_string()).filter(|p| !p.is_empty());
+    let expires_at = req.expires_in_days.map(|d| now_secs() + d.clamp(1, 3650) * 86_400);
     let token = generate_token("bpt");
     let token_hash = hash_token(&token);
     let id = uuid::Uuid::new_v4().to_string();
@@ -146,7 +141,11 @@ fn slugify_title(title: &str) -> String {
         }
     }
     let trimmed = s.trim_matches('-').to_string();
-    if trimmed.is_empty() { "capture".into() } else { trimmed }
+    if trimmed.is_empty() {
+        "capture".into()
+    } else {
+        trimmed
+    }
 }
 
 /// `POST /v1/vaults/{id}/inbox` — one-shot quick-capture endpoint for web clippers, iOS
@@ -241,11 +240,10 @@ pub async fn capture_inbox(
             }
             let cur = fetch_file_or_purged(conn, &v_pre, &p_pre)?;
             let old_live_size = cur.as_ref().filter(|c| !c.deleted).map_or(0, |c| c.size);
-            let (owner_id, quota_bytes, vault_live): (String, Option<i64>, i64) = conn.query_row(
-                "SELECT user_id, quota_bytes, live_bytes FROM vaults WHERE id = ?1",
-                [&v_pre],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )?;
+            let (owner_id, quota_bytes, vault_live): (String, Option<i64>, i64) =
+                conn.query_row("SELECT user_id, quota_bytes, live_bytes FROM vaults WHERE id = ?1", [&v_pre], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })?;
             let user_quota_bytes: Option<i64> =
                 conn.query_row("SELECT quota_bytes FROM users WHERE id = ?1", [&owner_id], |r| r.get(0))?;
             let account_live: i64 = conn.query_row(
@@ -417,7 +415,7 @@ pub async fn capture_inbox(
     }
     crate::webhooks::dispatch_vault_webhooks(
         state.db.clone(),
-        state.secret_key,
+        state.secret_keys.clone(),
         v_id_ws,
         "commit",
         resp.seq,

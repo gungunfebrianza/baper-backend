@@ -101,6 +101,32 @@ What survives a rollback:
 
 ## 3. Backups
 
+### Secret key backup and zero-downtime rotation (`BAPER_SECRET_KEY`)
+
+When `BAPER_SECRET_KEY` is set in `/opt/baper/.env`, TOTP secrets and vault webhook signing secrets
+are envelope-encrypted at rest (`enc2:<kid>:<ciphertext>`). **Database backups cannot decrypt those
+columns without `BAPER_SECRET_KEY`**, so store a copy of `/opt/baper/.env`'s `BAPER_SECRET_KEY` in
+an offline password manager or secret vault whenever you provision or rotate it.
+
+To rotate `BAPER_SECRET_KEY` without downtime:
+
+```bash
+# 1. Generate a new 32-byte key on the VPS and move the old one into BAPER_PREVIOUS_SECRET_KEYS:
+#    BAPER_SECRET_KEY=<new-64-hex-key>
+#    BAPER_PREVIOUS_SECRET_KEYS=<old-64-hex-key>
+#    (Back up <new-64-hex-key> off-server before continuing!)
+cd /opt/baper
+docker compose up -d --no-deps --no-build baper-backend
+
+# 2. Preview and re-encrypt all TOTP + webhook rows under the new key:
+docker compose exec baper-backend baper-backend rekey-secrets --dry-run
+docker compose exec baper-backend baper-backend rekey-secrets
+
+# 3. Once rekey reports 0 remaining rows (or already_current only), remove BAPER_PREVIOUS_SECRET_KEYS
+#    from /opt/baper/.env and recreate the container:
+docker compose up -d --no-deps --no-build baper-backend
+```
+
 ### What a backup is
 
 `baper-backend backup --out /backups` (and the scheduled backup, `BAPER_AUTO_BACKUP_HOURS`):

@@ -249,10 +249,7 @@ enum ClientWsMessage {
         editing: bool,
     },
     /// Piggybacked device sync progress (`seq` synced so far).
-    SyncState {
-        vault_id: String,
-        seq: i64,
-    },
+    SyncState { vault_id: String, seq: i64 },
 }
 
 async fn handle_client_json(
@@ -309,7 +306,10 @@ async fn handle_client_json(
                         raw.as_deref().and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default();
                     map.insert(vid, seq.max(0));
                     let json = serde_json::to_string(&map)?;
-                    conn.execute("UPDATE devices SET synced_seqs_json = ?1 WHERE id = ?2", rusqlite::params![json, &did])?;
+                    conn.execute(
+                        "UPDATE devices SET synced_seqs_json = ?1 WHERE id = ?2",
+                        rusqlite::params![json, &did],
+                    )?;
                     Ok(())
                 })
                 .await;

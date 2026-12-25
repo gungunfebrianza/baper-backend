@@ -104,11 +104,12 @@ async fn login_inner(state: &AppState, email: String, req: LoginRequest) -> AppR
     let db = state.db.clone();
     let password = req.password;
     let totp_code = req.totp.filter(|c| !c.trim().is_empty());
-    let secret_key = state.secret_key;
+    let secret_keys = state.secret_keys.clone();
 
     state
         .run_argon2(move || -> AppResult<(AuthTokensResponse, bool)> {
-            let user: Option<(String, String, String, Option<String>, Option<i64>)> = db.with_read_conn(|conn| {
+            type LoginUserRow = (String, String, String, Option<String>, Option<i64>);
+            let user: Option<LoginUserRow> = db.with_read_conn(|conn| {
                 conn.query_row(
                     "SELECT id, email, password_hash, totp_secret, suspended_at FROM users WHERE email = ?1",
                     [&email],
@@ -131,7 +132,7 @@ async fn login_inner(state: &AppState, email: String, req: LoginRequest) -> AppR
                 let Some(code) = totp_code else {
                     return Err(security::totp_required_error());
                 };
-                let secret = security::decrypt_secret_at_rest(&stored_secret, secret_key.as_ref())?;
+                let secret = secret_keys.decrypt(&stored_secret)?;
                 db.with_conn(|conn| security::verify_second_factor(conn, &user_id, &secret, &code))?;
             }
 
@@ -188,7 +189,8 @@ pub async fn refresh(
         .db
         .run(move |conn| -> AppResult<RefreshOutcome> {
             let tx = conn.transaction()?;
-            let row: Option<(String, String, String, String, i64, Option<i64>, Option<i64>)> = tx
+            type RefreshRow = (String, String, String, String, i64, Option<i64>, Option<i64>);
+            let row: Option<RefreshRow> = tx
                 .query_row(
                     "SELECT d.id, d.user_id, u.email, d.name, d.refresh_expires_at, d.revoked_at, u.suspended_at
                      FROM devices d
@@ -200,7 +202,8 @@ pub async fn refresh(
                 .optional()?;
 
             let Some((device_id, user_id, email, device_name, refresh_exp, revoked_at, suspended_at)) = row else {
-                let prev: Option<(String, String, String, Option<i64>, Option<i64>)> = tx
+                type PrevRefreshRow = (String, String, String, Option<i64>, Option<i64>);
+                let prev: Option<PrevRefreshRow> = tx
                     .query_row(
                         "SELECT id, user_id, name, revoked_at, prev_refresh_grace_until
                          FROM devices WHERE prev_refresh_token_hash = ?1",
@@ -210,10 +213,7 @@ pub async fn refresh(
                     .optional()?;
                 if let Some((dev_id, uid, dname, rev_at, grace_until)) = prev {
                     if rev_at.is_none() && grace_until.is_none_or(|g| now_s > g) {
-                        tx.execute(
-                            "UPDATE devices SET revoked_at = ?1 WHERE id = ?2",
-                            params![now_m, &dev_id],
-                        )?;
+                        tx.execute("UPDATE devices SET revoked_at = ?1 WHERE id = ?2", params![now_m, &dev_id])?;
                         tx.commit()?;
                         return Ok(RefreshOutcome::TheftRevoked {
                             user_id: uid,

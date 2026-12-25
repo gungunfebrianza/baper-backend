@@ -10,8 +10,8 @@ use axum::Json;
 use baper_sync_proto::paths::case_fold_key;
 use baper_sync_proto::{
     BatchRestoreItem, BatchRestoreRequest, BatchRestoreResponse, CommittedFile, ConflictDetail, DiffResponse,
-    FileEntry, HistoryResponse, PurgeTrashRequest, PurgeTrashResponse, QuotaInfo, RestoreRevisionRequest,
-    RevisionInfo, VaultRole, WsEvent,
+    FileEntry, HistoryResponse, PurgeTrashRequest, PurgeTrashResponse, QuotaInfo, RestoreRevisionRequest, RevisionInfo,
+    VaultRole, WsEvent,
 };
 use rusqlite::{params, OptionalExtension};
 use serde::Deserialize;
@@ -63,9 +63,7 @@ pub async fn list_history(
                          ORDER BY rev DESC, id DESC
                          LIMIT ?3",
                     )?;
-                    let rows = stmt
-                        .query_map(params![&vault_id, p, limit], map_rev)?
-                        .collect::<Result<Vec<_>, _>>()?;
+                    let rows = stmt.query_map(params![&vault_id, p, limit], map_rev)?.collect::<Result<Vec<_>, _>>()?;
                     rows
                 } else {
                     // Walk rename chain backwards through `prev_path` (bounded to 32 hops),
@@ -94,10 +92,8 @@ pub async fn list_history(
                         let batch = stmt
                             .query_map(params![&vault_id, &cur_path, max_created, rem], map_rev)?
                             .collect::<Result<Vec<_>, _>>()?;
-                        let next_hop = batch
-                            .iter()
-                            .rev()
-                            .find_map(|r| r.prev_path.as_ref().map(|pp| (pp.clone(), r.created_at)));
+                        let next_hop =
+                            batch.iter().rev().find_map(|r| r.prev_path.as_ref().map(|pp| (pp.clone(), r.created_at)));
                         collected.extend(batch);
                         match next_hop {
                             Some((pp, ts)) => {
@@ -118,9 +114,8 @@ pub async fn list_history(
                      ORDER BY id DESC
                      LIMIT ?4",
                 )?;
-                let rows = stmt
-                    .query_map(params![&vault_id, exact, like, limit], map_rev)?
-                    .collect::<Result<Vec<_>, _>>()?;
+                let rows =
+                    stmt.query_map(params![&vault_id, exact, like, limit], map_rev)?.collect::<Result<Vec<_>, _>>()?;
                 rows
             } else {
                 let mut stmt = conn.prepare_cached(
@@ -130,9 +125,7 @@ pub async fn list_history(
                      ORDER BY id DESC
                      LIMIT ?2",
                 )?;
-                let rows = stmt
-                    .query_map(params![&vault_id, limit], map_rev)?
-                    .collect::<Result<Vec<_>, _>>()?;
+                let rows = stmt.query_map(params![&vault_id, limit], map_rev)?.collect::<Result<Vec<_>, _>>()?;
                 rows
             };
             Ok(HistoryResponse { vault_id, path: path_norm, revisions })
@@ -246,10 +239,8 @@ pub async fn purge_trash(
                 )?;
                 if n > 0 {
                     purged_files += n;
-                    purged_revisions += tx.execute(
-                        "DELETE FROM revisions WHERE vault_id = ?1 AND path = ?2",
-                        params![&vault_id, p],
-                    )?;
+                    purged_revisions +=
+                        tx.execute("DELETE FROM revisions WHERE vault_id = ?1 AND path = ?2", params![&vault_id, p])?;
                 }
             }
             tx.commit()?;
@@ -460,13 +451,14 @@ pub async fn restore_revision(
         .await
         .context("restore_revision: apply restore")?;
 
-    let ev = WsEvent::VaultChanged { vault_id: v_id_ws.clone(), seq: committed.seq, origin_device_id: Some(device_id_ws) };
+    let ev =
+        WsEvent::VaultChanged { vault_id: v_id_ws.clone(), seq: committed.seq, origin_device_id: Some(device_id_ws) };
     for uid in members {
         state.ws.publish(&uid, ev.clone());
     }
     crate::webhooks::dispatch_vault_webhooks(
         state.db.clone(),
-        state.secret_key,
+        state.secret_keys.clone(),
         v_id_ws,
         "restore",
         committed.seq,
@@ -663,7 +655,14 @@ pub async fn batch_restore(
             state.ws.publish(&uid, ev.clone());
         }
         let paths: Vec<String> = resp.restored.iter().map(|c| c.path.clone()).collect();
-        crate::webhooks::dispatch_vault_webhooks(state.db.clone(), state.secret_key, v_id_ws, "restore", resp.latest_seq, paths);
+        crate::webhooks::dispatch_vault_webhooks(
+            state.db.clone(),
+            state.secret_keys.clone(),
+            v_id_ws,
+            "restore",
+            resp.latest_seq,
+            paths,
+        );
     }
 
     Ok(Json(resp))

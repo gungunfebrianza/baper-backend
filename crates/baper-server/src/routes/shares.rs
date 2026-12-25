@@ -175,12 +175,7 @@ struct ShareRecord {
     view_count: i64,
 }
 
-async fn load_and_verify_share(
-    state: &AppState,
-    token: &str,
-    headers: &HeaderMap,
-    ip: &str,
-) -> AppResult<ShareRecord> {
+async fn load_and_verify_share(state: &AppState, token: &str, headers: &HeaderMap, ip: &str) -> AppResult<ShareRecord> {
     let th = hash_token(token.trim());
     let now_s = now_secs();
     let rec = state
@@ -229,11 +224,7 @@ async fn load_and_verify_share(
                 block.as_secs().max(1),
             ));
         }
-        let supplied = headers
-            .get("x-share-password")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_string();
+        let supplied = headers.get("x-share-password").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
         if supplied.is_empty() {
             return Err(AppError::unauthorized("share password required in X-Share-Password header"));
         }

@@ -411,7 +411,10 @@ pub fn run_gc_with_s3(
             for (vid, cur_sh) in vault_ids {
                 if let Ok(recomputed) = crate::state_hash::recompute_vault_state_hash(c, &vid) {
                     if recomputed != cur_sh {
-                        let _ = c.execute("UPDATE vaults SET state_hash = ?1 WHERE id = ?2", rusqlite::params![recomputed, vid]);
+                        let _ = c.execute(
+                            "UPDATE vaults SET state_hash = ?1 WHERE id = ?2",
+                            rusqlite::params![recomputed, vid],
+                        );
                     }
                 }
             }

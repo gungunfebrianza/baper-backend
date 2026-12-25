@@ -311,9 +311,7 @@ pub(crate) fn manifest_at(
             })
         })?
         .filter(|e| {
-            e.as_ref().map_or(true, |f| {
-                (include_deleted || !f.deleted) && prefix.is_none_or(|p| f.path.starts_with(p))
-            })
+            e.as_ref().map_or(true, |f| (include_deleted || !f.deleted) && prefix.is_none_or(|p| f.path.starts_with(p)))
         })
         .collect::<Result<Vec<_>, _>>()?;
 
@@ -487,14 +485,12 @@ fn build_conflict(
     } else {
         None
     };
-    let current_device_name = cur
-        .and_then(|c| c.updated_by.as_deref())
-        .and_then(|did| {
-            conn.query_row("SELECT name FROM devices WHERE id = ?1", [did], |r| r.get::<_, String>(0))
-                .optional()
-                .ok()
-                .flatten()
-        });
+    let current_device_name = cur.and_then(|c| c.updated_by.as_deref()).and_then(|did| {
+        conn.query_row("SELECT name FROM devices WHERE id = ?1", [did], |r| r.get::<_, String>(0))
+            .optional()
+            .ok()
+            .flatten()
+    });
     ConflictDetail {
         path,
         expected_rev,
@@ -541,7 +537,9 @@ fn preflight_ops_readonly(
     let user_quota_bytes: Option<i64> =
         conn.query_row("SELECT quota_bytes FROM users WHERE id = ?1", [&owner_id], |r| r.get(0))?;
     let account_live: i64 =
-        conn.query_row("SELECT COALESCE(SUM(live_bytes), 0) FROM vaults WHERE user_id = ?1", [&owner_id], |r| r.get(0))?;
+        conn.query_row("SELECT COALESCE(SUM(live_bytes), 0) FROM vaults WHERE user_id = ?1", [&owner_id], |r| {
+            r.get(0)
+        })?;
 
     let mut overlay: HashMap<String, CurrentRow> = HashMap::new();
     let mut overlay_lower: HashMap<String, Option<String>> = HashMap::new();
@@ -567,8 +565,9 @@ fn preflight_ops_readonly(
                         missing_blobs.push(hash.clone());
                     }
                 } else {
-                    let actual_size: Option<i64> =
-                        conn.query_row("SELECT raw_size FROM blobs WHERE hash = ?1", [hash], |r| r.get(0)).optional()?;
+                    let actual_size: Option<i64> = conn
+                        .query_row("SELECT raw_size FROM blobs WHERE hash = ?1", [hash], |r| r.get(0))
+                        .optional()?;
                     if let Some(actual) = actual_size {
                         if actual != size {
                             return Err(AppError::bad_request(format!(
@@ -584,7 +583,14 @@ fn preflight_ops_readonly(
                 };
                 let cur_rev = cur.as_ref().map_or(0, |c| c.rev);
                 if !base_rev_matches(cur.as_ref(), base_rev, true) {
-                    conflicts.push(build_conflict(conn, vault_id, path.clone(), base_rev, cur.as_ref(), "revision mismatch".into()));
+                    conflicts.push(build_conflict(
+                        conn,
+                        vault_id,
+                        path.clone(),
+                        base_rev,
+                        cur.as_ref(),
+                        "revision mismatch".into(),
+                    ));
                     continue;
                 }
 
@@ -651,7 +657,14 @@ fn preflight_ops_readonly(
                 };
                 let cur_rev = cur.as_ref().map_or(0, |c| c.rev);
                 if !base_rev_matches(cur.as_ref(), base_rev, false) {
-                    conflicts.push(build_conflict(conn, vault_id, path.clone(), base_rev, cur.as_ref(), "revision mismatch".into()));
+                    conflicts.push(build_conflict(
+                        conn,
+                        vault_id,
+                        path.clone(),
+                        base_rev,
+                        cur.as_ref(),
+                        "revision mismatch".into(),
+                    ));
                     continue;
                 }
                 if let Some(c) = cur.as_ref().filter(|c| !c.deleted) {
@@ -943,9 +956,8 @@ async fn reconstruct_patch_blob(
                     .map_err(|e| AppError::bad_request(format!("base blob is not valid JSON: {e}")))?;
                 let patch_val: serde_json::Value = serde_json::from_slice(&patch_bytes)
                     .map_err(|e| AppError::bad_request(format!("patch_b64 is not valid JSON: {e}")))?;
-                let ops = patch_val
-                    .as_array()
-                    .ok_or_else(|| AppError::bad_request("json_patch must be a JSON array"))?;
+                let ops =
+                    patch_val.as_array().ok_or_else(|| AppError::bad_request("json_patch must be a JSON array"))?;
                 baper_sync_proto::merge::apply_json_patch(&mut doc, ops).map_err(AppError::bad_request)?;
                 Ok(serde_json::to_vec(&doc)?)
             }
@@ -960,7 +972,9 @@ async fn reconstruct_patch_blob(
                     .decompress(&patch_bytes, cap)
                     .map_err(|e| AppError::bad_request(format!("zstd_dict decompression failed: {e}")))
             }
-            other => Err(AppError::bad_request(format!("unsupported patch codec '{other}' (use json_patch or zstd_dict)"))),
+            other => {
+                Err(AppError::bad_request(format!("unsupported patch codec '{other}' (use json_patch or zstd_dict)")))
+            }
         }
     })
     .await??;
@@ -1034,16 +1048,7 @@ pub async fn commit_changes(
                 if size < 0 || size > max_blob {
                     return Err(AppError::payload_too_large(format!("invalid size for {path}")));
                 }
-                flat.push(FlatOp::Put {
-                    path,
-                    base_rev,
-                    hash,
-                    size,
-                    mtime_ms,
-                    meta,
-                    prev_path: None,
-                    op_kind: "put",
-                });
+                flat.push(FlatOp::Put { path, base_rev, hash, size, mtime_ms, meta, prev_path: None, op_kind: "put" });
             }
             CommitOp::Delete { path, base_rev } => {
                 let path = normalize_path_for(&path, e2ee)?;
@@ -1228,7 +1233,7 @@ pub async fn commit_changes(
     let changed_paths: Vec<String> = resp.committed.iter().map(|c| c.path.clone()).collect();
     crate::webhooks::dispatch_vault_webhooks(
         state.db.clone(),
-        state.secret_key,
+        state.secret_keys.clone(),
         resp.vault_id.clone(),
         "commit",
         resp.latest_seq,

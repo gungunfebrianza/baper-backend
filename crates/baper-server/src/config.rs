@@ -93,8 +93,12 @@ pub struct ServerConfig {
     /// Maximum concurrent Argon2 password hash/verify operations so login bursts cannot starve
     /// SQLite/blob blocking threads or spike container RAM (default: 4).
     pub max_argon2_concurrent: usize,
-    /// Optional 32-byte hex/base64 master key used to envelope-encrypt TOTP secrets at rest.
+    /// Optional 32-byte hex/passphrase master key used to envelope-encrypt TOTP and webhook
+    /// secrets at rest (`BAPER_SECRET_KEY`).
     pub secret_key: Option<String>,
+    /// Optional comma-separated list of previous `BAPER_SECRET_KEY` values kept during
+    /// zero-downtime key rotation (`BAPER_PREVIOUS_SECRET_KEYS`).
+    pub previous_secret_keys: String,
     /// Optional bearer token enabling the `/v1/admin/*` HTTP management API.
     pub admin_token: Option<String>,
     /// Optional comma-separated CIDRs/IPs permitted to call `/v1/admin/*` (empty = any IP with valid token).
@@ -159,6 +163,7 @@ impl Default for ServerConfig {
             max_ws_total: 2048,
             max_argon2_concurrent: 4,
             secret_key: None,
+            previous_secret_keys: String::new(),
             admin_token: None,
             admin_allow: String::new(),
             virtual_compose: true,
@@ -308,6 +313,9 @@ impl ServerConfig {
         }
         if let Ok(v) = std::env::var("BAPER_SECRET_KEY") {
             cfg.secret_key = Some(v);
+        }
+        if let Ok(v) = std::env::var("BAPER_PREVIOUS_SECRET_KEYS") {
+            cfg.previous_secret_keys = v;
         }
         if let Ok(v) = std::env::var("BAPER_ADMIN_TOKEN") {
             cfg.admin_token = Some(v);

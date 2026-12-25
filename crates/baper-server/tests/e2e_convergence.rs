@@ -314,7 +314,12 @@ async fn invite_register_password_change_shared_acls_handoff_and_snapshots() {
         &format!("/v1/vaults/{}/members", vault.id),
         Some(&alice.access_token),
         Some(
-            serde_json::to_value(AddMemberRequest { email: "bob@baper.app".into(), role: VaultRole::Viewer, e2ee_wrapped_key: None }).unwrap(),
+            serde_json::to_value(AddMemberRequest {
+                email: "bob@baper.app".into(),
+                role: VaultRole::Viewer,
+                e2ee_wrapped_key: None,
+            })
+            .unwrap(),
         ),
     )
     .await;

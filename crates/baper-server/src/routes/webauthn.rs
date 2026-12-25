@@ -88,7 +88,9 @@ fn validate_public_key(alg: &str, key_b64: &str) -> AppResult<()> {
         "ES256" => {
             use p256::pkcs8::DecodePublicKey;
             p256::ecdsa::VerifyingKey::from_public_key_der(&raw)
-                .or_else(|_| p256::ecdsa::VerifyingKey::from_sec1_bytes(&raw).map_err(|_| p256::pkcs8::spki::Error::KeyMalformed))
+                .or_else(|_| {
+                    p256::ecdsa::VerifyingKey::from_sec1_bytes(&raw).map_err(|_| p256::pkcs8::spki::Error::KeyMalformed)
+                })
                 .map_err(|_| AppError::bad_request("invalid ES256 public key (expected SPKI DER or 65-byte SEC1)"))?;
             Ok(())
         }
@@ -96,8 +98,10 @@ fn validate_public_key(alg: &str, key_b64: &str) -> AppResult<()> {
             use ed25519_dalek::pkcs8::DecodePublicKey;
             ed25519_dalek::VerifyingKey::from_public_key_der(&raw)
                 .or_else(|_| {
-                    let arr: [u8; 32] = raw.as_slice().try_into().map_err(|_| ed25519_dalek::pkcs8::spki::Error::KeyMalformed)?;
-                    ed25519_dalek::VerifyingKey::from_bytes(&arr).map_err(|_| ed25519_dalek::pkcs8::spki::Error::KeyMalformed)
+                    let arr: [u8; 32] =
+                        raw.as_slice().try_into().map_err(|_| ed25519_dalek::pkcs8::spki::Error::KeyMalformed)?;
+                    ed25519_dalek::VerifyingKey::from_bytes(&arr)
+                        .map_err(|_| ed25519_dalek::pkcs8::spki::Error::KeyMalformed)
                 })
                 .map_err(|_| AppError::bad_request("invalid EdDSA public key (expected SPKI DER or 32-byte key)"))?;
             Ok(())
@@ -114,7 +118,10 @@ fn verify_assertion_signature(alg: &str, key_b64: &str, signed_msg: &[u8], sig_b
             use p256::ecdsa::signature::Verifier;
             use p256::pkcs8::DecodePublicKey;
             let vk = p256::ecdsa::VerifyingKey::from_public_key_der(&key_raw)
-                .or_else(|_| p256::ecdsa::VerifyingKey::from_sec1_bytes(&key_raw).map_err(|_| p256::pkcs8::spki::Error::KeyMalformed))
+                .or_else(|_| {
+                    p256::ecdsa::VerifyingKey::from_sec1_bytes(&key_raw)
+                        .map_err(|_| p256::pkcs8::spki::Error::KeyMalformed)
+                })
                 .map_err(|_| AppError::internal("stored ES256 public key is corrupt"))?;
             let sig = p256::ecdsa::Signature::from_der(sig_bytes)
                 .or_else(|_| p256::ecdsa::Signature::from_slice(sig_bytes))
@@ -173,13 +180,7 @@ pub async fn register_start(
         })
         .await?;
 
-    Ok(Json(PasskeyRegisterStartResponse {
-        challenge_id,
-        challenge,
-        rp_id,
-        user_id: auth.user_id,
-        user_email: email,
-    }))
+    Ok(Json(PasskeyRegisterStartResponse { challenge_id, challenge, rp_id, user_id: auth.user_id, user_email: email }))
 }
 
 /// `POST /v1/auth/passkeys/register/finish` — validate public key + `clientDataJSON` and store credential.
@@ -391,8 +392,8 @@ async fn login_finish_inner(state: &AppState, req: PasskeyLoginFinishRequest) ->
     let sign_count = u32::from_be_bytes(auth_data[33..37].try_into().unwrap()) as i64;
 
     // 4. Parse & verify clientDataJSON structure + origin binding.
-    let cdj: serde_json::Value = serde_json::from_str(&req.client_data_json)
-        .map_err(|_| AppError::unauthorized("invalid client_data_json"))?;
+    let cdj: serde_json::Value =
+        serde_json::from_str(&req.client_data_json).map_err(|_| AppError::unauthorized("invalid client_data_json"))?;
     if cdj.get("type").and_then(|v| v.as_str()) != Some("webauthn.get") {
         return Err(AppError::unauthorized("client_data_json type must be 'webauthn.get'"));
     }
@@ -440,7 +441,8 @@ async fn login_finish_inner(state: &AppState, req: PasskeyLoginFinishRequest) ->
                 tx.commit()?;
                 return Err(AppError::unauthorized("client_data_json challenge mismatch"));
             }
-            let cred: Option<(String, String, String, String, i64, String, Option<i64>)> = tx
+            type CredRow = (String, String, String, String, i64, String, Option<i64>);
+            let cred: Option<CredRow> = tx
                 .query_row(
                     "SELECT c.id, c.user_id, c.public_key_spki, c.algorithm, c.sign_count, u.email, u.suspended_at
                      FROM webauthn_credentials c

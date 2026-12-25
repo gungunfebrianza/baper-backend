@@ -178,9 +178,8 @@ async fn stream_zip(
                     .query_row("SELECT s3_synced != 0 FROM blobs WHERE hash = ?1", [&h_c], |r| r.get(0))
                     .optional()?
                     .unwrap_or(false);
-                let inline = c
-                    .query_row("SELECT data FROM blob_inline WHERE hash = ?1", [&h_c], |r| r.get(0))
-                    .optional()?;
+                let inline =
+                    c.query_row("SELECT data FROM blob_inline WHERE hash = ?1", [&h_c], |r| r.get(0)).optional()?;
                 Ok((inline, s3))
             })
             .await
@@ -196,11 +195,8 @@ async fn stream_zip(
         let use_zip64_entry = (declared_size.max(0) as u64) >= u64::from(u32::MAX);
         // PKWARE APPNOTE §4.3.9.2: include ZIP64 extra field in Local File Header whenever the
         // following Data Descriptor uses 64-bit sizes so unzippers parse the descriptor cleanly.
-        let lfh_extra: &[u8] = if use_zip64_entry {
-            &[0x01, 0x00, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
-        } else {
-            &[]
-        };
+        let lfh_extra: &[u8] =
+            if use_zip64_entry { &[0x01, 0x00, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] } else { &[] };
 
         let local_offset = offset;
         // Local File Header with bit 3 (0x0008 = data descriptor follows) + bit 11 (0x0800 = UTF-8).
@@ -445,9 +441,8 @@ fn stream_tar_zst_blocking(
                     .query_row("SELECT s3_synced != 0 FROM blobs WHERE hash = ?1", [&hash], |r| r.get(0))
                     .optional()?
                     .unwrap_or(false);
-                let inline = c
-                    .query_row("SELECT data FROM blob_inline WHERE hash = ?1", [&hash], |r| r.get(0))
-                    .optional()?;
+                let inline =
+                    c.query_row("SELECT data FROM blob_inline WHERE hash = ?1", [&hash], |r| r.get(0)).optional()?;
                 Ok((inline, s3))
             })
             .unwrap_or((None, false));
@@ -504,9 +499,7 @@ fn stream_tar_zst_blocking(
                 }
                 written += n as u64;
                 if written > size {
-                    return Err(AppError::internal(format!(
-                        "tar export blob {hash} exceeded declared size {size}"
-                    )));
+                    return Err(AppError::internal(format!("tar export blob {hash} exceeded declared size {size}")));
                 }
                 enc.write_all(&buf[..n])?;
             }

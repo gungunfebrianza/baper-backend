@@ -218,7 +218,8 @@ pub async fn poll_pairing(
         .db
         .run(move |conn| {
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            let row: Option<(String, String, String, String, i64, Option<String>, Option<String>)> = tx
+            type PairingRow = (String, String, String, String, i64, Option<String>, Option<String>);
+            let row: Option<PairingRow> = tx
                 .query_row(
                     "SELECT status, requester_pubkey, device_name, platform, expires_at, user_id, encrypted_bundle
                      FROM device_pairings
@@ -250,11 +251,10 @@ pub async fn poll_pairing(
                 return Err(AppError::conflict("pairing session already claimed"));
             }
             let user_id = uid.ok_or_else(|| AppError::internal("approved pairing missing user_id"))?;
-            let (email, suspended_at): (String, Option<i64>) = tx.query_row(
-                "SELECT email, suspended_at FROM users WHERE id = ?1",
-                [&user_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )?;
+            let (email, suspended_at): (String, Option<i64>) =
+                tx.query_row("SELECT email, suspended_at FROM users WHERE id = ?1", [&user_id], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })?;
             if suspended_at.is_some() {
                 tx.execute("DELETE FROM device_pairings WHERE id = ?1", [&pairing_id])?;
                 tx.commit()?;

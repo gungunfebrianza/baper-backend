@@ -169,6 +169,16 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Encrypt legacy plaintext / enc1 secrets and rotate enc2 secrets (TOTP, vault webhooks)
+    /// to the active BAPER_SECRET_KEY (decrypting old keys via BAPER_PREVIOUS_SECRET_KEYS).
+    RekeySecrets {
+        /// Report how many rows would be re-encrypted without writing to the database
+        #[arg(long)]
+        dry_run: bool,
+        /// Print the report as JSON
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -337,7 +347,7 @@ async fn run(command: Command, cfg: ServerConfig) -> anyhow::Result<()> {
                                     tracing::warn!(error = %e, "failed to flush batched device last_seen_at");
                                 }
                                 ticks += 1;
-                                if ticks % 6 == 0 {
+                                if ticks.is_multiple_of(6) {
                                     let (db_c, lg) = (db.clone(), login_guard.clone());
                                     let _ = tokio::task::spawn_blocking(move || lg.persist_to_db(&db_c)).await;
                                 }
@@ -959,6 +969,30 @@ async fn run(command: Command, cfg: ServerConfig) -> anyhow::Result<()> {
                     Some(age) => println!("  latest backup:   {} h ago", age / 3600),
                     None => println!("  latest backup:   none found in {}", backup_dir.display()),
                 }
+            }
+        }
+        Command::RekeySecrets { dry_run, json } => {
+            let state = open_state(cfg)?;
+            if state.secret_keys.primary.is_none() {
+                return Err(CodedCliError::err(
+                    CliExit::Config,
+                    "BAPER_SECRET_KEY must be configured before running `rekey-secrets`",
+                ));
+            }
+            let report = security::rekey_secrets_at_rest(&state.db, &state.secret_keys, dry_run)
+                .context("re-encrypting at-rest secrets")?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                let verb = if dry_run { "Would re-encrypt" } else { "Re-encrypted" };
+                println!(
+                    "{verb} secrets to key id {} (totp={}, totp_pending={}, webhooks={}, already_current={})",
+                    report.target_kid,
+                    report.totp_rekeyed,
+                    report.totp_pending_rekeyed,
+                    report.webhooks_rekeyed,
+                    report.already_current
+                );
             }
         }
     }

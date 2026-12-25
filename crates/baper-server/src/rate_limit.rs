@@ -433,7 +433,9 @@ impl LoginGuard {
     pub fn persist_to_db(&self, db: &crate::db::Db) -> crate::error::AppResult<()> {
         let now = Instant::now();
         let now_ms = crate::db::now_ms();
-        let (entries, trusted): (Vec<(String, u32, i64, Option<i64>, u32, i64)>, Vec<(String, i64)>) = {
+        type PersistEntry = (String, u32, i64, Option<i64>, u32, i64);
+        type PersistTrusted = (String, i64);
+        let (entries, trusted): (Vec<PersistEntry>, Vec<PersistTrusted>) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let window = self.cfg.window;
             st.entries.retain(|_, e| !e.is_stale(now, window));
@@ -487,7 +489,9 @@ impl LoginGuard {
     pub fn load_from_db(&self, db: &crate::db::Db) -> crate::error::AppResult<usize> {
         let now = Instant::now();
         let now_ms = crate::db::now_ms();
-        let (e_rows, t_rows): (Vec<(String, i64, i64, Option<i64>, i64, i64)>, Vec<(String, i64)>) =
+        type LoadedEntry = (String, i64, i64, Option<i64>, i64, i64);
+        type LoadedTrusted = (String, i64);
+        let (e_rows, t_rows): (Vec<LoadedEntry>, Vec<LoadedTrusted>) =
             db.with_read_conn(|conn| {
                 let mut s1 = conn.prepare(
                     "SELECT key, failures, window_start_ms, locked_until_ms, lockouts, last_event_ms FROM login_guard_state",
@@ -504,7 +508,8 @@ impl LoginGuard {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut loaded = 0usize;
         for (k, failures, ws_ms, lu_ms, lockouts, le_ms) in e_rows {
-            let locked_until = lu_ms.and_then(|u| (u > now_ms).then(|| now + Duration::from_millis((u - now_ms) as u64)));
+            let locked_until =
+                lu_ms.and_then(|u| (u > now_ms).then(|| now + Duration::from_millis((u - now_ms) as u64)));
             let ws = now.checked_sub(Duration::from_millis((now_ms - ws_ms).max(0) as u64)).unwrap_or(now);
             let le = now.checked_sub(Duration::from_millis((now_ms - le_ms).max(0) as u64)).unwrap_or(now);
             let entry = FailEntry {

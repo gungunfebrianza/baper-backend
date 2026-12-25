@@ -31,8 +31,9 @@ pub struct AppState {
     pub argon2_sem: Arc<Semaphore>,
     /// Set to `true` as soon as `SIGINT`/`SIGTERM` arrives so `/readyz` flips to 503 during drain.
     pub shutting_down: Arc<AtomicBool>,
-    /// Optional 32-byte master key for encrypting TOTP secrets at rest (`BAPER_SECRET_KEY`).
-    pub secret_key: Option<[u8; 32]>,
+    /// Versioned keyring for encrypting TOTP & webhook secrets at rest
+    /// (`BAPER_SECRET_KEY` + optional `BAPER_PREVIOUS_SECRET_KEYS`).
+    pub secret_keys: Arc<crate::security::SecretKeyRing>,
     /// Optional S3/R2/B2 object storage config for hybrid hot-local / cold-S3 tiering.
     pub s3: Option<Arc<crate::s3::S3Config>>,
 }
@@ -46,7 +47,10 @@ impl AppState {
         let _ = login_guard.load_from_db(&db);
         let trusted_proxies: Vec<(IpAddr, u8)> = config.trusted_proxies.split(',').filter_map(parse_cidr).collect();
         let argon2_slots = config.max_argon2_concurrent.max(1);
-        let secret_key = crate::security::parse_server_secret_key(config.secret_key.as_deref());
+        let secret_keys = Arc::new(crate::security::SecretKeyRing::from_config(
+            config.secret_key.as_deref(),
+            &config.previous_secret_keys,
+        ));
         let s3 = crate::s3::S3Config::from_server(&config).map(Arc::new);
         Ok(Self {
             config: Arc::new(config),
@@ -59,7 +63,7 @@ impl AppState {
             trusted_proxies: Arc::new(trusted_proxies),
             argon2_sem: Arc::new(Semaphore::new(argon2_slots)),
             shutting_down: Arc::new(AtomicBool::new(false)),
-            secret_key,
+            secret_keys,
             s3,
         })
     }

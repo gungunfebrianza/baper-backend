@@ -73,7 +73,8 @@ fn queue_last_seen_touch(device_id: &str, now_ms: i64) {
 /// If the write fails transiently (e.g. `SQLITE_BUSY`), the batch is re-queued so timestamps
 /// are retried on the next tick instead of dropped.
 pub async fn flush_last_seen(db: &Db) -> AppResult<usize> {
-    let (updates, pat_updates): (Vec<(String, i64)>, Vec<(String, i64)>) = {
+    type BatchUpdates = Vec<(String, i64)>;
+    let (updates, pat_updates): (BatchUpdates, BatchUpdates) = {
         let mut guard = last_seen_batch().lock().unwrap_or_else(|p| p.into_inner());
         (guard.dirty.drain().collect(), guard.pat_dirty.drain().collect())
     };
@@ -175,7 +176,12 @@ impl AuthContext {
 
     /// Enforce that a scoped PAT (`bpt_...`) permits access to `vault_id` at `min_role`
     /// (and optional `path`). Regular device tokens always pass.
-    pub fn check_scope(&self, vault_id: &str, min_role: baper_sync_proto::VaultRole, path: Option<&str>) -> AppResult<()> {
+    pub fn check_scope(
+        &self,
+        vault_id: &str,
+        min_role: baper_sync_proto::VaultRole,
+        path: Option<&str>,
+    ) -> AppResult<()> {
         let Some(scope) = &self.token_scope else {
             return Ok(());
         };
@@ -403,7 +409,20 @@ pub async fn authenticate_access_token(db: &Db, token: &str) -> AppResult<AuthCo
         let th = token_hash.clone();
         let (ctx, db_last_used) = db
             .run_read(move |conn| {
-                let row: Option<(String, String, String, String, Option<String>, String, Option<String>, Option<i64>, Option<i64>, Option<i64>, Option<i64>)> = conn
+                type PatRow = (
+                    String,
+                    String,
+                    String,
+                    String,
+                    Option<String>,
+                    String,
+                    Option<String>,
+                    Option<i64>,
+                    Option<i64>,
+                    Option<i64>,
+                    Option<i64>,
+                );
+                let row: Option<PatRow> = conn
                     .query_row(
                         "SELECT t.id, t.user_id, u.email, t.name, t.vault_id, t.role, t.path_prefix,
                                 t.expires_at, t.revoked_at, u.suspended_at, t.last_used_at
@@ -411,10 +430,37 @@ pub async fn authenticate_access_token(db: &Db, token: &str) -> AppResult<AuthCo
                          JOIN users u ON u.id = t.user_id
                          WHERE t.token_hash = ?1",
                         [&th],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?)),
+                        |r| {
+                            Ok((
+                                r.get(0)?,
+                                r.get(1)?,
+                                r.get(2)?,
+                                r.get(3)?,
+                                r.get(4)?,
+                                r.get(5)?,
+                                r.get(6)?,
+                                r.get(7)?,
+                                r.get(8)?,
+                                r.get(9)?,
+                                r.get(10)?,
+                            ))
+                        },
                     )
                     .optional()?;
-                let Some((id, user_id, email, name, vault_id, role, path_prefix, expires_at, revoked_at, suspended_at, last_used_at)) = row else {
+                let Some((
+                    id,
+                    user_id,
+                    email,
+                    name,
+                    vault_id,
+                    role,
+                    path_prefix,
+                    expires_at,
+                    revoked_at,
+                    suspended_at,
+                    last_used_at,
+                )) = row
+                else {
                     return Err(AppError::unauthorized("invalid API token"));
                 };
                 if suspended_at.is_some() {

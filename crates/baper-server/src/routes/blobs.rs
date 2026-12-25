@@ -12,7 +12,9 @@ use axum::http::header::{
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use baper_sync_proto::{is_valid_sha256, sha256_hex, BlobUploadResponse, MissingBlobsRequest, MissingBlobsResponse, VaultRole};
+use baper_sync_proto::{
+    is_valid_sha256, sha256_hex, BlobUploadResponse, MissingBlobsRequest, MissingBlobsResponse, VaultRole,
+};
 use base64::Engine;
 use futures_util::StreamExt;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -196,11 +198,9 @@ pub(crate) fn blob_available(conn: &Connection, store: &BlobStore, vault_id: &st
         .optional()?;
     match row {
         None => Ok(false),
-        Some((ref st, _)) if st == "inline" => Ok(conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM blob_inline WHERE hash = ?1)",
-            [hash],
-            |r| r.get(0),
-        )?),
+        Some((ref st, _)) if st == "inline" => {
+            Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM blob_inline WHERE hash = ?1)", [hash], |r| r.get(0))?)
+        }
         Some((_, s3)) => Ok(store.exists(hash) || s3 != 0),
     }
 }
@@ -868,7 +868,9 @@ pub async fn batch_download_blobs(
                  JOIN blobs b ON b.hash = vb.hash",
             )?;
             let mut map = std::collections::HashMap::new();
-            for row in stmt.query_map(params![hashes_json, &v_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
+            for row in
+                stmt.query_map(params![hashes_json, &v_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
+            {
                 let (h, sz) = row?;
                 if let Some(ref sp) = scope_prefix {
                     if !blob_in_prefix(conn, &v_id, &h, sp)? {

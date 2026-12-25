@@ -1,4 +1,6 @@
-use crate::auth::{path_matches_prefix, sql_prefix_bounds, verify_vault_owner, verify_vault_role, AuthContext, ScopedAuth};
+use crate::auth::{
+    path_matches_prefix, sql_prefix_bounds, verify_vault_owner, verify_vault_role, AuthContext, ScopedAuth,
+};
 use crate::db::now_ms;
 use crate::error::{AppError, AppResult, ResultExt};
 use crate::state::AppState;
@@ -215,7 +217,8 @@ pub async fn vault_activity(
                      ORDER BY c.seq DESC
                      LIMIT ?4",
                 )?;
-                let mut rows = stmt.query_map(params![&vault_id, exact, like, limit], map_row)?.collect::<Result<Vec<_>, _>>()?;
+                let mut rows =
+                    stmt.query_map(params![&vault_id, exact, like, limit], map_row)?.collect::<Result<Vec<_>, _>>()?;
                 for entry in &mut rows {
                     if let Some(ref pp) = entry.prev_path {
                         if !path_matches_prefix(pp, sp) {

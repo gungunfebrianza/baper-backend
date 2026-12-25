@@ -48,12 +48,7 @@ pub fn xor_in_place(acc: &mut [u8; 32], delta: &[u8; 32]) {
 }
 
 /// Apply one live-file transition (`old_live` -> `new_live`) to `root` in O(1).
-pub fn apply_transition(
-    root: &mut [u8; 32],
-    path: &str,
-    old_live: Option<(i64, &str)>,
-    new_live: Option<(i64, &str)>,
-) {
+pub fn apply_transition(root: &mut [u8; 32], path: &str, old_live: Option<(i64, &str)>, new_live: Option<(i64, &str)>) {
     if let Some((rev, hash)) = old_live {
         xor_in_place(root, &file_digest(path, rev, hash));
     }
@@ -65,13 +60,11 @@ pub fn apply_transition(
 /// Recompute the exact state hash for `vault_id` from all live rows in `files` (used for
 /// verification and repair during GC).
 pub fn recompute_vault_state_hash(conn: &Connection, vault_id: &str) -> AppResult<String> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT path, rev, hash FROM files WHERE vault_id = ?1 AND deleted = 0",
-    )?;
+    let mut stmt = conn.prepare_cached("SELECT path, rev, hash FROM files WHERE vault_id = ?1 AND deleted = 0")?;
     let mut acc = EMPTY_ROOT;
-    for row in stmt.query_map([vault_id], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?))
-    })? {
+    for row in
+        stmt.query_map([vault_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?)))?
+    {
         let (path, rev, hash) = row?;
         xor_in_place(&mut acc, &file_digest(&path, rev, &hash));
     }

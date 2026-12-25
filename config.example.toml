@@ -93,8 +93,12 @@ max_ws_total = 2048
 # Max concurrent Argon2 password hash/verify jobs (keeps SQLite/blob blocking pool responsive)
 max_argon2_concurrent = 4
 
-# Optional 32-byte hex/passphrase master key to envelope-encrypt TOTP secrets at rest
+# Optional 32-byte hex/passphrase master key to envelope-encrypt TOTP and webhook secrets at rest.
+# Back up this value off-server alongside your database backups!
 # secret_key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+# Optional comma-separated previous secret_key values kept during zero-downtime key rotation
+# (run `baper-backend rekey-secrets` to re-encrypt rows, then remove old keys).
+# previous_secret_keys = ""
 # Optional bearer token enabling the `/v1/admin/*` HTTP management API
 # admin_token = "long-random-admin-token"
 # Optional comma-separated IP/CIDR allowlist for `/v1/admin/*` (empty = any IP with valid token)

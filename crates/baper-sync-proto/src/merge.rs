@@ -140,8 +140,7 @@ fn merge_array_by_id(local: Value, remote: Value) -> Value {
                         if let (Some(co), Some(oo)) = (chosen.as_object_mut(), loser.as_object()) {
                             let c_empty = co.get("note").and_then(Value::as_str).is_none_or(|s| s.trim().is_empty());
                             if c_empty {
-                                if let Some(n) =
-                                    oo.get("note").and_then(Value::as_str).filter(|s| !s.trim().is_empty())
+                                if let Some(n) = oo.get("note").and_then(Value::as_str).filter(|s| !s.trim().is_empty())
                                 {
                                     co.insert("note".into(), Value::String(n.to_string()));
                                 }
@@ -585,7 +584,9 @@ mod tests {
         let remote = "# Title\n\nIntro\n\n## Section A\nOld A\n\n## Section B\nNew B from Linux\n";
         assert_eq!(
             merge_text_three_way(base, local, remote),
-            MergeOutcome::Clean("# Title\n\nIntro\n\n## Section A\nNew A from Mac\n\n## Section B\nNew B from Linux\n".into())
+            MergeOutcome::Clean(
+                "# Title\n\nIntro\n\n## Section A\nNew A from Mac\n\n## Section B\nNew B from Linux\n".into()
+            )
         );
 
         let local2 = "# Title\nLocal line\n";

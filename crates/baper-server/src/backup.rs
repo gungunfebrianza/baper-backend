@@ -217,7 +217,8 @@ pub fn run_backup(db: &Db, blobs: &BlobStore, out_dir: &Path, opts: &BackupOptio
         Ok(set)
     };
     if let Some(ref tmp_db) = pending_db_tmp {
-        let snap_conn = Connection::open_with_flags(tmp_db, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+        let snap_conn =
+            Connection::open_with_flags(tmp_db, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
         required_disk = collect_required(&snap_conn)?;
     } else {
         required_disk = db.with_read_conn(collect_required)?;

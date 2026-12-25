@@ -150,7 +150,7 @@ pub struct WebhookPayload {
 /// concurrency semaphore with pinned-IP `--resolve`, `--max-redirs 0`, and bounded retries.
 pub fn dispatch_vault_webhooks(
     db: Db,
-    secret_key: Option<[u8; 32]>,
+    secret_keys: Arc<crate::security::SecretKeyRing>,
     vault_id: String,
     event: &'static str,
     seq: i64,
@@ -192,7 +192,7 @@ pub fn dispatch_vault_webhooks(
             if matched_paths.is_empty() {
                 continue;
             }
-            let secret = match crate::security::decrypt_secret_at_rest(&secret_enc, secret_key.as_ref()) {
+            let secret = match secret_keys.decrypt(&secret_enc) {
                 Ok(s) => s,
                 Err(e) => {
                     tracing::error!(webhook_id = %id, error = %e, "cannot decrypt webhook secret");
@@ -295,7 +295,9 @@ async fn deliver_once(url: &str, sig: &str, event: &str, body: &[u8]) -> Result<
         Err(_) => Err("webhook timed out".into()),
         Ok(Err(e)) => Err(format!("curl failed: {e}")),
         Ok(Ok(out)) if out.status.success() => Ok(()),
-        Ok(Ok(out)) => Err(format!("HTTP/curl failed ({}): {}", out.status, String::from_utf8_lossy(&out.stderr).trim())),
+        Ok(Ok(out)) => {
+            Err(format!("HTTP/curl failed ({}): {}", out.status, String::from_utf8_lossy(&out.stderr).trim()))
+        }
     }
 }
 

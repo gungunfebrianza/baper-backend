@@ -125,11 +125,10 @@ pub async fn timeout_middleware(State(limit): State<Duration>, req: Request<Body
 /// passed through untouched without ever truncating a response body.
 pub async fn zstd_response_middleware(req: Request<Body>, next: Next) -> Response {
     const MAX_COMPRESS_BYTES: usize = 16 * 1024 * 1024;
-    let accepts_zstd = req
-        .headers()
-        .get(ACCEPT_ENCODING)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.split(',').any(|p| p.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("zstd")));
+    let accepts_zstd =
+        req.headers().get(ACCEPT_ENCODING).and_then(|v| v.to_str().ok()).is_some_and(|v| {
+            v.split(',').any(|p| p.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("zstd"))
+        });
     let is_head = req.method() == Method::HEAD;
     let resp = next.run(req).await;
     if !accepts_zstd || is_head || resp.headers().contains_key(CONTENT_ENCODING) || !is_json(&resp) {

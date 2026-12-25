@@ -399,7 +399,7 @@ mod tests {
                     e2ee_check: None,
                     e2ee_wrapped_key: None,
                 })
-                    .unwrap(),
+                .unwrap(),
             ))
             .unwrap();
         let resp = t.router.clone().oneshot(req).await.unwrap();
@@ -887,7 +887,12 @@ mod tests {
                         .header(AUTHORIZATION, &auth_hdr)
                         .header(CONTENT_TYPE, "application/json")
                         .body(Body::from(
-                            serde_json::to_vec(&RestoreRevisionRequest { path: "doc.md".into(), rev: 1, base_rev: None }).unwrap(),
+                            serde_json::to_vec(&RestoreRevisionRequest {
+                                path: "doc.md".into(),
+                                rev: 1,
+                                base_rev: None,
+                            })
+                            .unwrap(),
                         ))
                         .unwrap(),
                 )

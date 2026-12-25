@@ -12,7 +12,9 @@
 //!   and Admin HTTP API.
 
 use axum::body::Body;
-use axum::http::header::{ACCEPT_ENCODING, AUTHORIZATION, CONTENT_ENCODING, CONTENT_TYPE, ETAG, IF_NONE_MATCH, LOCATION, RANGE};
+use axum::http::header::{
+    ACCEPT_ENCODING, AUTHORIZATION, CONTENT_ENCODING, CONTENT_TYPE, ETAG, IF_NONE_MATCH, LOCATION, RANGE,
+};
 use axum::http::{HeaderMap, Method, Request, StatusCode};
 use axum::Router;
 use baper_server::auth::{create_user_sync, issue_device_sync};
@@ -44,14 +46,7 @@ fn setup_with(cfg_fn: impl FnOnce(&mut ServerConfig)) -> Ctx {
     let uid = create_user_sync(&state.db, "owner@baper.app", "correct horse battery", None).unwrap();
     let dev = issue_device_sync(&state.db, &uid, "MacBook-Pro", "macos", 3600, 7200).unwrap();
     let app = baper_server::build_router(state.clone());
-    Ctx {
-        _dir: dir,
-        state,
-        app,
-        user_id: uid,
-        token: dev.access_token,
-        refresh_token: dev.refresh_token,
-    }
+    Ctx { _dir: dir, state, app, user_id: uid, token: dev.access_token, refresh_token: dev.refresh_token }
 }
 
 async fn send(
@@ -150,7 +145,9 @@ async fn phase1_authoritative_sizes_hardened_restore_encrypted_totp_and_refresh_
         Method::POST,
         &format!("/v1/vaults/{}/commit", v.id),
         Some(&ctx.token),
-        Some(json!({"ops": [{"op":"put","path":"Notes/A.md","base_rev":0,"hash":h1,"size":small1.len(),"mtime_ms":1}]})),
+        Some(
+            json!({"ops": [{"op":"put","path":"Notes/A.md","base_rev":0,"hash":h1,"size":small1.len(),"mtime_ms":1}]}),
+        ),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
@@ -183,7 +180,9 @@ async fn phase1_authoritative_sizes_hardened_restore_encrypted_totp_and_refresh_
         Method::POST,
         &format!("/v1/vaults/{}/commit", v.id),
         Some(&ctx.token),
-        Some(json!({"ops": [{"op":"put","path":"notes/a.md","base_rev":1,"hash":h1,"size":small1.len(),"mtime_ms":3}]})),
+        Some(
+            json!({"ops": [{"op":"put","path":"notes/a.md","base_rev":1,"hash":h1,"size":small1.len(),"mtime_ms":3}]}),
+        ),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
@@ -197,31 +196,28 @@ async fn phase1_authoritative_sizes_hardened_restore_encrypted_totp_and_refresh_
     .await;
     assert_eq!(st, StatusCode::CONFLICT, "{err}");
 
-    // 3. TOTP secret is stored encrypted (`enc1:...`) in SQLite and still verifies on login!
+    // 3. TOTP secret is stored encrypted (`enc2:<kid>:...`) in SQLite and still verifies on login!
     let (st, setup) = send_json(&ctx.app, Method::POST, "/v1/auth/2fa/setup", Some(&ctx.token), None).await;
     assert_eq!(st, StatusCode::OK);
     let pending_db: String = ctx
         .state
         .db
-        .with_conn(|c| Ok(c.query_row("SELECT totp_pending_secret FROM users WHERE id = ?1", [&ctx.user_id], |r| r.get(0))?))
+        .with_conn(|c| {
+            Ok(c.query_row("SELECT totp_pending_secret FROM users WHERE id = ?1", [&ctx.user_id], |r| r.get(0))?)
+        })
         .unwrap();
-    assert!(pending_db.starts_with("enc1:"), "TOTP secret should be encrypted at rest: {pending_db}");
+    assert!(pending_db.starts_with("enc2:"), "TOTP secret should be encrypted at rest: {pending_db}");
     let raw_secret = totp::base32_decode(setup["secret"].as_str().unwrap()).unwrap();
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
     let code = totp::totp_at(&raw_secret, now, 6);
-    let (st, _) = send_json(&ctx.app, Method::POST, "/v1/auth/2fa/enable", Some(&ctx.token), Some(json!({"code": code}))).await;
+    let (st, _) =
+        send_json(&ctx.app, Method::POST, "/v1/auth/2fa/enable", Some(&ctx.token), Some(json!({"code": code}))).await;
     assert_eq!(st, StatusCode::OK);
 
     // 4. Refresh token theft detection: replaying an older refresh token outside the 30s grace revokes the device.
     let old_refresh = ctx.refresh_token.clone();
-    let (st, r1) = send_json(
-        &ctx.app,
-        Method::POST,
-        "/v1/auth/refresh",
-        None,
-        Some(json!({"refresh_token": old_refresh})),
-    )
-    .await;
+    let (st, r1) =
+        send_json(&ctx.app, Method::POST, "/v1/auth/refresh", None, Some(json!({"refresh_token": old_refresh}))).await;
     assert_eq!(st, StatusCode::OK);
     let new_access = r1["access_token"].as_str().unwrap().to_string();
     // Expire the 30s grace window in DB and replay `old_refresh`.
@@ -232,14 +228,8 @@ async fn phase1_authoritative_sizes_hardened_restore_encrypted_totp_and_refresh_
             Ok(())
         })
         .unwrap();
-    let (st, err) = send_json(
-        &ctx.app,
-        Method::POST,
-        "/v1/auth/refresh",
-        None,
-        Some(json!({"refresh_token": old_refresh})),
-    )
-    .await;
+    let (st, err) =
+        send_json(&ctx.app, Method::POST, "/v1/auth/refresh", None, Some(json!({"refresh_token": old_refresh}))).await;
     assert_eq!(st, StatusCode::UNAUTHORIZED, "{err}");
     assert!(err["error"].as_str().unwrap().contains("revoked"));
     // The attacker's rotated access token is now dead too!
@@ -423,10 +413,12 @@ async fn phase3_state_hash_self_heal_conflict_ux_rename_lineage_batch_restore_di
     assert_eq!(st, StatusCode::OK);
 
     // HEAD /seq returns rolling `X-Vault-State-Hash` matching recomputed root!
-    let (st, hdrs, _) = send(&ctx.app, Method::HEAD, &format!("/v1/vaults/{}/seq", v.id), Some(&ctx.token), &[], Body::empty()).await;
+    let (st, hdrs, _) =
+        send(&ctx.app, Method::HEAD, &format!("/v1/vaults/{}/seq", v.id), Some(&ctx.token), &[], Body::empty()).await;
     assert_eq!(st, StatusCode::OK);
     let wire_sh = hdrs.get("x-vault-state-hash").unwrap().to_str().unwrap().to_string();
-    let recomputed = ctx.state.db.with_read_conn(|c| baper_server::state_hash::recompute_vault_state_hash(c, &v.id)).unwrap();
+    let recomputed =
+        ctx.state.db.with_read_conn(|c| baper_server::state_hash::recompute_vault_state_hash(c, &v.id)).unwrap();
     assert_eq!(wire_sh, recomputed);
 
     // Conflicting commit from base_rev=1 returns enriched ConflictDetail.
@@ -480,7 +472,8 @@ async fn phase3_state_hash_self_heal_conflict_ux_rename_lineage_batch_restore_di
     assert_eq!(hist["revisions"][0]["prev_path"], "notes/doc.md");
 
     // Enriched activity feed carries email, device_name, op, prev_path.
-    let (st, act) = send_json(&ctx.app, Method::GET, &format!("/v1/vaults/{}/activity", v.id), Some(&ctx.token), None).await;
+    let (st, act) =
+        send_json(&ctx.app, Method::GET, &format!("/v1/vaults/{}/activity", v.id), Some(&ctx.token), None).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(act[0]["user_email"], "owner@baper.app");
     assert_eq!(act[0]["device_name"], "MacBook-Pro");
@@ -499,7 +492,8 @@ async fn phase3_state_hash_self_heal_conflict_ux_rename_lineage_batch_restore_di
     assert_eq!(st, StatusCode::OK, "{br}");
     assert_eq!(br["restored"].as_array().unwrap().len(), 1);
 
-    let (st, purged) = send_json(&ctx.app, Method::DELETE, &format!("/v1/vaults/{}/trash", v.id), Some(&ctx.token), None).await;
+    let (st, purged) =
+        send_json(&ctx.app, Method::DELETE, &format!("/v1/vaults/{}/trash", v.id), Some(&ctx.token), None).await;
     assert_eq!(st, StatusCode::OK, "{purged}");
     assert_eq!(purged["purged_files"], 1);
 
@@ -538,7 +532,8 @@ async fn phase3_state_hash_self_heal_conflict_ux_rename_lineage_batch_restore_di
 
     // Active WS RepairRequested broadcast on bit-rot detection!
     let mut sub = ctx.state.ws.subscribe(&ctx.user_id);
-    let notified = baper_server::scrub::broadcast_repair_requests(&ctx.state.db, &ctx.state.ws, &[h2.clone()]);
+    let notified =
+        baper_server::scrub::broadcast_repair_requests(&ctx.state.db, &ctx.state.ws, std::slice::from_ref(&h2));
     assert!(notified >= 1);
     match sub.try_recv().unwrap() {
         baper_server::ws_hub::HubMessage::Event(WsEvent::RepairRequested { vault_id, hashes }) => {
@@ -678,7 +673,9 @@ async fn phase4_s3_presign_shares_e2ee_snapshots_export_webhooks_pairing_passkey
         Method::POST,
         &format!("/v1/vaults/{}/commit", v.id),
         Some(&ctx.token),
-        Some(json!({"ops": [{"op":"put","path":"thesis.md","base_rev":0,"hash":h_ms1,"size":ms_v1.len(),"mtime_ms":1}]})),
+        Some(
+            json!({"ops": [{"op":"put","path":"thesis.md","base_rev":0,"hash":h_ms1,"size":ms_v1.len(),"mtime_ms":1}]}),
+        ),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
@@ -841,14 +838,8 @@ async fn phase4_s3_presign_shares_e2ee_snapshots_export_webhooks_pairing_passkey
     assert_eq!(st, StatusCode::CREATED, "{ps}");
     let pid = ps["pairing_id"].as_str().unwrap();
     let code = ps["code"].as_str().unwrap();
-    let (st, look) = send_json(
-        &ctx.app,
-        Method::GET,
-        &format!("/v1/auth/pair/lookup?code={code}"),
-        Some(&ctx.token),
-        None,
-    )
-    .await;
+    let (st, look) =
+        send_json(&ctx.app, Method::GET, &format!("/v1/auth/pair/lookup?code={code}"), Some(&ctx.token), None).await;
     assert_eq!(st, StatusCode::OK, "{look}");
     assert_eq!(look["requester_pubkey"], "x25519_pub_demo");
     assert_eq!(look["device_name"], "iPad");
@@ -867,9 +858,11 @@ async fn phase4_s3_presign_shares_e2ee_snapshots_export_webhooks_pairing_passkey
         .state
         .db
         .with_read_conn(|c| {
-            Ok(c.query_row("SELECT issued_access_token, issued_refresh_token FROM device_pairings WHERE id = ?1", [pid], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })?)
+            Ok(c.query_row(
+                "SELECT issued_access_token, issued_refresh_token FROM device_pairings WHERE id = ?1",
+                [pid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
         })
         .unwrap();
     assert!(at_db.is_none() && rt_db.is_none(), "pairing row must never store plaintext tokens");
@@ -895,8 +888,8 @@ async fn phase4_s3_presign_shares_e2ee_snapshots_export_webhooks_pairing_passkey
     use p256::ecdsa::signature::Signer as _;
     use p256::pkcs8::EncodePublicKey as _;
     let es_sk = p256::ecdsa::SigningKey::random(&mut rand::rngs::OsRng);
-    let es_spki_b64 = base64::engine::general_purpose::STANDARD
-        .encode(es_sk.verifying_key().to_public_key_der().unwrap().as_bytes());
+    let es_spki_b64 =
+        base64::engine::general_purpose::STANDARD.encode(es_sk.verifying_key().to_public_key_der().unwrap().as_bytes());
 
     let (st, rs) = send_json(&ctx.app, Method::POST, "/v1/auth/passkeys/register/start", Some(&ctx.token), None).await;
     assert_eq!(st, StatusCode::OK);
@@ -1105,9 +1098,10 @@ async fn phase4_s3_presign_shares_e2ee_snapshots_export_webhooks_pairing_passkey
 
     // 8b. EdDSA (Ed25519) passkey registration + valid login!
     let ed_sk = ed25519_dalek::SigningKey::from_bytes(&[0x42u8; 32]);
-    let ed_spki_b64 = base64::engine::general_purpose::STANDARD
-        .encode(ed_sk.verifying_key().to_public_key_der().unwrap().as_bytes());
-    let (st, rs_ed) = send_json(&ctx.app, Method::POST, "/v1/auth/passkeys/register/start", Some(&ctx.token), None).await;
+    let ed_spki_b64 =
+        base64::engine::general_purpose::STANDARD.encode(ed_sk.verifying_key().to_public_key_der().unwrap().as_bytes());
+    let (st, rs_ed) =
+        send_json(&ctx.app, Method::POST, "/v1/auth/passkeys/register/start", Some(&ctx.token), None).await;
     assert_eq!(st, StatusCode::OK);
     let (st, _) = send_json(
         &ctx.app,
@@ -1251,15 +1245,9 @@ async fn hardening_fixes_bvir_gc_pat_scoping_inline_diskless_export_pax_patch_dr
     let gc_rep = baper_server::gc::run_gc(&ctx.state.db, &ctx.state.blobs, 0, false).unwrap();
     assert_eq!(gc_rep.delete_failures, 0);
     // Vault B MUST still download the exact full bytes (global `virtual_blob_chunks` protected c1 & c2)!
-    let (st, _, got) = send(
-        &ctx.app,
-        Method::GET,
-        &format!("/v1/vaults/{}/blobs/{hw}", vb.id),
-        Some(&ctx.token),
-        &[],
-        Body::empty(),
-    )
-    .await;
+    let (st, _, got) =
+        send(&ctx.app, Method::GET, &format!("/v1/vaults/{}/blobs/{hw}", vb.id), Some(&ctx.token), &[], Body::empty())
+            .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(got, whole);
     // `downgrade_raw_blobs` materializes BVIR virtual blobs into standalone zstd!
@@ -1325,7 +1313,8 @@ async fn hardening_fixes_bvir_gc_pat_scoping_inline_diskless_export_pax_patch_dr
     assert!(drill.ok, "restore drill failed: {:?}", drill.problems);
 
     // --- Fix #7: Export tar.zst with >110-byte path uses POSIX PAX header & zip streams inline blobs ---
-    let long_path = format!("deep/{}/{}/long-note.md", "segment-alpha-1234567890".repeat(3), "segment-beta-9876543210".repeat(2));
+    let long_path =
+        format!("deep/{}/{}/long-note.md", "segment-alpha-1234567890".repeat(3), "segment-beta-9876543210".repeat(2));
     assert!(long_path.len() > 110);
     let (st, _) = send_json(
         &ctx.app,
@@ -1336,11 +1325,27 @@ async fn hardening_fixes_bvir_gc_pat_scoping_inline_diskless_export_pax_patch_dr
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    let (st, _, tz) = send(&ctx.app, Method::GET, &format!("/v1/vaults/{}/export?format=tar.zst", vb.id), Some(&ctx.token), &[], Body::empty()).await;
+    let (st, _, tz) = send(
+        &ctx.app,
+        Method::GET,
+        &format!("/v1/vaults/{}/export?format=tar.zst", vb.id),
+        Some(&ctx.token),
+        &[],
+        Body::empty(),
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
     let tar_raw = zstd::stream::decode_all(&tz[..]).unwrap();
     assert!(tar_raw.windows(long_path.len()).any(|w| w == long_path.as_bytes()), "PAX header missing full long path");
-    let (st, _, zip_raw) = send(&ctx.app, Method::GET, &format!("/v1/vaults/{}/export?format=zip", vb.id), Some(&ctx.token), &[], Body::empty()).await;
+    let (st, _, zip_raw) = send(
+        &ctx.app,
+        Method::GET,
+        &format!("/v1/vaults/{}/export?format=zip", vb.id),
+        Some(&ctx.token),
+        &[],
+        Body::empty(),
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(&zip_raw[..4], b"PK\x03\x04");
     assert!(zip_raw.windows(tiny2.len()).any(|w| w == tiny2), "ZIP export missing diskless inline blob content");
@@ -1386,7 +1391,7 @@ async fn hardening_fixes_bvir_gc_pat_scoping_inline_diskless_export_pax_patch_dr
         assert_eq!(parsed["vault_id"], vb.id);
     }
 
-    // --- Fix #8: Webhook secret is encrypted at rest (`enc1:...`) when secret_key is set ---
+    // --- Fix #8: Webhook secret is encrypted at rest (`enc2:<kid>:...`) when secret_key is set ---
     let (st, wh) = send_json(
         &ctx.app,
         Method::POST,
@@ -1402,7 +1407,7 @@ async fn hardening_fixes_bvir_gc_pat_scoping_inline_diskless_export_pax_patch_dr
         .db
         .with_read_conn(|c| Ok(c.query_row("SELECT secret FROM vault_webhooks WHERE id = ?1", [wh_id], |r| r.get(0))?))
         .unwrap();
-    assert!(stored_sec.starts_with("enc1:"), "webhook secret should be encrypted at rest: {stored_sec}");
+    assert!(stored_sec.starts_with("enc2:"), "webhook secret should be encrypted at rest: {stored_sec}");
 
     // --- Fix #9: CommitOp::Patch dry_run validates without disk writes; stale base_rev writes no stray blob ---
     let j1 = br#"{"k":1}"#.to_vec();
@@ -1595,7 +1600,8 @@ async fn hardening_round2_pat_prefix_isolation_inline_heal_s3_config_export_dos_
     assert_eq!(paths, vec!["inbox/ok.md"]);
 
     // GET /changes WITHOUT ?prefix= returns ONLY inbox/ok.md!
-    let (st, ch) = send_json(&ctx.app, Method::GET, &format!("/v1/vaults/{}/changes?since=0", v.id), Some(&pat), None).await;
+    let (st, ch) =
+        send_json(&ctx.app, Method::GET, &format!("/v1/vaults/{}/changes?since=0", v.id), Some(&pat), None).await;
     assert_eq!(st, StatusCode::OK);
     let ch_paths: Vec<&str> = ch["changes"].as_array().unwrap().iter().map(|c| c["path"].as_str().unwrap()).collect();
     assert_eq!(ch_paths, vec!["inbox/ok.md"]);
@@ -1607,7 +1613,9 @@ async fn hardening_round2_pat_prefix_isolation_inline_heal_s3_config_export_dos_
     assert_eq!(hi_paths, vec!["inbox/ok.md"]);
 
     // GET /export WITHOUT ?prefix= contains ONLY inbox/ok.md, plus non-zero DOS date & RFC 5987 header!
-    let (st, hdrs, zip_raw) = send(&ctx.app, Method::GET, &format!("/v1/vaults/{}/export?format=zip", v.id), Some(&pat), &[], Body::empty()).await;
+    let (st, hdrs, zip_raw) =
+        send(&ctx.app, Method::GET, &format!("/v1/vaults/{}/export?format=zip", v.id), Some(&pat), &[], Body::empty())
+            .await;
     assert_eq!(st, StatusCode::OK);
     assert!(zip_raw.windows(b"inbox/ok.md".len()).any(|w| w == b"inbox/ok.md"));
     assert!(!zip_raw.windows(b"inbox-private/secret.md".len()).any(|w| w == b"inbox-private/secret.md"));
@@ -1619,9 +1627,12 @@ async fn hardening_round2_pat_prefix_isolation_inline_heal_s3_config_export_dos_
     assert!(cd_hdr.contains("filename*=UTF-8''"), "{cd_hdr}");
 
     // GET /blobs/{h_sib} is FORBIDDEN, GET /blobs/{h_ok} is OK, batch-get hides h_sib!
-    let (st, _, _) = send(&ctx.app, Method::GET, &format!("/v1/vaults/{}/blobs/{h_sib}", v.id), Some(&pat), &[], Body::empty()).await;
+    let (st, _, _) =
+        send(&ctx.app, Method::GET, &format!("/v1/vaults/{}/blobs/{h_sib}", v.id), Some(&pat), &[], Body::empty())
+            .await;
     assert_eq!(st, StatusCode::FORBIDDEN);
-    let (st, _, ok_data) = send(&ctx.app, Method::GET, &format!("/v1/vaults/{}/blobs/{h_ok}", v.id), Some(&pat), &[], Body::empty()).await;
+    let (st, _, ok_data) =
+        send(&ctx.app, Method::GET, &format!("/v1/vaults/{}/blobs/{h_ok}", v.id), Some(&pat), &[], Body::empty()).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(ok_data, b_ok);
     let (st, bg) = send_json(
@@ -1642,7 +1653,9 @@ async fn hardening_round2_pat_prefix_isolation_inline_heal_s3_config_export_dos_
     let last_used: Option<i64> = ctx
         .state
         .db
-        .with_read_conn(|c| Ok(c.query_row("SELECT last_used_at FROM api_tokens WHERE id = ?1", [&pat_id], |r| r.get(0))?))
+        .with_read_conn(|c| {
+            Ok(c.query_row("SELECT last_used_at FROM api_tokens WHERE id = ?1", [&pat_id], |r| r.get(0))?)
+        })
         .unwrap();
     assert!(last_used.is_some());
 
@@ -1674,7 +1687,9 @@ async fn hardening_round2_pat_prefix_isolation_inline_heal_s3_config_export_dos_
         .with_read_conn(|c| Ok(c.query_row("SELECT storage FROM blobs WHERE hash = ?1", [&h_ok], |r| r.get(0))?))
         .unwrap();
     assert_eq!(storage_after, "file", "healing disk upload must transition storage from inline -> file");
-    let (st, _, healed) = send(&ctx.app, Method::GET, &format!("/v1/vaults/{}/blobs/{h_ok}", v.id), Some(&ctx.token), &[], Body::empty()).await;
+    let (st, _, healed) =
+        send(&ctx.app, Method::GET, &format!("/v1/vaults/{}/blobs/{h_ok}", v.id), Some(&ctx.token), &[], Body::empty())
+            .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(healed, b_ok);
 
@@ -1693,13 +1708,37 @@ async fn hardening_round2_pat_prefix_isolation_inline_heal_s3_config_export_dos_
 
     // --- Fix #7: Per-IP admin lockout does NOT lock out real admin on another IP ---
     for _ in 0..5 {
-        let (st, _, _) = send(&ctx.app, Method::GET, "/v1/admin/status", Some("wrong"), &[("x-forwarded-for", "203.0.113.10")], Body::empty()).await;
+        let (st, _, _) = send(
+            &ctx.app,
+            Method::GET,
+            "/v1/admin/status",
+            Some("wrong"),
+            &[("x-forwarded-for", "203.0.113.10")],
+            Body::empty(),
+        )
+        .await;
         assert_eq!(st, StatusCode::UNAUTHORIZED);
     }
-    let (st, _, _) = send(&ctx.app, Method::GET, "/v1/admin/status", Some("adm-r2-tok"), &[("x-forwarded-for", "203.0.113.10")], Body::empty()).await;
+    let (st, _, _) = send(
+        &ctx.app,
+        Method::GET,
+        "/v1/admin/status",
+        Some("adm-r2-tok"),
+        &[("x-forwarded-for", "203.0.113.10")],
+        Body::empty(),
+    )
+    .await;
     assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
     // Real admin IP is unaffected!
-    let (st, _, _) = send(&ctx.app, Method::GET, "/v1/admin/status", Some("adm-r2-tok"), &[("x-forwarded-for", "198.51.100.77")], Body::empty()).await;
+    let (st, _, _) = send(
+        &ctx.app,
+        Method::GET,
+        "/v1/admin/status",
+        Some("adm-r2-tok"),
+        &[("x-forwarded-for", "198.51.100.77")],
+        Body::empty(),
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
 
     // --- Fix #10: Webhook rejects embedded userinfo credentials ---
@@ -1716,7 +1755,8 @@ async fn hardening_round2_pat_prefix_isolation_inline_heal_s3_config_export_dos_
     // --- Fix #2: WebAuthn registration rejects missing `type` and mismatched `origin` ---
     use p256::pkcs8::EncodePublicKey as _;
     let sk = p256::ecdsa::SigningKey::random(&mut rand::rngs::OsRng);
-    let spki = base64::engine::general_purpose::STANDARD.encode(sk.verifying_key().to_public_key_der().unwrap().as_bytes());
+    let spki =
+        base64::engine::general_purpose::STANDARD.encode(sk.verifying_key().to_public_key_der().unwrap().as_bytes());
     let (_, rs1) = send_json(&ctx.app, Method::POST, "/v1/auth/passkeys/register/start", Some(&ctx.token), None).await;
     let (st, _) = send_json(
         &ctx.app,
@@ -1781,10 +1821,7 @@ async fn hardening_round3_pat_endpoints_changes_pagination_inbox_hardening_inlin
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    let ts_after_v1 = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as i64;
+    let ts_after_v1 = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
     // Modify both inbox/a1.md and secret/doc.md so `restore-batch` at `ts_after_v1` has work in both folders.
     let (st, _) = send_json(
         &ctx.app,
@@ -1820,7 +1857,8 @@ async fn hardening_round3_pat_endpoints_changes_pagination_inbox_hardening_inlin
     let vw_pat = vw_pat_res["token"].as_str().unwrap().to_string();
 
     // --- Fix #1: PAT isolation across activity, usage breakdown, handoff, snapshots, chunks ---
-    let (st, act) = send_json(&ctx.app, Method::GET, &format!("/v1/vaults/{}/activity", v.id), Some(&ed_pat), None).await;
+    let (st, act) =
+        send_json(&ctx.app, Method::GET, &format!("/v1/vaults/{}/activity", v.id), Some(&ed_pat), None).await;
     assert_eq!(st, StatusCode::OK, "{act}");
     for item in act.as_array().unwrap() {
         assert!(item["path"].as_str().unwrap().starts_with("inbox/"), "activity leaked outside prefix: {item}");
@@ -1831,7 +1869,11 @@ async fn hardening_round3_pat_endpoints_changes_pagination_inbox_hardening_inlin
         (Method::GET, format!("/v1/vaults/{}/handoff/devices", v.id), None),
         (Method::PUT, format!("/v1/vaults/{}/handoff", v.id), Some(json!({"doc_path": "inbox/a1.md", "line": 1}))),
         (Method::GET, format!("/v1/vaults/{}/snapshots/index", v.id), None),
-        (Method::PUT, format!("/v1/vaults/{}/snapshots/index", v.id), Some(json!({"seq": 1, "blob_hash": h1, "size": d1.len()}))),
+        (
+            Method::PUT,
+            format!("/v1/vaults/{}/snapshots/index", v.id),
+            Some(json!({"seq": 1, "blob_hash": h1, "size": d1.len()})),
+        ),
         (Method::GET, format!("/v1/vaults/{}/blobs/{h_out}/chunks", v.id), None),
     ] {
         let (st, _) = send_json(&ctx.app, m, &uri, Some(&ed_pat), body).await;
@@ -1858,7 +1900,11 @@ async fn hardening_round3_pat_endpoints_changes_pagination_inbox_hardening_inlin
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{ch}");
-    assert_eq!(ch["changes"].as_array().unwrap().len(), 1, "SQL pagination must apply both prefixes before LIMIT: {ch}");
+    assert_eq!(
+        ch["changes"].as_array().unwrap().len(),
+        1,
+        "SQL pagination must apply both prefixes before LIMIT: {ch}"
+    );
     assert_eq!(ch["changes"][0]["path"], "inbox/sub/target.md");
 
     // --- Fix #7: Point-in-time `restore-batch` without `prefix` scopes cleanly to PAT `path_prefix` ---
@@ -1871,7 +1917,8 @@ async fn hardening_round3_pat_endpoints_changes_pagination_inbox_hardening_inlin
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{br}");
-    let restored_paths: Vec<&str> = br["restored"].as_array().unwrap().iter().map(|c| c["path"].as_str().unwrap()).collect();
+    let restored_paths: Vec<&str> =
+        br["restored"].as_array().unwrap().iter().map(|c| c["path"].as_str().unwrap()).collect();
     assert_eq!(restored_paths, vec!["inbox/a1.md"]);
 
     // --- Fix #2: `/inbox` validates `meta` size and stores tiny notes disklessly in inline tier ---
@@ -1895,7 +1942,10 @@ async fn hardening_round3_pat_endpoints_changes_pagination_inbox_hardening_inlin
     .await;
     assert_eq!(st, StatusCode::CREATED, "{cap}");
     let h_clip = cap["hash"].as_str().unwrap();
-    assert!(!ctx.state.blobs.exists(h_clip), "tiny inbox capture should be diskless inline when inline_blob_max_bytes > 0");
+    assert!(
+        !ctx.state.blobs.exists(h_clip),
+        "tiny inbox capture should be diskless inline when inline_blob_max_bytes > 0"
+    );
 
     // --- Fix #4: `record_inline_blob` heals a missing/quarantined `'file'` blob into `blob_inline` ---
     let broken_bytes = b"was on disk, then lost";
@@ -1947,8 +1997,10 @@ async fn hardening_round3_pat_endpoints_changes_pagination_inbox_hardening_inlin
     // --- Fix #6: WebAuthn IP `rp_id = 127.0.0.1` rejects `evil.127.0.0.1` & burns mismatched register challenge ---
     use p256::pkcs8::EncodePublicKey as _;
     let sk = p256::ecdsa::SigningKey::random(&mut rand::rngs::OsRng);
-    let spki = base64::engine::general_purpose::STANDARD.encode(sk.verifying_key().to_public_key_der().unwrap().as_bytes());
-    let (_, rs_ip) = send_json(&ctx.app, Method::POST, "/v1/auth/passkeys/register/start", Some(&ctx.token), None).await;
+    let spki =
+        base64::engine::general_purpose::STANDARD.encode(sk.verifying_key().to_public_key_der().unwrap().as_bytes());
+    let (_, rs_ip) =
+        send_json(&ctx.app, Method::POST, "/v1/auth/passkeys/register/start", Some(&ctx.token), None).await;
     let (st, _) = send_json(
         &ctx.app,
         Method::POST,
@@ -2031,7 +2083,8 @@ async fn hardening_round4_member_e2ee_key_atomic_vault_update_purge_state_hash_b
     )
     .await;
     assert_eq!(st, StatusCode::CREATED);
-    let (st, got_v) = send_json(&ctx.app, Method::GET, &format!("/v1/vaults/{ev_id}"), Some(&collab_dev.access_token), None).await;
+    let (st, got_v) =
+        send_json(&ctx.app, Method::GET, &format!("/v1/vaults/{ev_id}"), Some(&collab_dev.access_token), None).await;
     assert_eq!(st, StatusCode::OK, "{got_v}");
     assert_eq!(got_v["e2ee_wrapped_key"], "COLLAB_WRAPPED_KEY");
 
@@ -2046,7 +2099,8 @@ async fn hardening_round4_member_e2ee_key_atomic_vault_update_purge_state_hash_b
     )
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
-    let (st, pv_after) = send_json(&ctx.app, Method::GET, &format!("/v1/vaults/{}", pv.id), Some(&ctx.token), None).await;
+    let (st, pv_after) =
+        send_json(&ctx.app, Method::GET, &format!("/v1/vaults/{}", pv.id), Some(&ctx.token), None).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(pv_after["name"], "PlainOriginal");
     assert_eq!(pv_after["archived"], false);
@@ -2126,7 +2180,10 @@ async fn hardening_round4_member_e2ee_key_atomic_vault_update_purge_state_hash_b
     // Prune unrelated tombstoned blob `h_junk` first via GC so only live files + BVIR chunks exist.
     let _ = baper_server::gc::run_gc(&ctx.state.db, &ctx.state.blobs, 0, false).unwrap();
     let status = baper_server::ops::run_status(&ctx.state.db, &ctx.state.blobs, None).unwrap();
-    assert_eq!(status.orphan_blobs, 0, "BVIR chunks referenced by live vault must NOT be counted as orphans: {status:?}");
+    assert_eq!(
+        status.orphan_blobs, 0,
+        "BVIR chunks referenced by live vault must NOT be counted as orphans: {status:?}"
+    );
 
     // --- Fix #3: Streaming export aborts with stream error when a blob is missing instead of silently omitting ---
     ctx.state.blobs.delete(&h_keep).unwrap();
@@ -2142,7 +2199,10 @@ async fn hardening_round4_member_e2ee_key_atomic_vault_update_purge_state_hash_b
         )
         .await
         .unwrap();
-    assert!(resp_zip.into_body().collect().await.is_err(), "ZIP export must fail stream when a referenced blob is missing");
+    assert!(
+        resp_zip.into_body().collect().await.is_err(),
+        "ZIP export must fail stream when a referenced blob is missing"
+    );
 
     let resp_tar = ctx
         .app
@@ -2156,7 +2216,10 @@ async fn hardening_round4_member_e2ee_key_atomic_vault_update_purge_state_hash_b
         )
         .await
         .unwrap();
-    assert!(resp_tar.into_body().collect().await.is_err(), "tar.zst export must fail stream when a referenced blob is missing");
+    assert!(
+        resp_tar.into_body().collect().await.is_err(),
+        "tar.zst export must fail stream when a referenced blob is missing"
+    );
 
     // --- Password reset revokes active PATs and in-flight device pairings, and rejects suspended accounts ---
     let (st, pat_r) = send_json(
@@ -2179,14 +2242,13 @@ async fn hardening_round4_member_e2ee_key_atomic_vault_update_purge_state_hash_b
     .await;
     let p_code = ps["code"].as_str().unwrap().to_string();
     let p_id = ps["pairing_id"].as_str().unwrap().to_string();
-    let (st, _) = send_json(&ctx.app, Method::POST, "/v1/auth/pair/approve", Some(&ctx.token), Some(json!({"code": p_code}))).await;
+    let (st, _) =
+        send_json(&ctx.app, Method::POST, "/v1/auth/pair/approve", Some(&ctx.token), Some(json!({"code": p_code})))
+            .await;
     assert_eq!(st, StatusCode::OK);
 
-    let (reset_tok, _) = ctx
-        .state
-        .db
-        .with_conn(|c| baper_server::security::create_reset_token_sync(c, &ctx.user_id))
-        .unwrap();
+    let (reset_tok, _) =
+        ctx.state.db.with_conn(|c| baper_server::security::create_reset_token_sync(c, &ctx.user_id)).unwrap();
     let (st, _) = send_json(
         &ctx.app,
         Method::POST,
@@ -2197,7 +2259,8 @@ async fn hardening_round4_member_e2ee_key_atomic_vault_update_purge_state_hash_b
     .await;
     assert_eq!(st, StatusCode::NO_CONTENT);
     // Pre-reset PAT is now revoked (401) and approved pairing was wiped (404)!
-    let (st, _) = send_json(&ctx.app, Method::GET, &format!("/v1/vaults/{}/manifest", vb.id), Some(&pat_tok), None).await;
+    let (st, _) =
+        send_json(&ctx.app, Method::GET, &format!("/v1/vaults/{}/manifest", vb.id), Some(&pat_tok), None).await;
     assert_eq!(st, StatusCode::UNAUTHORIZED);
     let (st, _) = send_json(&ctx.app, Method::GET, &format!("/v1/auth/pair/{p_id}?code={p_code}"), None, None).await;
     assert_eq!(st, StatusCode::NOT_FOUND);
@@ -2220,4 +2283,98 @@ async fn hardening_round4_member_e2ee_key_atomic_vault_update_purge_state_hash_b
     )
     .await;
     assert_eq!(st, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn secret_key_versioning_and_rekey_rotation() {
+    use baper_server::security::{rekey_secrets_at_rest, SecretKeyRing};
+
+    let k1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let k2 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    // Start with NO secret key so legacy plaintext rows exist in SQLite.
+    let ctx = setup_with(|_| {});
+    let v = create_vault(&ctx, "RekeyVault", false).await;
+
+    // Seed a plaintext TOTP pending secret, a plaintext active TOTP secret (for another user), and a plaintext webhook.
+    let (st, wh) = send_json(
+        &ctx.app,
+        Method::POST,
+        &format!("/v1/vaults/{}/webhooks", v.id),
+        Some(&ctx.token),
+        Some(json!({"url": "https://hooks.example.com/plain"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let wh_id = wh["webhook"]["id"].as_str().unwrap().to_string();
+    let wh_plain = wh["secret"].as_str().unwrap().to_string();
+
+    ctx.state
+        .db
+        .with_conn(|c| {
+            c.execute(
+                "UPDATE users SET totp_secret = ?1, totp_pending_secret = ?2 WHERE id = ?3",
+                rusqlite::params!["JBSWY3DPEHPK3PXP", "KRUGS4ZANFZSAYJA", &ctx.user_id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    // Dry run under k1 reports 3 rows to re-encrypt without touching DB.
+    let ring1 = SecretKeyRing::from_config(Some(k1), "");
+    let dry = rekey_secrets_at_rest(&ctx.state.db, &ring1, true).unwrap();
+    assert_eq!(dry.totp_rekeyed, 1);
+    assert_eq!(dry.totp_pending_rekeyed, 1);
+    assert_eq!(dry.webhooks_rekeyed, 1);
+    assert_eq!(dry.already_current, 0);
+    let still_plain: String = ctx
+        .state
+        .db
+        .with_read_conn(|c| Ok(c.query_row("SELECT secret FROM vault_webhooks WHERE id = ?1", [&wh_id], |r| r.get(0))?))
+        .unwrap();
+    assert_eq!(still_plain, wh_plain);
+
+    // Apply under k1: all 3 rows become enc2:<kid1>:...
+    let apply1 = rekey_secrets_at_rest(&ctx.state.db, &ring1, false).unwrap();
+    assert_eq!(apply1.totp_rekeyed, 1);
+    assert_eq!(apply1.totp_pending_rekeyed, 1);
+    assert_eq!(apply1.webhooks_rekeyed, 1);
+
+    // Second run under k1 is idempotent (0 rekeyed, 3 already_current).
+    let idem = rekey_secrets_at_rest(&ctx.state.db, &ring1, false).unwrap();
+    assert_eq!(idem.totp_rekeyed, 0);
+    assert_eq!(idem.totp_pending_rekeyed, 0);
+    assert_eq!(idem.webhooks_rekeyed, 0);
+    assert_eq!(idem.already_current, 3);
+
+    // Rotate to k2 with k1 in BAPER_PREVIOUS_SECRET_KEYS.
+    let ring_rot = SecretKeyRing::from_config(Some(k2), k1);
+    let rot = rekey_secrets_at_rest(&ctx.state.db, &ring_rot, false).unwrap();
+    assert_eq!(rot.totp_rekeyed, 1);
+    assert_eq!(rot.totp_pending_rekeyed, 1);
+    assert_eq!(rot.webhooks_rekeyed, 1);
+    assert_ne!(rot.target_kid, apply1.target_kid);
+
+    // After removing k1, k2 alone decrypts every rotated row cleanly.
+    let ring2_only = SecretKeyRing::from_config(Some(k2), "");
+    let (totp_db, pend_db): (String, String) = ctx
+        .state
+        .db
+        .with_read_conn(|c| {
+            Ok(c.query_row("SELECT totp_secret, totp_pending_secret FROM users WHERE id = ?1", [&ctx.user_id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?)
+        })
+        .unwrap();
+    let wh_db: String = ctx
+        .state
+        .db
+        .with_read_conn(|c| Ok(c.query_row("SELECT secret FROM vault_webhooks WHERE id = ?1", [&wh_id], |r| r.get(0))?))
+        .unwrap();
+    assert!(totp_db.starts_with(&format!("enc2:{}:", rot.target_kid)));
+    assert!(pend_db.starts_with(&format!("enc2:{}:", rot.target_kid)));
+    assert!(wh_db.starts_with(&format!("enc2:{}:", rot.target_kid)));
+    assert_eq!(ring2_only.decrypt(&totp_db).unwrap(), "JBSWY3DPEHPK3PXP");
+    assert_eq!(ring2_only.decrypt(&pend_db).unwrap(), "KRUGS4ZANFZSAYJA");
+    assert_eq!(ring2_only.decrypt(&wh_db).unwrap(), wh_plain);
 }

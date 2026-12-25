@@ -38,14 +38,11 @@ pub async fn create_webhook(
         clean
     };
     let events_csv = events.join(",");
-    let path_prefix = req
-        .path_prefix
-        .as_deref()
-        .map(|p| p.trim().trim_start_matches('/').to_string())
-        .filter(|p| !p.is_empty());
+    let path_prefix =
+        req.path_prefix.as_deref().map(|p| p.trim().trim_start_matches('/').to_string()).filter(|p| !p.is_empty());
     let id = uuid::Uuid::new_v4().to_string();
     let secret = generate_token("whsec");
-    let secret_db = crate::security::encrypt_secret_at_rest(&secret, state.secret_key.as_ref())?;
+    let secret_db = state.secret_keys.encrypt(&secret)?;
     let now = now_ms();
 
     let webhook = state

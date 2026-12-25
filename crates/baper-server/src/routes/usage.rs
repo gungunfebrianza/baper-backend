@@ -86,21 +86,19 @@ pub async fn get_vault_breakdown(
                 [&vault_id],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
-            let trash_files: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM files WHERE vault_id = ?1 AND deleted = 1",
-                [&vault_id],
-                |r| r.get(0),
-            )?;
+            let trash_files: i64 =
+                conn.query_row("SELECT COUNT(*) FROM files WHERE vault_id = ?1 AND deleted = 1", [&vault_id], |r| {
+                    r.get(0)
+                })?;
             let snapshot_bytes: i64 = conn.query_row(
                 "SELECT COALESCE(SUM(size), 0) FROM vault_snapshots WHERE vault_id = ?1",
                 [&vault_id],
                 |r| r.get(0),
             )?;
-            let pending_uploads: i64 = conn.query_row(
-                "SELECT COALESCE(SUM(size), 0) FROM uploads WHERE vault_id = ?1",
-                [&vault_id],
-                |r| r.get(0),
-            )?;
+            let pending_uploads: i64 =
+                conn.query_row("SELECT COALESCE(SUM(size), 0) FROM uploads WHERE vault_id = ?1", [&vault_id], |r| {
+                    r.get(0)
+                })?;
             let uncommitted_blobs: i64 = conn.query_row(
                 "SELECT COALESCE(SUM(b.raw_size), 0)
                  FROM vault_blobs vb JOIN blobs b ON b.hash = vb.hash
@@ -124,7 +122,9 @@ pub async fn get_vault_breakdown(
                  LIMIT 10",
             )?;
             let largest_files = stmt
-                .query_map([&vault_id], |r| Ok(PathUsageItem { path: r.get(0)?, size: r.get(1)?, revisions: r.get(2)? }))?
+                .query_map([&vault_id], |r| {
+                    Ok(PathUsageItem { path: r.get(0)?, size: r.get(1)?, revisions: r.get(2)? })
+                })?
                 .collect::<Result<Vec<_>, _>>()?;
 
             Ok(VaultUsageBreakdown {

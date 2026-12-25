@@ -37,11 +37,10 @@ pub async fn head_seq(
         .db
         .run_read(move |conn| {
             verify_vault_role(conn, &vault_id, &auth.user_id, VaultRole::Viewer)?;
-            let row: (i64, String) = conn.query_row(
-                "SELECT latest_seq, state_hash FROM vaults WHERE id = ?1",
-                [&vault_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )?;
+            let row: (i64, String) =
+                conn.query_row("SELECT latest_seq, state_hash FROM vaults WHERE id = ?1", [&vault_id], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })?;
             Ok(row)
         })
         .await

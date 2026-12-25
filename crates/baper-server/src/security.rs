@@ -36,7 +36,48 @@ pub mod kind {
     pub const TOKEN_THEFT_SUSPECTED: &str = "token_theft_suspected";
 }
 
-const TOTP_ENC_PREFIX: &str = "enc1:";
+const SECRET_ENC_V1_PREFIX: &str = "enc1:";
+const SECRET_ENC_V2_PREFIX: &str = "enc2:";
+
+/// A parsed 32-byte at-rest encryption key paired with its deterministic non-secret 8-hex key ID.
+#[derive(Clone)]
+pub struct VersionedKey {
+    pub kid: String,
+    pub key: [u8; 32],
+}
+
+impl std::fmt::Debug for VersionedKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VersionedKey").field("kid", &self.kid).field("key", &"<redacted>").finish()
+    }
+}
+
+/// Keyring for envelope-encrypting sensitive DB values (TOTP secrets, vault webhook secrets)
+/// at rest with zero-downtime key rotation (`BAPER_SECRET_KEY` + `BAPER_PREVIOUS_SECRET_KEYS`).
+#[derive(Clone, Default)]
+pub struct SecretKeyRing {
+    pub primary: Option<VersionedKey>,
+    pub previous: Vec<VersionedKey>,
+}
+
+impl std::fmt::Debug for SecretKeyRing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecretKeyRing")
+            .field("primary_kid", &self.primary.as_ref().map(|k| k.kid.as_str()))
+            .field("previous_kids", &self.previous.iter().map(|k| k.kid.as_str()).collect::<Vec<_>>())
+            .finish()
+    }
+}
+
+/// Compute a deterministic, non-secret 8-char hex fingerprint for a 32-byte key.
+pub fn secret_key_id(key: &[u8; 32]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"baper-secret-kid-v1:");
+    h.update(key);
+    let digest = h.finalize();
+    hex::encode(&digest[..4])
+}
 
 /// Derive an optional 32-byte server secret key from config (`BAPER_SECRET_KEY`).
 pub fn parse_server_secret_key(raw: Option<&str>) -> Option<[u8; 32]> {
@@ -63,50 +104,224 @@ pub fn parse_server_secret_key(raw: Option<&str>) -> Option<[u8; 32]> {
     Some(out)
 }
 
-/// Envelope-encrypt a sensitive string (such as a TOTP secret) at rest using XChaCha20-Poly1305
-/// when `BAPER_SECRET_KEY` is configured. Returns the original string when no key is set.
-pub fn encrypt_secret_at_rest(plain: &str, key: Option<&[u8; 32]>) -> AppResult<String> {
-    let Some(k) = key else {
-        return Ok(plain.to_string());
-    };
-    use base64::Engine;
-    use chacha20poly1305::aead::{Aead, KeyInit, Payload};
-    use chacha20poly1305::{XChaCha20Poly1305, XNonce};
-    let cipher = XChaCha20Poly1305::new(k.into());
-    let mut nonce = [0u8; 24];
-    rand::rngs::OsRng.fill_bytes(&mut nonce);
-    let ct = cipher
-        .encrypt(XNonce::from_slice(&nonce), Payload { msg: plain.as_bytes(), aad: b"baper-totp-secret-v1" })
-        .map_err(|_| AppError::internal("failed to encrypt secret at rest"))?;
-    let mut raw = Vec::with_capacity(24 + ct.len());
-    raw.extend_from_slice(&nonce);
-    raw.extend_from_slice(&ct);
-    Ok(format!("{TOTP_ENC_PREFIX}{}", base64::engine::general_purpose::STANDARD.encode(raw)))
+impl SecretKeyRing {
+    /// Build a keyring from the primary key and a comma-separated list of previous keys.
+    pub fn from_config(primary_raw: Option<&str>, previous_csv: &str) -> Self {
+        let primary = parse_server_secret_key(primary_raw).map(|key| VersionedKey { kid: secret_key_id(&key), key });
+        let mut previous = Vec::new();
+        for part in previous_csv.split(',') {
+            if let Some(key) = parse_server_secret_key(Some(part)) {
+                let kid = secret_key_id(&key);
+                let dup_primary = primary.as_ref().is_some_and(|p| p.kid == kid);
+                let dup_prev = previous.iter().any(|p: &VersionedKey| p.kid == kid);
+                if !dup_primary && !dup_prev {
+                    previous.push(VersionedKey { kid, key });
+                }
+            }
+        }
+        Self { primary, previous }
+    }
+
+    /// Build a single-key keyring (compatibility helper).
+    pub fn from_single_key(key: Option<&[u8; 32]>) -> Self {
+        Self { primary: key.map(|k| VersionedKey { kid: secret_key_id(k), key: *k }), previous: Vec::new() }
+    }
+
+    pub fn primary_kid(&self) -> Option<&str> {
+        self.primary.as_ref().map(|k| k.kid.as_str())
+    }
+
+    /// Returns true if `stored` is already encrypted in `enc2:` format under the current primary key.
+    pub fn is_encrypted_with_primary(&self, stored: &str) -> bool {
+        let Some(p) = &self.primary else {
+            return false;
+        };
+        stored
+            .strip_prefix(SECRET_ENC_V2_PREFIX)
+            .and_then(|rest| rest.split_once(':'))
+            .is_some_and(|(kid, _)| kid == p.kid)
+    }
+
+    fn all_keys(&self) -> impl Iterator<Item = &VersionedKey> {
+        self.primary.iter().chain(self.previous.iter())
+    }
+
+    /// Envelope-encrypt `plain` with the primary key as `enc2:<kid>:<base64(nonce || ct)>`.
+    /// Returns `plain` unchanged when no primary key is configured.
+    pub fn encrypt(&self, plain: &str) -> AppResult<String> {
+        let Some(p) = &self.primary else {
+            return Ok(plain.to_string());
+        };
+        use base64::Engine;
+        use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+        use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+        let cipher = XChaCha20Poly1305::new((&p.key).into());
+        let mut nonce = [0u8; 24];
+        rand::rngs::OsRng.fill_bytes(&mut nonce);
+        let aad = format!("baper-secret-v2:{}", p.kid);
+        let ct = cipher
+            .encrypt(XNonce::from_slice(&nonce), Payload { msg: plain.as_bytes(), aad: aad.as_bytes() })
+            .map_err(|_| AppError::internal("failed to encrypt secret at rest"))?;
+        let mut raw = Vec::with_capacity(24 + ct.len());
+        raw.extend_from_slice(&nonce);
+        raw.extend_from_slice(&ct);
+        Ok(format!("{SECRET_ENC_V2_PREFIX}{}:{}", p.kid, base64::engine::general_purpose::STANDARD.encode(raw)))
+    }
+
+    /// Decrypt `enc2:<kid>:...`, legacy `enc1:...`, or legacy plaintext values using the keyring.
+    pub fn decrypt(&self, stored: &str) -> AppResult<String> {
+        use base64::Engine;
+        use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+        use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+
+        if let Some(rest) = stored.strip_prefix(SECRET_ENC_V2_PREFIX) {
+            let Some((kid, body)) = rest.split_once(':') else {
+                return Err(AppError::internal("malformed enc2 secret envelope"));
+            };
+            let Some(vk) = self.all_keys().find(|k| k.kid == kid) else {
+                return Err(AppError::internal(format!(
+                    "encrypted secret uses unknown key id '{kid}' (configure BAPER_SECRET_KEY or BAPER_PREVIOUS_SECRET_KEYS)"
+                )));
+            };
+            let raw = base64::engine::general_purpose::STANDARD
+                .decode(body)
+                .map_err(|_| AppError::internal("corrupt encrypted secret encoding"))?;
+            if raw.len() < 24 + 16 {
+                return Err(AppError::internal("truncated encrypted secret"));
+            }
+            let cipher = XChaCha20Poly1305::new((&vk.key).into());
+            let aad = format!("baper-secret-v2:{kid}");
+            let pt = cipher
+                .decrypt(XNonce::from_slice(&raw[..24]), Payload { msg: &raw[24..], aad: aad.as_bytes() })
+                .map_err(|_| AppError::internal("failed to decrypt enc2 secret at rest"))?;
+            return String::from_utf8(pt).map_err(|_| AppError::internal("decrypted secret is not UTF-8"));
+        }
+
+        if let Some(body) = stored.strip_prefix(SECRET_ENC_V1_PREFIX) {
+            let keys: Vec<&VersionedKey> = self.all_keys().collect();
+            if keys.is_empty() {
+                return Err(AppError::internal("encrypted secret in DB requires BAPER_SECRET_KEY to be configured"));
+            }
+            let raw = base64::engine::general_purpose::STANDARD
+                .decode(body)
+                .map_err(|_| AppError::internal("corrupt encrypted secret encoding"))?;
+            if raw.len() < 24 + 16 {
+                return Err(AppError::internal("truncated encrypted secret"));
+            }
+            for vk in keys {
+                let cipher = XChaCha20Poly1305::new((&vk.key).into());
+                if let Ok(pt) = cipher
+                    .decrypt(XNonce::from_slice(&raw[..24]), Payload { msg: &raw[24..], aad: b"baper-totp-secret-v1" })
+                {
+                    return String::from_utf8(pt).map_err(|_| AppError::internal("decrypted secret is not UTF-8"));
+                }
+            }
+            return Err(AppError::internal(
+                "failed to decrypt secret at rest (wrong BAPER_SECRET_KEY / BAPER_PREVIOUS_SECRET_KEYS?)",
+            ));
+        }
+
+        Ok(stored.to_string())
+    }
 }
 
-/// Decrypt a secret encrypted with [`encrypt_secret_at_rest`], transparently reading legacy
-/// plaintext values when no `enc1:` prefix is present.
+/// Envelope-encrypt a sensitive string at rest using XChaCha20-Poly1305 (`enc2:<kid>:...`)
+/// when `BAPER_SECRET_KEY` is configured. Returns the original string when no key is set.
+pub fn encrypt_secret_at_rest(plain: &str, key: Option<&[u8; 32]>) -> AppResult<String> {
+    SecretKeyRing::from_single_key(key).encrypt(plain)
+}
+
+/// Decrypt a secret encrypted with [`encrypt_secret_at_rest`] (`enc2:` or legacy `enc1:`),
+/// transparently reading legacy plaintext values when no prefix is present.
 pub fn decrypt_secret_at_rest(stored: &str, key: Option<&[u8; 32]>) -> AppResult<String> {
-    let Some(body) = stored.strip_prefix(TOTP_ENC_PREFIX) else {
-        return Ok(stored.to_string());
+    SecretKeyRing::from_single_key(key).decrypt(stored)
+}
+
+/// Summary of a `baper-backend rekey-secrets` run (contains no secret material).
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct RekeyReport {
+    pub target_kid: String,
+    pub dry_run: bool,
+    pub totp_rekeyed: usize,
+    pub totp_pending_rekeyed: usize,
+    pub webhooks_rekeyed: usize,
+    pub already_current: usize,
+}
+
+/// Re-encrypt all at-rest secrets (`users.totp_secret`, `users.totp_pending_secret`,
+/// `vault_webhooks.secret`) to `enc2:<primary_kid>:...` inside one atomic `IMMEDIATE` transaction.
+pub fn rekey_secrets_at_rest(db: &crate::db::Db, ring: &SecretKeyRing, dry_run: bool) -> AppResult<RekeyReport> {
+    let Some(primary) = &ring.primary else {
+        return Err(AppError::bad_request("BAPER_SECRET_KEY must be configured before running rekey-secrets"));
     };
-    let Some(k) = key else {
-        return Err(AppError::internal("encrypted secret in DB requires BAPER_SECRET_KEY to be configured"));
-    };
-    use base64::Engine;
-    use chacha20poly1305::aead::{Aead, KeyInit, Payload};
-    use chacha20poly1305::{XChaCha20Poly1305, XNonce};
-    let raw = base64::engine::general_purpose::STANDARD
-        .decode(body)
-        .map_err(|_| AppError::internal("corrupt encrypted secret encoding"))?;
-    if raw.len() < 24 + 16 {
-        return Err(AppError::internal("truncated encrypted secret"));
-    }
-    let cipher = XChaCha20Poly1305::new(k.into());
-    let pt = cipher
-        .decrypt(XNonce::from_slice(&raw[..24]), Payload { msg: &raw[24..], aad: b"baper-totp-secret-v1" })
-        .map_err(|_| AppError::internal("failed to decrypt secret at rest (wrong BAPER_SECRET_KEY?)"))?;
-    String::from_utf8(pt).map_err(|_| AppError::internal("decrypted secret is not UTF-8"))
+    let target_kid = primary.kid.clone();
+    db.with_conn(|conn| {
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut totp_rekeyed = 0usize;
+        let mut totp_pending_rekeyed = 0usize;
+        let mut webhooks_rekeyed = 0usize;
+        let mut already_current = 0usize;
+
+        let users: Vec<(String, Option<String>, Option<String>)> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, totp_secret, totp_pending_secret FROM users
+                 WHERE totp_secret IS NOT NULL OR totp_pending_secret IS NOT NULL",
+            )?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+
+        for (uid, totp_sec, pending_sec) in users {
+            if let Some(val) = totp_sec {
+                if ring.is_encrypted_with_primary(&val) {
+                    already_current += 1;
+                } else {
+                    let pt = ring.decrypt(&val)?;
+                    let ct = ring.encrypt(&pt)?;
+                    if !dry_run {
+                        tx.execute("UPDATE users SET totp_secret = ?1 WHERE id = ?2", params![ct, &uid])?;
+                    }
+                    totp_rekeyed += 1;
+                }
+            }
+            if let Some(val) = pending_sec {
+                if ring.is_encrypted_with_primary(&val) {
+                    already_current += 1;
+                } else {
+                    let pt = ring.decrypt(&val)?;
+                    let ct = ring.encrypt(&pt)?;
+                    if !dry_run {
+                        tx.execute("UPDATE users SET totp_pending_secret = ?1 WHERE id = ?2", params![ct, &uid])?;
+                    }
+                    totp_pending_rekeyed += 1;
+                }
+            }
+        }
+
+        let webhooks: Vec<(String, String)> = {
+            let mut stmt = tx.prepare("SELECT id, secret FROM vault_webhooks")?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+
+        for (wid, sec) in webhooks {
+            if ring.is_encrypted_with_primary(&sec) {
+                already_current += 1;
+            } else {
+                let pt = ring.decrypt(&sec)?;
+                let ct = ring.encrypt(&pt)?;
+                if !dry_run {
+                    tx.execute("UPDATE vault_webhooks SET secret = ?1 WHERE id = ?2", params![ct, &wid])?;
+                }
+                webhooks_rekeyed += 1;
+            }
+        }
+
+        if !dry_run {
+            tx.commit()?;
+        }
+        Ok(RekeyReport { target_kid, dry_run, totp_rekeyed, totp_pending_rekeyed, webhooks_rekeyed, already_current })
+    })
 }
 
 /// Request context stored with an event.
@@ -377,7 +592,8 @@ pub struct ResetDone {
 pub fn confirm_reset_sync(conn: &mut Connection, email: &str, token: &str, new_hash: &str) -> AppResult<ResetDone> {
     let invalid = || AppError::unauthorized("invalid or expired password reset token");
     let tx = conn.transaction()?;
-    let row: Option<(String, String, i64, Option<i64>, Option<i64>)> = tx
+    type ResetRow = (String, String, i64, Option<i64>, Option<i64>);
+    let row: Option<ResetRow> = tx
         .query_row(
             "SELECT r.user_id, u.email, r.expires_at, r.used_at, u.suspended_at
              FROM password_resets r JOIN users u ON u.id = r.user_id
@@ -508,6 +724,62 @@ mod tests {
         assert!(m.contains("Subject: Hithere\r\n"));
         assert!(m.ends_with("\r\n\r\nline1\r\nline2"));
         assert_eq!(m.matches("\r\nBcc:").count(), 0);
+    }
+
+    #[test]
+    fn secret_keyring_versions_rotates_and_redacts_debug() {
+        let k1_hex = "1111111111111111111111111111111111111111111111111111111111111111";
+        let k2_hex = "2222222222222222222222222222222222222222222222222222222222222222";
+        let ring1 = SecretKeyRing::from_config(Some(k1_hex), "");
+        let kid1 = ring1.primary_kid().unwrap().to_string();
+        assert_eq!(kid1.len(), 8);
+
+        // Debug output never contains raw key hex.
+        let dbg = format!("{ring1:?}");
+        assert!(!dbg.contains("11111111"));
+        assert!(dbg.contains(&kid1));
+
+        // Encrypt produces enc2:<kid1>:... and decrypts cleanly.
+        let ct2 = ring1.encrypt("JBSWY3DPEHPK3PXP").unwrap();
+        assert!(ct2.starts_with(&format!("enc2:{kid1}:")));
+        assert!(ring1.is_encrypted_with_primary(&ct2));
+        assert_eq!(ring1.decrypt(&ct2).unwrap(), "JBSWY3DPEHPK3PXP");
+
+        // Legacy plaintext transparently decrypts.
+        assert_eq!(ring1.decrypt("LEGACYPLAINTEXT").unwrap(), "LEGACYPLAINTEXT");
+        assert!(!ring1.is_encrypted_with_primary("LEGACYPLAINTEXT"));
+
+        // Legacy enc1: format (with AAD b"baper-totp-secret-v1") transparently decrypts across rotation.
+        use base64::Engine;
+        use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+        use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+        let k1_bytes = parse_server_secret_key(Some(k1_hex)).unwrap();
+        let nonce = [7u8; 24];
+        let legacy_ct = XChaCha20Poly1305::new((&k1_bytes).into())
+            .encrypt(XNonce::from_slice(&nonce), Payload { msg: b"whsec_legacy", aad: b"baper-totp-secret-v1" })
+            .unwrap();
+        let mut legacy_raw = nonce.to_vec();
+        legacy_raw.extend_from_slice(&legacy_ct);
+        let enc1 = format!("enc1:{}", base64::engine::general_purpose::STANDARD.encode(legacy_raw));
+        assert_eq!(ring1.decrypt(&enc1).unwrap(), "whsec_legacy");
+        assert!(!ring1.is_encrypted_with_primary(&enc1));
+
+        // Rotation: k2 primary + k1 previous decrypts both enc2:<kid1> and enc1, encrypts as enc2:<kid2>.
+        let ring_rot = SecretKeyRing::from_config(Some(k2_hex), k1_hex);
+        let kid2 = ring_rot.primary_kid().unwrap().to_string();
+        assert_ne!(kid1, kid2);
+        assert_eq!(ring_rot.decrypt(&ct2).unwrap(), "JBSWY3DPEHPK3PXP");
+        assert_eq!(ring_rot.decrypt(&enc1).unwrap(), "whsec_legacy");
+        assert!(!ring_rot.is_encrypted_with_primary(&ct2));
+        let ct2_new = ring_rot.encrypt("JBSWY3DPEHPK3PXP").unwrap();
+        assert!(ct2_new.starts_with(&format!("enc2:{kid2}:")));
+        assert!(ring_rot.is_encrypted_with_primary(&ct2_new));
+
+        // Without k1 in previous, decrypting enc2:<kid1> returns a clear error naming kid1.
+        let ring2_only = SecretKeyRing::from_config(Some(k2_hex), "");
+        let err = ring2_only.decrypt(&ct2).unwrap_err();
+        assert!(err.to_string().contains(&kid1));
+        assert_eq!(ring2_only.decrypt(&ct2_new).unwrap(), "JBSWY3DPEHPK3PXP");
     }
 
     #[test]

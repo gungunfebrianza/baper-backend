@@ -134,7 +134,14 @@ impl S3Config {
         let url = self.presign_at("PUT", key, 300, Utc::now());
         Self::run_curl_with_url(
             &url,
-            &[OsStr::new("-m"), OsStr::new("300"), OsStr::new("-X"), OsStr::new("PUT"), OsStr::new("-T"), local_path.as_os_str()],
+            &[
+                OsStr::new("-m"),
+                OsStr::new("300"),
+                OsStr::new("-X"),
+                OsStr::new("PUT"),
+                OsStr::new("-T"),
+                local_path.as_os_str(),
+            ],
             Duration::from_secs(310),
             "S3 PUT",
         )
@@ -175,7 +182,11 @@ impl S3Config {
     }
 
     /// Hydrate blob `hash` from S3/R2 back into the local `BlobStore`, verifying SHA-256.
-    pub async fn hydrate_to_store(&self, hash: &str, store: &crate::blobs::BlobStore) -> AppResult<crate::blobs::StoredBlob> {
+    pub async fn hydrate_to_store(
+        &self,
+        hash: &str,
+        store: &crate::blobs::BlobStore,
+    ) -> AppResult<crate::blobs::StoredBlob> {
         let tmp = store.root().join(".tmp").join(format!("{}.s3get", uuid::Uuid::new_v4()));
         let _guard = crate::blobs::TempFileGuard(tmp.clone());
         let key = self.object_key(hash);

@@ -1,5 +1,5 @@
 # Production stack on a VPS whose host nginx terminates TLS (see nginx/baper-backend.conf.example).
-# Mirrors the live /opt/baper/docker-compose.yml on laporin.sivad.web.id (2026-12-13).
+# Mirrors the live /opt/baper/docker-compose.yml on laporin.sivad.web.id.
 #
 # Install as /opt/baper/docker-compose.yml with the server source (git archive) in /opt/baper/src.
 # The project name is pinned to "baper", so the data volume is `baper_baper_data` whatever the
@@ -40,6 +40,19 @@ services:
       # JSON POST when a backup / integrity check fails (Slack/Discord/ntfy-compatible text).
       BAPER_ALERT_WEBHOOK: "${BAPER_ALERT_WEBHOOK:-}"
       BAPER_METRICS_TOKEN: "${BAPER_METRICS_TOKEN:-}"
+      # WebAuthn Relying Party ID for Passkeys (must match the public HTTPS host).
+      BAPER_RP_ID: "${BAPER_RP_ID:-laporin.sivad.web.id}"
+      # 32-byte hex master key in /opt/baper/.env (chmod 600) for TOTP & webhook secrets at rest.
+      # Keep an offline backup of this key alongside DB backups; use BAPER_PREVIOUS_SECRET_KEYS
+      # + `baper-backend rekey-secrets` for zero-downtime rotation (see RUNBOOK.md).
+      BAPER_SECRET_KEY: "${BAPER_SECRET_KEY:-}"
+      BAPER_PREVIOUS_SECRET_KEYS: "${BAPER_PREVIOUS_SECRET_KEYS:-}"
+      # Store chunk-composed blobs virtually as tiny BVIR recipes (zero duplication + O(log K) seeks).
+      BAPER_VIRTUAL_COMPOSE: "${BAPER_VIRTUAL_COMPOSE:-true}"
+      # Optional admin API & inline micro-blob ceiling (disabled by default).
+      BAPER_ADMIN_TOKEN: "${BAPER_ADMIN_TOKEN:-}"
+      BAPER_ADMIN_ALLOW: "${BAPER_ADMIN_ALLOW:-}"
+      BAPER_INLINE_BLOB_MAX_BYTES: "${BAPER_INLINE_BLOB_MAX_BYTES:-0}"
       MALLOC_ARENA_MAX: "2"
       # Mail (password reset codes, new-device notices) through the postfix relay of the
       # sivad-messenger stack (network alias "postfix"; it relays for sender domain sivad.web.id).

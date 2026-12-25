@@ -41,7 +41,7 @@ pub async fn me(State(state): State<AppState>, auth: AuthContext) -> AppResult<J
 pub async fn totp_setup(State(state): State<AppState>, auth: AuthContext) -> AppResult<Json<TotpSetupResponse>> {
     auth.require_device_session()?;
     let secret = totp::generate_secret();
-    let secret_db = security::encrypt_secret_at_rest(&secret, state.secret_key.as_ref())?;
+    let secret_db = state.secret_keys.encrypt(&secret)?;
     let uid = auth.user_id.clone();
     state
         .db
@@ -72,7 +72,7 @@ pub async fn totp_enable(
     Json(req): Json<TotpEnableRequest>,
 ) -> AppResult<Json<TotpEnableResponse>> {
     let uid = auth.user_id.clone();
-    let secret_key = state.secret_key;
+    let secret_keys = state.secret_keys.clone();
     let codes = state
         .db
         .run(move |conn| {
@@ -91,7 +91,7 @@ pub async fn totp_enable(
             let Some(pending_stored) = pending else {
                 return Err(AppError::bad_request("start with POST /v1/auth/2fa/setup"));
             };
-            let pending = security::decrypt_secret_at_rest(&pending_stored, secret_key.as_ref())?;
+            let pending = secret_keys.decrypt(&pending_stored)?;
             let now = u64::try_from(crate::db::now_secs()).unwrap_or(0);
             let Some(step) = totp::verify(&pending, &req.code, now, None) else {
                 return Err(security::totp_invalid_error());
@@ -126,7 +126,7 @@ pub async fn totp_disable(
     guard_check(&state, &email, &ip)?;
     let db = state.db.clone();
     let uid = auth.user_id.clone();
-    let secret_key = state.secret_key;
+    let secret_keys = state.secret_keys.clone();
     let res = state
         .run_argon2(move || -> AppResult<()> {
             let (pw_hash, secret): (String, Option<String>) = db.with_read_conn(|conn| {
@@ -140,7 +140,7 @@ pub async fn totp_disable(
             let Some(stored_secret) = secret else {
                 return Err(AppError::new(ErrorCode::TotpNotEnabled, "two-factor authentication is not enabled"));
             };
-            let secret = security::decrypt_secret_at_rest(&stored_secret, secret_key.as_ref())?;
+            let secret = secret_keys.decrypt(&stored_secret)?;
             db.with_conn(|conn| {
                 let tx = conn.transaction()?;
                 security::verify_second_factor(&tx, &uid, &secret, &req.code)?;
