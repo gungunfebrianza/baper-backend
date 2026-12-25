@@ -2,22 +2,25 @@ use crate::auth::{vault_member_user_ids, verify_vault_role, AuthContext};
 use crate::db::now_ms;
 use crate::error::{AppError, AppResult, ErrorCode, ResultExt};
 use crate::idempotency;
-use crate::routes::blobs::blob_available;
+use crate::routes::blobs::{blob_available, record_blob};
 use crate::routes::coded;
 use crate::state::AppState;
+use crate::state_hash;
 use axum::extract::{Path, Query, State};
 use axum::http::header::{ETAG, IF_NONE_MATCH};
-use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use baper_sync_proto::paths::{case_fold_key, normalize_e2ee_vault_path, normalize_vault_path};
 use baper_sync_proto::rules::is_always_excluded;
 use baper_sync_proto::{
-    is_valid_sha256, CommitOp, CommitPreflightResponse, CommitRequest, CommitResponse, CommittedFile, ConflictDetail,
-    FileEntry, ManifestResponse, QuotaInfo, VaultRole, WsEvent, MAX_CLIENT_META_BYTES,
+    is_valid_sha256, sha256_hex, CommitOp, CommitPreflightResponse, CommitRequest, CommitResponse, CommittedFile,
+    ConflictDetail, FileEntry, ManifestResponse, QuotaInfo, VaultRole, WsEvent, MAX_CLIENT_META_BYTES,
 };
+use base64::Engine;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Deserialize;
+use std::collections::HashMap;
 
 const MAX_COMMIT_OPS: usize = 500;
 const MAX_MANIFEST_PAGE_LIMIT: usize = 5_000;
@@ -33,6 +36,8 @@ pub struct ManifestQuery {
     pub after: Option<String>,
     /// Optional page size (1..=5000); when omitted, the full manifest is returned as before.
     pub limit: Option<usize>,
+    /// Optional path prefix for sparse/selective sync (`feature: sparse_sync`).
+    pub prefix: Option<String>,
 }
 
 fn etag_matches(if_none_match: &str, etag: &str) -> bool {
@@ -43,8 +48,9 @@ fn etag_matches(if_none_match: &str, etag: &str) -> bool {
     })
 }
 
-/// `GET /v1/vaults/{id}/manifest` — full (or cursor-paginated) vault snapshot at current `seq`.
-/// Sends `ETag: "seq-<N>"` and honours `If-None-Match` (`304 Not Modified`, zero row scan).
+/// `GET /v1/vaults/{id}/manifest` — full (or cursor-paginated / prefix-filtered) vault snapshot
+/// at current `seq`, or historical point-in-time (`?at=<unix ms>`).
+/// Sends `ETag: "seq-<N>"`, `X-Vault-State-Hash`, and honours `If-None-Match` (`304 Not Modified`).
 pub async fn get_manifest(
     State(state): State<AppState>,
     auth: AuthContext,
@@ -52,6 +58,11 @@ pub async fn get_manifest(
     Query(q): Query<ManifestQuery>,
     headers: HeaderMap,
 ) -> AppResult<Response> {
+    auth.check_scope(&vault_id, VaultRole::Viewer, q.prefix.as_deref())?;
+    let page_limit = q.limit.map(|l| l.clamp(1, MAX_MANIFEST_PAGE_LIMIT));
+    let after = q.after.unwrap_or_default();
+    let prefix = q.prefix.map(|p| p.trim().trim_start_matches('/').to_string()).filter(|p| !p.is_empty());
+
     if let Some(at) = q.at {
         let oldest = now_ms() - (state.config.retention_days as i64) * 24 * 3600 * 1000;
         if at < oldest {
@@ -65,7 +76,7 @@ pub async fn get_manifest(
             .db
             .run_read(move |conn| {
                 verify_vault_role(conn, &vault_id, &auth.user_id, VaultRole::Viewer)?;
-                manifest_at(conn, vault_id, at, include_deleted)
+                manifest_at(conn, vault_id, at, include_deleted, &after, page_limit, prefix.as_deref())
             })
             .await
             .context("get_manifest: load historical manifest")?;
@@ -73,25 +84,27 @@ pub async fn get_manifest(
     }
 
     let if_none_match = headers.get(IF_NONE_MATCH).and_then(|v| v.to_str().ok()).map(str::to_string);
-    let paginated = q.limit.is_some() || q.after.is_some();
-    let page_limit = q.limit.map(|l| l.clamp(1, MAX_MANIFEST_PAGE_LIMIT));
-    let after = q.after.unwrap_or_default();
+    let paginated = page_limit.is_some() || !after.is_empty() || prefix.is_some();
     let include_deleted = q.include_deleted;
 
     enum ManifestOutcome {
-        NotModified(String),
-        Full(ManifestResponse, Option<String>),
+        NotModified(String, String),
+        Full(ManifestResponse, Option<String>, String),
     }
 
     let outcome = state
         .db
         .run_read(move |conn| -> AppResult<ManifestOutcome> {
             verify_vault_role(conn, &vault_id, &auth.user_id, VaultRole::Viewer)?;
-            let seq: i64 = conn.query_row("SELECT latest_seq FROM vaults WHERE id = ?1", [&vault_id], |r| r.get(0))?;
+            let (seq, st_hash): (i64, String) = conn.query_row(
+                "SELECT latest_seq, state_hash FROM vaults WHERE id = ?1",
+                [&vault_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
             let etag = if !paginated {
                 let tag = format!("\"seq-{seq}{}\"", if include_deleted { "-all" } else { "" });
                 if if_none_match.as_deref().is_some_and(|inm| etag_matches(inm, &tag)) {
-                    return Ok(ManifestOutcome::NotModified(tag));
+                    return Ok(ManifestOutcome::NotModified(tag, st_hash));
                 }
                 Some(tag)
             } else {
@@ -112,18 +125,34 @@ pub async fn get_manifest(
                 })
             };
 
+            let pref_like = prefix.as_deref().map(|p| format!("{}%", p.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")));
             let (files, has_more, next_cursor) = if let Some(limit) = page_limit {
-                let sql = if include_deleted {
-                    "SELECT path, rev, hash, size, mtime_ms, deleted, updated_by, updated_at, meta
-                     FROM files WHERE vault_id = ?1 AND path > ?2 ORDER BY path ASC LIMIT ?3"
-                } else {
-                    "SELECT path, rev, hash, size, mtime_ms, deleted, updated_by, updated_at, meta
-                     FROM files WHERE vault_id = ?1 AND deleted = 0 AND path > ?2 ORDER BY path ASC LIMIT ?3"
+                let sql = match (include_deleted, pref_like.is_some()) {
+                    (true, true) => {
+                        "SELECT path, rev, hash, size, mtime_ms, deleted, updated_by, updated_at, meta
+                         FROM files WHERE vault_id = ?1 AND path > ?2 AND path LIKE ?3 ESCAPE '\\' ORDER BY path ASC LIMIT ?4"
+                    }
+                    (false, true) => {
+                        "SELECT path, rev, hash, size, mtime_ms, deleted, updated_by, updated_at, meta
+                         FROM files WHERE vault_id = ?1 AND deleted = 0 AND path > ?2 AND path LIKE ?3 ESCAPE '\\' ORDER BY path ASC LIMIT ?4"
+                    }
+                    (true, false) => {
+                        "SELECT path, rev, hash, size, mtime_ms, deleted, updated_by, updated_at, meta
+                         FROM files WHERE vault_id = ?1 AND path > ?2 ORDER BY path ASC LIMIT ?3"
+                    }
+                    (false, false) => {
+                        "SELECT path, rev, hash, size, mtime_ms, deleted, updated_by, updated_at, meta
+                         FROM files WHERE vault_id = ?1 AND deleted = 0 AND path > ?2 ORDER BY path ASC LIMIT ?3"
+                    }
                 };
-                let mut stmt = conn.prepare(sql)?;
-                let mut rows = stmt
-                    .query_map(params![&vault_id, &after, (limit + 1) as i64], map_row)?
-                    .collect::<Result<Vec<_>, _>>()?;
+                let mut stmt = conn.prepare_cached(sql)?;
+                let mut rows = if let Some(ref pl) = pref_like {
+                    stmt.query_map(params![&vault_id, &after, pl, (limit + 1) as i64], map_row)?
+                        .collect::<Result<Vec<_>, _>>()?
+                } else {
+                    stmt.query_map(params![&vault_id, &after, (limit + 1) as i64], map_row)?
+                        .collect::<Result<Vec<_>, _>>()?
+                };
                 let more = rows.len() > limit;
                 if more {
                     rows.truncate(limit);
@@ -131,35 +160,60 @@ pub async fn get_manifest(
                 let cursor = if more { rows.last().map(|f| f.path.clone()) } else { None };
                 (rows, Some(more), cursor)
             } else {
-                let sql = if include_deleted {
-                    "SELECT path, rev, hash, size, mtime_ms, deleted, updated_by, updated_at, meta
-                     FROM files WHERE vault_id = ?1 AND path > ?2 ORDER BY path ASC"
-                } else {
-                    "SELECT path, rev, hash, size, mtime_ms, deleted, updated_by, updated_at, meta
-                     FROM files WHERE vault_id = ?1 AND deleted = 0 AND path > ?2 ORDER BY path ASC"
+                let sql = match (include_deleted, pref_like.is_some()) {
+                    (true, true) => {
+                        "SELECT path, rev, hash, size, mtime_ms, deleted, updated_by, updated_at, meta
+                         FROM files WHERE vault_id = ?1 AND path > ?2 AND path LIKE ?3 ESCAPE '\\' ORDER BY path ASC"
+                    }
+                    (false, true) => {
+                        "SELECT path, rev, hash, size, mtime_ms, deleted, updated_by, updated_at, meta
+                         FROM files WHERE vault_id = ?1 AND deleted = 0 AND path > ?2 AND path LIKE ?3 ESCAPE '\\' ORDER BY path ASC"
+                    }
+                    (true, false) => {
+                        "SELECT path, rev, hash, size, mtime_ms, deleted, updated_by, updated_at, meta
+                         FROM files WHERE vault_id = ?1 AND path > ?2 ORDER BY path ASC"
+                    }
+                    (false, false) => {
+                        "SELECT path, rev, hash, size, mtime_ms, deleted, updated_by, updated_at, meta
+                         FROM files WHERE vault_id = ?1 AND deleted = 0 AND path > ?2 ORDER BY path ASC"
+                    }
                 };
-                let mut stmt = conn.prepare(sql)?;
-                let rows = stmt.query_map(params![&vault_id, &after], map_row)?.collect::<Result<Vec<_>, _>>()?;
+                let mut stmt = conn.prepare_cached(sql)?;
+                let rows = if let Some(ref pl) = pref_like {
+                    stmt.query_map(params![&vault_id, &after, pl], map_row)?.collect::<Result<Vec<_>, _>>()?
+                } else {
+                    stmt.query_map(params![&vault_id, &after], map_row)?.collect::<Result<Vec<_>, _>>()?
+                };
                 (rows, None, None)
             };
-            Ok(ManifestOutcome::Full(ManifestResponse { vault_id, seq, files, has_more, next_cursor }, etag))
+            Ok(ManifestOutcome::Full(ManifestResponse { vault_id, seq, files, has_more, next_cursor }, etag, st_hash))
         })
         .await
         .context("get_manifest: load manifest")?;
 
     match outcome {
-        ManifestOutcome::NotModified(tag) => {
+        ManifestOutcome::NotModified(tag, st_hash) => {
             let mut resp = StatusCode::NOT_MODIFIED.into_response();
             if let Ok(v) = HeaderValue::from_str(&tag) {
                 resp.headers_mut().insert(ETAG, v);
             }
+            if !st_hash.is_empty() {
+                if let Ok(v) = HeaderValue::from_str(&st_hash) {
+                    resp.headers_mut().insert(HeaderName::from_static("x-vault-state-hash"), v);
+                }
+            }
             Ok(resp)
         }
-        ManifestOutcome::Full(body, etag) => {
+        ManifestOutcome::Full(body, etag, st_hash) => {
             let mut resp = Json(body).into_response();
             if let Some(tag) = etag {
                 if let Ok(v) = HeaderValue::from_str(&tag) {
                     resp.headers_mut().insert(ETAG, v);
+                }
+            }
+            if !st_hash.is_empty() {
+                if let Ok(v) = HeaderValue::from_str(&st_hash) {
+                    resp.headers_mut().insert(HeaderName::from_static("x-vault-state-hash"), v);
                 }
             }
             Ok(resp)
@@ -167,34 +221,41 @@ pub async fn get_manifest(
     }
 }
 
-/// The vault as it was at `at` (Unix ms): for every path its newest revision recorded at or
-/// before `at`. Complete for any `at` inside the retention window, because GC keeps each
-/// path's newest pre-cutoff revision. `seq` is the newest change at or before `at` still in
-/// the log (it can be lower than it was when nothing changed between the GC cutoff and
-/// `at`). Restore files from it with `POST /v1/vaults/{id}/restore` using the returned `rev`s.
-fn manifest_at(conn: &Connection, vault_id: String, at: i64, include_deleted: bool) -> AppResult<ManifestResponse> {
+/// The vault as it was at `at` (Unix ms): uses a single-pass `ROW_NUMBER()` window query
+/// backed by `idx_revisions_vault_created_path` (O(N log N) instead of O(N²) correlated subquery)
+/// and supports cursor pagination + sparse prefix filtering.
+pub(crate) fn manifest_at(
+    conn: &Connection,
+    vault_id: String,
+    at: i64,
+    include_deleted: bool,
+    after: &str,
+    page_limit: Option<usize>,
+    prefix: Option<&str>,
+) -> AppResult<ManifestResponse> {
     let seq: i64 = conn.query_row(
         "SELECT COALESCE(MAX(seq), 0) FROM changes WHERE vault_id = ?1 AND created_at <= ?2",
         params![&vault_id, at],
         |r| r.get(0),
     )?;
-    let mut stmt = conn.prepare(
-        "SELECT r.path, r.rev, r.hash, r.size, r.mtime_ms, r.deleted, r.device_id, r.created_at, r.meta
-         FROM revisions r
-         WHERE r.vault_id = ?1 AND r.created_at <= ?2
-           AND r.id = (SELECT r2.id FROM revisions r2
-                       WHERE r2.vault_id = r.vault_id AND r2.path = r.path AND r2.created_at <= ?2
-                       ORDER BY r2.rev DESC, r2.id DESC LIMIT 1)
-         ORDER BY r.path ASC",
+    let mut stmt = conn.prepare_cached(
+        "WITH ranked AS (
+             SELECT path, rev, hash, size, mtime_ms, deleted, device_id, created_at, meta,
+                    ROW_NUMBER() OVER (PARTITION BY path ORDER BY rev DESC, id DESC) AS rn
+             FROM revisions
+             WHERE vault_id = ?1 AND created_at <= ?2
+         )
+         SELECT path, rev, hash, size, mtime_ms, deleted, device_id, created_at, meta
+         FROM ranked
+         WHERE rn = 1 AND path > ?3
+         ORDER BY path ASC",
     )?;
-    let files = stmt
-        .query_map(params![&vault_id, at], |r| {
+    let mut files: Vec<FileEntry> = stmt
+        .query_map(params![&vault_id, at, after], |r| {
             let deleted = r.get::<_, i64>(5)? != 0;
             Ok(FileEntry {
                 path: r.get(0)?,
                 rev: r.get(1)?,
-                // Tombstone revisions keep the previous hash for undelete; a manifest
-                // entry for a deleted file has none.
                 hash: if deleted { String::new() } else { r.get(2)? },
                 size: if deleted { 0 } else { r.get(3)? },
                 mtime_ms: r.get(4)?,
@@ -204,9 +265,24 @@ fn manifest_at(conn: &Connection, vault_id: String, at: i64, include_deleted: bo
                 meta: if deleted { None } else { r.get(8)? },
             })
         })?
-        .filter(|e| include_deleted || e.as_ref().map_or(true, |f| !f.deleted))
+        .filter(|e| {
+            e.as_ref().map_or(true, |f| {
+                (include_deleted || !f.deleted) && prefix.is_none_or(|p| f.path.starts_with(p))
+            })
+        })
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(ManifestResponse { vault_id, seq, files, has_more: None, next_cursor: None })
+
+    let (has_more, next_cursor) = if let Some(limit) = page_limit {
+        let more = files.len() > limit;
+        if more {
+            files.truncate(limit);
+        }
+        let cursor = if more { files.last().map(|f| f.path.clone()) } else { None };
+        (Some(more), cursor)
+    } else {
+        (None, None)
+    };
+    Ok(ManifestResponse { vault_id, seq, files, has_more, next_cursor })
 }
 
 /// Whether `vault_id` is an E2EE vault (its paths are cipher text).
@@ -225,7 +301,7 @@ pub(crate) fn normalize_path_for(raw: &str, e2ee: bool) -> AppResult<String> {
 
 /// Normalize a path that a commit writes to; on plaintext vaults also refuse the
 /// hard-excluded set (`.git/`, `.baper/cache/`, ...) that no client ever syncs.
-fn validate_write_path(raw: &str, e2ee: bool) -> AppResult<String> {
+pub(crate) fn validate_write_path(raw: &str, e2ee: bool) -> AppResult<String> {
     let path = normalize_path_for(raw, e2ee)?;
     if !e2ee && is_always_excluded(&path) {
         return Err(coded::path_excluded(&path));
@@ -238,8 +314,6 @@ fn validate_write_path(raw: &str, e2ee: bool) -> AppResult<String> {
 fn base_rev_matches(cur: Option<&CurrentRow>, base_rev: i64, recreate_ok: bool) -> bool {
     match cur {
         None => base_rev == 0,
-        // A purged tombstone also accepts 0 for deletes: before GC removed its row the
-        // path looked unknown to devices that never saw it, and they may delete with 0.
         Some(c) if c.deleted && (recreate_ok || c.purged) => base_rev == 0 || base_rev == c.rev,
         Some(c) => base_rev == c.rev,
     }
@@ -256,26 +330,39 @@ fn validate_meta(meta: Option<String>, path: &str) -> AppResult<Option<String>> 
     }
 }
 
-/// A validated commit op; renames are flattened into Delete(from) + Put(to).
+/// A validated commit op; renames preserve `prev_path` lineage and `op` kind.
 enum FlatOp {
-    Put { path: String, base_rev: i64, hash: String, size: i64, mtime_ms: i64, meta: Option<String> },
-    Delete { path: String, base_rev: i64 },
+    Put {
+        path: String,
+        base_rev: i64,
+        hash: String,
+        size: i64,
+        mtime_ms: i64,
+        meta: Option<String>,
+        prev_path: Option<String>,
+        op_kind: &'static str,
+    },
+    Delete {
+        path: String,
+        base_rev: i64,
+        op_kind: &'static str,
+    },
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct CurrentRow {
     pub rev: i64,
     pub hash: String,
     pub size: i64,
     pub deleted: bool,
-    /// Synthetic tombstone of a path whose row GC purged (see [`fetch_file_or_purged`]).
     pub purged: bool,
+    pub updated_by: Option<String>,
+    pub updated_at: i64,
+    pub meta: Option<String>,
 }
 
 /// The path's current row or, when garbage collection purged its tombstone, a synthetic
-/// tombstone at the last revision the change log recorded for it (GC always keeps the
-/// newest change per path). Revision numbers of a path therefore never restart at 1, and
-/// a device holding that tombstone's rev can still recreate the file.
+/// tombstone at the last revision the change log recorded for it.
 pub(crate) fn fetch_file_or_purged(conn: &Connection, vault_id: &str, path: &str) -> AppResult<Option<CurrentRow>> {
     if let Some(row) = fetch_file(conn, vault_id, path)? {
         return Ok(Some(row));
@@ -285,12 +372,21 @@ pub(crate) fn fetch_file_or_purged(conn: &Connection, vault_id: &str, path: &str
         params![vault_id, path],
         |r| r.get(0),
     )?;
-    Ok(last.map(|rev| CurrentRow { rev, hash: String::new(), size: 0, deleted: true, purged: true }))
+    Ok(last.map(|rev| CurrentRow {
+        rev,
+        hash: String::new(),
+        size: 0,
+        deleted: true,
+        purged: true,
+        updated_by: None,
+        updated_at: 0,
+        meta: None,
+    }))
 }
 
 fn fetch_file(conn: &Connection, vault_id: &str, path: &str) -> AppResult<Option<CurrentRow>> {
     conn.query_row(
-        "SELECT rev, hash, size, deleted FROM files WHERE vault_id = ?1 AND path = ?2",
+        "SELECT rev, hash, size, deleted, updated_by, updated_at, meta FROM files WHERE vault_id = ?1 AND path = ?2",
         params![vault_id, path],
         |r| {
             Ok(CurrentRow {
@@ -299,6 +395,9 @@ fn fetch_file(conn: &Connection, vault_id: &str, path: &str) -> AppResult<Option
                 size: r.get(2)?,
                 deleted: r.get::<_, i64>(3)? != 0,
                 purged: false,
+                updated_by: r.get(4)?,
+                updated_at: r.get(5)?,
+                meta: r.get(6)?,
             })
         },
     )
@@ -306,7 +405,12 @@ fn fetch_file(conn: &Connection, vault_id: &str, path: &str) -> AppResult<Option
     .map_err(AppError::from)
 }
 
-fn check_case_collision(conn: &Connection, vault_id: &str, path: &str, path_lower: &str) -> AppResult<Option<String>> {
+pub(crate) fn check_case_collision(
+    conn: &Connection,
+    vault_id: &str,
+    path: &str,
+    path_lower: &str,
+) -> AppResult<Option<String>> {
     conn.query_row(
         "SELECT path FROM files WHERE vault_id = ?1 AND path_lower = ?2 AND path != ?3 AND deleted = 0 LIMIT 1",
         params![vault_id, path_lower, path],
@@ -316,102 +420,142 @@ fn check_case_collision(conn: &Connection, vault_id: &str, path: &str, path_lowe
     .map_err(AppError::from)
 }
 
+/// Build an enriched [`ConflictDetail`] including common-ancestor `base_hash`, device name,
+/// timestamp, and metadata for client-side 3-way merge & conflict UX.
+fn build_conflict(
+    conn: &Connection,
+    vault_id: &str,
+    path: String,
+    expected_rev: i64,
+    cur: Option<&CurrentRow>,
+    reason: String,
+) -> ConflictDetail {
+    let base_hash = if expected_rev > 0 {
+        conn.query_row(
+            "SELECT hash FROM revisions WHERE vault_id = ?1 AND path = ?2 AND rev = ?3 AND deleted = 0 AND hash != '' ORDER BY id DESC LIMIT 1",
+            params![vault_id, &path, expected_rev],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+    } else {
+        None
+    };
+    let current_device_name = cur
+        .and_then(|c| c.updated_by.as_deref())
+        .and_then(|did| {
+            conn.query_row("SELECT name FROM devices WHERE id = ?1", [did], |r| r.get::<_, String>(0))
+                .optional()
+                .ok()
+                .flatten()
+        });
+    ConflictDetail {
+        path,
+        expected_rev,
+        current_rev: cur.map_or(0, |c| c.rev),
+        current_hash: cur.map_or_else(String::new, |c| c.hash.clone()),
+        current_deleted: cur.is_some_and(|c| c.deleted),
+        reason,
+        base_hash,
+        current_device_name,
+        current_updated_at: cur.and_then(|c| (c.updated_at > 0).then_some(c.updated_at)),
+        current_meta: cur.and_then(|c| c.meta.clone()),
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub struct CommitQuery {
-    /// Check the commit (conflicts, missing blobs, quota) and roll back (`commit_preflight`).
+    /// Check the commit (conflicts, missing blobs, quota) without writing (`commit_preflight`).
     #[serde(default)]
     pub dry_run: bool,
 }
 
-/// What applying a batch of ops did (or, in preflight, would do).
 struct Applied {
     latest_seq: i64,
+    state_hash: String,
     committed: Vec<CommittedFile>,
     conflicts: Vec<ConflictDetail>,
-    missing_blobs: Vec<String>,
-    quota: Option<QuotaInfo>,
-    delta_bytes: i64,
 }
 
-/// Apply `flat` inside `tx`. A real commit fails fast on a missing blob or an exceeded
-/// quota (exactly as before); a `preflight` collects them and keeps checking every op.
-fn apply_ops(
-    tx: &Connection,
+/// Evaluate `dry_run=true` preflight completely read-only on a WAL reader connection (never
+/// acquires the exclusive SQLite writer lock!). Uses an in-memory overlay map so multi-op
+/// batches (like Rename or duplicate paths) simulate exact transaction semantics.
+fn preflight_ops_readonly(
+    conn: &Connection,
     blobs_store: &crate::blobs::BlobStore,
     vault_id: &str,
-    device_id: &str,
     flat: Vec<FlatOp>,
-    now: i64,
-    preflight: bool,
-) -> AppResult<Applied> {
-    let (owner_id, mut latest_seq, quota_bytes, vault_live): (String, i64, Option<i64>, i64) = tx.query_row(
+) -> AppResult<CommitPreflightResponse> {
+    let (owner_id, latest_seq, quota_bytes, vault_live): (String, i64, Option<i64>, i64) = conn.query_row(
         "SELECT user_id, latest_seq, quota_bytes, live_bytes FROM vaults WHERE id = ?1",
         [vault_id],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
     )?;
     let user_quota_bytes: Option<i64> =
-        tx.query_row("SELECT quota_bytes FROM users WHERE id = ?1", [&owner_id], |r| r.get(0))?;
-    // Live-byte counters (kept by triggers on `files`): O(vaults), not O(files).
+        conn.query_row("SELECT quota_bytes FROM users WHERE id = ?1", [&owner_id], |r| r.get(0))?;
     let account_live: i64 =
-        tx.query_row("SELECT COALESCE(SUM(live_bytes), 0) FROM vaults WHERE user_id = ?1", [&owner_id], |r| r.get(0))?;
-    let mut delta_total: i64 = 0;
+        conn.query_row("SELECT COALESCE(SUM(live_bytes), 0) FROM vaults WHERE user_id = ?1", [&owner_id], |r| r.get(0))?;
 
-    let mut out = Applied {
-        latest_seq,
-        committed: Vec::with_capacity(flat.len()),
-        conflicts: Vec::new(),
-        missing_blobs: Vec::new(),
-        quota: None,
-        delta_bytes: 0,
-    };
+    let mut overlay: HashMap<String, CurrentRow> = HashMap::new();
+    let mut overlay_lower: HashMap<String, Option<String>> = HashMap::new();
+    let mut delta_total: i64 = 0;
+    let mut would_commit = 0usize;
+    let mut conflicts = Vec::new();
+    let mut missing_blobs = Vec::new();
+    let mut quota: Option<QuotaInfo> = None;
 
     for op in flat {
         match op {
-            FlatOp::Put { path, base_rev, hash, size, mtime_ms, meta } => {
-                // Blob must be uploaded to (or already referenced by) this vault.
-                if !blob_available(tx, blobs_store, vault_id, &hash)? {
-                    if !preflight {
-                        return Err(AppError::new(
-                            ErrorCode::BlobNotUploaded,
-                            format!("blob {hash} for {path} must be uploaded before commit"),
-                        ));
+            FlatOp::Put { path, base_rev, hash, size, meta, .. } => {
+                if !blob_available(conn, blobs_store, vault_id, &hash)? {
+                    if !missing_blobs.contains(&hash) {
+                        missing_blobs.push(hash.clone());
                     }
-                    if !out.missing_blobs.contains(&hash) {
-                        out.missing_blobs.push(hash.clone());
+                } else {
+                    let actual_size: Option<i64> =
+                        conn.query_row("SELECT raw_size FROM blobs WHERE hash = ?1", [&hash], |r| r.get(0)).optional()?;
+                    if let Some(actual) = actual_size {
+                        if actual != size {
+                            return Err(AppError::bad_request(format!(
+                                "declared size {size} for {path} does not match stored blob size {actual}"
+                            )));
+                        }
                     }
                 }
 
-                let cur = fetch_file_or_purged(tx, vault_id, &path)?;
+                let cur = match overlay.get(&path) {
+                    Some(r) => Some(r.clone()),
+                    None => fetch_file_or_purged(conn, vault_id, &path)?,
+                };
                 let cur_rev = cur.as_ref().map_or(0, |c| c.rev);
                 if !base_rev_matches(cur.as_ref(), base_rev, true) {
-                    out.conflicts.push(ConflictDetail {
-                        path,
-                        expected_rev: base_rev,
-                        current_rev: cur_rev,
-                        current_hash: cur.as_ref().map_or_else(String::new, |c| c.hash.clone()),
-                        current_deleted: cur.as_ref().is_some_and(|c| c.deleted),
-                        reason: "revision mismatch".into(),
-                    });
+                    conflicts.push(build_conflict(conn, vault_id, path, base_rev, cur.as_ref(), "revision mismatch".into()));
                     continue;
                 }
 
                 let path_lower = case_fold_key(&path);
-                if let Some(other) = check_case_collision(tx, vault_id, &path, &path_lower)? {
-                    out.conflicts.push(ConflictDetail {
+                let live_collision = match overlay_lower.get(&path_lower) {
+                    Some(Some(other)) if other != &path => Some(other.clone()),
+                    Some(_) => None,
+                    None => check_case_collision(conn, vault_id, &path, &path_lower)?,
+                };
+                if let Some(other) = live_collision {
+                    conflicts.push(build_conflict(
+                        conn,
+                        vault_id,
                         path,
-                        expected_rev: base_rev,
-                        current_rev: cur_rev,
-                        current_hash: String::new(),
-                        current_deleted: false,
-                        reason: format!("case-insensitive path collision with existing file '{other}'"),
-                    });
+                        base_rev,
+                        cur.as_ref(),
+                        format!("case-insensitive path collision with existing file '{other}'"),
+                    ));
                     continue;
                 }
 
                 let old_live_size = cur.as_ref().filter(|c| !c.deleted).map_or(0, |c| c.size);
                 let next_delta = delta_total + size - old_live_size;
-                if out.quota.is_none() {
-                    let over = match (quota_bytes, user_quota_bytes) {
+                if quota.is_none() {
+                    quota = match (quota_bytes, user_quota_bytes) {
                         (Some(q), _) if vault_live + next_delta > q => Some(QuotaInfo {
                             scope: "vault".into(),
                             quota_bytes: q,
@@ -426,17 +570,173 @@ fn apply_ops(
                         }),
                         _ => None,
                     };
-                    if let Some(info) = over {
-                        if !preflight {
-                            return Err(AppError::quota(info));
-                        }
-                        out.quota = Some(info);
-                    }
+                }
+                delta_total = next_delta;
+                let next_rev = cur_rev + 1;
+                overlay.insert(
+                    path.clone(),
+                    CurrentRow {
+                        rev: next_rev,
+                        hash,
+                        size,
+                        deleted: false,
+                        purged: false,
+                        updated_by: None,
+                        updated_at: 0,
+                        meta,
+                    },
+                );
+                overlay_lower.insert(path_lower, Some(path));
+                would_commit += 1;
+            }
+            FlatOp::Delete { path, base_rev, .. } => {
+                let cur = match overlay.get(&path) {
+                    Some(r) => Some(r.clone()),
+                    None => fetch_file_or_purged(conn, vault_id, &path)?,
+                };
+                let cur_rev = cur.as_ref().map_or(0, |c| c.rev);
+                if !base_rev_matches(cur.as_ref(), base_rev, false) {
+                    conflicts.push(build_conflict(conn, vault_id, path, base_rev, cur.as_ref(), "revision mismatch".into()));
+                    continue;
+                }
+                if let Some(c) = cur.as_ref().filter(|c| !c.deleted) {
+                    delta_total -= c.size;
+                }
+                let next_rev = cur_rev + 1;
+                let path_lower = case_fold_key(&path);
+                overlay.insert(
+                    path,
+                    CurrentRow {
+                        rev: next_rev,
+                        hash: String::new(),
+                        size: 0,
+                        deleted: true,
+                        purged: false,
+                        updated_by: None,
+                        updated_at: 0,
+                        meta: None,
+                    },
+                );
+                overlay_lower.insert(path_lower, None);
+                would_commit += 1;
+            }
+        }
+    }
+
+    Ok(CommitPreflightResponse {
+        vault_id: vault_id.to_string(),
+        latest_seq,
+        ok: conflicts.is_empty() && quota.is_none(),
+        would_commit,
+        conflicts,
+        missing_blobs,
+        quota,
+        delta_bytes: delta_total,
+    })
+}
+
+/// Apply `flat` inside an `IMMEDIATE` writer transaction. Enforces authoritative blob sizes
+/// (`blobs.raw_size`), quotas, case collisions, rename lineage, and rolling `state_hash`.
+fn apply_ops(
+    tx: &Connection,
+    blobs_store: &crate::blobs::BlobStore,
+    vault_id: &str,
+    device_id: &str,
+    flat: Vec<FlatOp>,
+    now: i64,
+) -> AppResult<Applied> {
+    let (owner_id, mut latest_seq, quota_bytes, vault_live, cur_state_hex): (String, i64, Option<i64>, i64, String) =
+        tx.query_row(
+            "SELECT user_id, latest_seq, quota_bytes, live_bytes, state_hash FROM vaults WHERE id = ?1",
+            [vault_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )?;
+    let user_quota_bytes: Option<i64> =
+        tx.query_row("SELECT quota_bytes FROM users WHERE id = ?1", [&owner_id], |r| r.get(0))?;
+    let account_live: i64 =
+        tx.query_row("SELECT COALESCE(SUM(live_bytes), 0) FROM vaults WHERE user_id = ?1", [&owner_id], |r| r.get(0))?;
+    let mut delta_total: i64 = 0;
+    let mut state_root = state_hash::decode_root(&cur_state_hex);
+
+    let mut out = Applied {
+        latest_seq,
+        state_hash: cur_state_hex,
+        committed: Vec::with_capacity(flat.len()),
+        conflicts: Vec::new(),
+    };
+
+    for op in flat {
+        match op {
+            FlatOp::Put { path, base_rev, hash, size, mtime_ms, meta, prev_path, op_kind } => {
+                if !blob_available(tx, blobs_store, vault_id, &hash)? {
+                    return Err(AppError::new(
+                        ErrorCode::BlobNotUploaded,
+                        format!("blob {hash} for {path} must be uploaded before commit"),
+                    ));
+                }
+                // Authoritative size enforcement: never trust client-declared size for quotas/manifests.
+                let actual_size: i64 =
+                    tx.query_row("SELECT raw_size FROM blobs WHERE hash = ?1", [&hash], |r| r.get(0))?;
+                if size != actual_size {
+                    return Err(AppError::bad_request(format!(
+                        "declared size {size} for {path} does not match stored blob size {actual_size}"
+                    )));
+                }
+
+                let cur = fetch_file_or_purged(tx, vault_id, &path)?;
+                let cur_rev = cur.as_ref().map_or(0, |c| c.rev);
+                if !base_rev_matches(cur.as_ref(), base_rev, true) {
+                    out.conflicts.push(build_conflict(
+                        tx,
+                        vault_id,
+                        path,
+                        base_rev,
+                        cur.as_ref(),
+                        "revision mismatch".into(),
+                    ));
+                    continue;
+                }
+
+                let path_lower = case_fold_key(&path);
+                if let Some(other) = check_case_collision(tx, vault_id, &path, &path_lower)? {
+                    out.conflicts.push(build_conflict(
+                        tx,
+                        vault_id,
+                        path,
+                        base_rev,
+                        cur.as_ref(),
+                        format!("case-insensitive path collision with existing file '{other}'"),
+                    ));
+                    continue;
+                }
+
+                let old_live_size = cur.as_ref().filter(|c| !c.deleted).map_or(0, |c| c.size);
+                let next_delta = delta_total + actual_size - old_live_size;
+                let over = match (quota_bytes, user_quota_bytes) {
+                    (Some(q), _) if vault_live + next_delta > q => Some(QuotaInfo {
+                        scope: "vault".into(),
+                        quota_bytes: q,
+                        used_bytes: vault_live,
+                        needed_bytes: next_delta,
+                    }),
+                    (_, Some(uq)) if account_live + next_delta > uq => Some(QuotaInfo {
+                        scope: "account".into(),
+                        quota_bytes: uq,
+                        used_bytes: account_live,
+                        needed_bytes: next_delta,
+                    }),
+                    _ => None,
+                };
+                if let Some(info) = over {
+                    return Err(AppError::quota(info));
                 }
                 delta_total = next_delta;
 
                 let next_rev = cur_rev + 1;
                 latest_seq += 1;
+                let old_live_pair = cur.as_ref().filter(|c| !c.deleted).map(|c| (c.rev, c.hash.as_str()));
+                state_hash::apply_transition(&mut state_root, &path, old_live_pair, Some((next_rev, &hash)));
+
                 tx.execute(
                     "INSERT INTO files (
                         vault_id, path, path_lower, rev, hash, size, mtime_ms,
@@ -453,17 +753,30 @@ fn apply_ops(
                         updated_by = excluded.updated_by,
                         updated_at = excluded.updated_at,
                         meta = excluded.meta",
-                    params![vault_id, path, path_lower, next_rev, hash, size, mtime_ms, device_id, now, meta],
+                    params![vault_id, path, path_lower, next_rev, hash, actual_size, mtime_ms, device_id, now, meta],
                 )?;
                 tx.execute(
-                    "INSERT INTO changes (vault_id, seq, path, rev, hash, size, mtime_ms, deleted, device_id, created_at, meta)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9, ?10)",
-                    params![vault_id, latest_seq, path, next_rev, hash, size, mtime_ms, device_id, now, meta],
+                    "INSERT INTO changes (vault_id, seq, path, rev, hash, size, mtime_ms, deleted, device_id, created_at, meta, prev_path, op)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9, ?10, ?11, ?12)",
+                    params![
+                        vault_id,
+                        latest_seq,
+                        path,
+                        next_rev,
+                        hash,
+                        actual_size,
+                        mtime_ms,
+                        device_id,
+                        now,
+                        meta,
+                        prev_path,
+                        op_kind
+                    ],
                 )?;
                 tx.execute(
-                    "INSERT INTO revisions (vault_id, path, rev, hash, size, mtime_ms, deleted, device_id, created_at, meta)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8, ?9)",
-                    params![vault_id, path, next_rev, hash, size, mtime_ms, device_id, now, meta],
+                    "INSERT INTO revisions (vault_id, path, rev, hash, size, mtime_ms, deleted, device_id, created_at, meta, prev_path)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8, ?9, ?10)",
+                    params![vault_id, path, next_rev, hash, actual_size, mtime_ms, device_id, now, meta, prev_path],
                 )?;
                 tx.execute(
                     "UPDATE vault_blobs SET committed = 1 WHERE vault_id = ?1 AND hash = ?2 AND committed = 0",
@@ -471,22 +784,23 @@ fn apply_ops(
                 )?;
                 out.committed.push(CommittedFile { path, rev: next_rev, seq: latest_seq, deleted: false });
             }
-            FlatOp::Delete { path, base_rev } => {
+            FlatOp::Delete { path, base_rev, op_kind } => {
                 let cur = fetch_file_or_purged(tx, vault_id, &path)?;
                 let cur_rev = cur.as_ref().map_or(0, |c| c.rev);
                 if !base_rev_matches(cur.as_ref(), base_rev, false) {
-                    out.conflicts.push(ConflictDetail {
+                    out.conflicts.push(build_conflict(
+                        tx,
+                        vault_id,
                         path,
-                        expected_rev: base_rev,
-                        current_rev: cur_rev,
-                        current_hash: cur.as_ref().map_or_else(String::new, |c| c.hash.clone()),
-                        current_deleted: cur.as_ref().is_some_and(|c| c.deleted),
-                        reason: "revision mismatch".into(),
-                    });
+                        base_rev,
+                        cur.as_ref(),
+                        "revision mismatch".into(),
+                    ));
                     continue;
                 }
                 if let Some(c) = cur.as_ref().filter(|c| !c.deleted) {
                     delta_total -= c.size;
+                    state_hash::apply_transition(&mut state_root, &path, Some((c.rev, c.hash.as_str())), None);
                 }
                 let next_rev = cur_rev + 1;
                 latest_seq += 1;
@@ -510,9 +824,9 @@ fn apply_ops(
                     params![vault_id, path, path_lower, next_rev, now, device_id],
                 )?;
                 tx.execute(
-                    "INSERT INTO changes (vault_id, seq, path, rev, hash, size, mtime_ms, deleted, device_id, created_at)
-                     VALUES (?1, ?2, ?3, ?4, '', 0, ?5, 1, ?6, ?5)",
-                    params![vault_id, latest_seq, path, next_rev, now, device_id],
+                    "INSERT INTO changes (vault_id, seq, path, rev, hash, size, mtime_ms, deleted, device_id, created_at, op)
+                     VALUES (?1, ?2, ?3, ?4, '', 0, ?5, 1, ?6, ?5, ?7)",
+                    params![vault_id, latest_seq, path, next_rev, now, device_id, op_kind],
                 )?;
                 tx.execute(
                     "INSERT INTO revisions (vault_id, path, rev, hash, size, mtime_ms, deleted, device_id, created_at)
@@ -524,12 +838,90 @@ fn apply_ops(
         }
     }
     out.latest_seq = latest_seq;
-    out.delta_bytes = delta_total;
+    out.state_hash = state_hash::encode_root(&state_root);
     Ok(out)
 }
 
+/// Reconstruct a patched blob from `base_hash` + `patch_b64` using `json_patch` (RFC 6902) or
+/// `zstd_dict` (zstd dictionary delta), verify `sha256 == expected_hash` & `len == expected_size`,
+/// and store the resulting blob into CAS.
+async fn materialize_patch_blob(
+    state: &AppState,
+    vault_id: &str,
+    base_hash: &str,
+    expected_hash: &str,
+    expected_size: i64,
+    codec: &str,
+    patch_b64: &str,
+) -> AppResult<crate::blobs::StoredBlob> {
+    let base_h = base_hash.trim().to_lowercase();
+    if !is_valid_sha256(&base_h) {
+        return Err(AppError::bad_request("invalid base_hash in patch op"));
+    }
+    let v_id = vault_id.to_string();
+    let bh_c = base_h.clone();
+    let store_c = state.blobs.clone();
+    let avail = state.db.run_read(move |c| blob_available(c, &store_c, &v_id, &bh_c)).await?;
+    if !avail {
+        return Err(AppError::new(
+            ErrorCode::BlobNotUploaded,
+            format!("base blob {base_h} is not available in this vault"),
+        ));
+    }
+    let patch_bytes = base64::engine::general_purpose::STANDARD
+        .decode(patch_b64.trim())
+        .map_err(|_| AppError::bad_request("invalid base64 in patch_b64"))?;
+    let base_bytes = state.blobs.get_bytes(&base_h).await?;
+    let max_blob = state.blobs.max_blob_bytes();
+    let codec_owned = codec.trim().to_ascii_lowercase();
+    let expected_sz = expected_size;
+
+    let reconstructed = tokio::task::spawn_blocking(move || -> AppResult<Vec<u8>> {
+        match codec_owned.as_str() {
+            "json_patch" => {
+                let mut doc: serde_json::Value = serde_json::from_slice(&base_bytes)
+                    .map_err(|e| AppError::bad_request(format!("base blob is not valid JSON: {e}")))?;
+                let patch_val: serde_json::Value = serde_json::from_slice(&patch_bytes)
+                    .map_err(|e| AppError::bad_request(format!("patch_b64 is not valid JSON: {e}")))?;
+                let ops = patch_val
+                    .as_array()
+                    .ok_or_else(|| AppError::bad_request("json_patch must be a JSON array"))?;
+                baper_sync_proto::merge::apply_json_patch(&mut doc, ops).map_err(AppError::bad_request)?;
+                Ok(serde_json::to_vec(&doc)?)
+            }
+            "zstd_dict" => {
+                if expected_sz < 0 || expected_sz as u64 > max_blob {
+                    return Err(AppError::payload_too_large("patched target exceeds max_blob_bytes"));
+                }
+                let mut decomp = zstd::bulk::Decompressor::with_dictionary(&base_bytes)
+                    .map_err(|e| AppError::bad_request(format!("invalid zstd_dict base: {e}")))?;
+                let cap = (expected_sz as usize).max(1);
+                decomp
+                    .decompress(&patch_bytes, cap)
+                    .map_err(|e| AppError::bad_request(format!("zstd_dict decompression failed: {e}")))
+            }
+            other => Err(AppError::bad_request(format!("unsupported patch codec '{other}' (use json_patch or zstd_dict)"))),
+        }
+    })
+    .await??;
+
+    if reconstructed.len() as i64 != expected_size {
+        return Err(AppError::bad_request(format!(
+            "patched size {} does not match declared size {expected_size}",
+            reconstructed.len()
+        )));
+    }
+    let actual_hash = sha256_hex(&reconstructed);
+    if actual_hash != expected_hash {
+        return Err(AppError::bad_request(format!(
+            "patched sha256 mismatch: expected {expected_hash}, got {actual_hash}"
+        )));
+    }
+    state.blobs.put_bytes(expected_hash, bytes::Bytes::from(reconstructed)).await
+}
+
 /// `POST /v1/vaults/{id}/commit` — atomic batch commit with optimistic `base_rev` CAS.
-/// With `?dry_run=true` it answers a [`CommitPreflightResponse`] and writes nothing.
+/// With `?dry_run=true` it answers a [`CommitPreflightResponse`] read-only on the WAL reader pool.
 pub async fn commit_changes(
     State(state): State<AppState>,
     auth: AuthContext,
@@ -538,6 +930,7 @@ pub async fn commit_changes(
     headers: HeaderMap,
     Json(req): Json<CommitRequest>,
 ) -> AppResult<Response> {
+    auth.check_scope(&vault_id, VaultRole::Editor, None)?;
     if req.ops.is_empty() {
         return Err(AppError::bad_request("commit ops cannot be empty"));
     }
@@ -553,7 +946,6 @@ pub async fn commit_changes(
         }
     }
 
-    // The vault kind decides path limits and whether sync rules apply (it never changes).
     let v_id = vault_id.clone();
     let u_id = auth.user_id.clone();
     let e2ee = state
@@ -564,14 +956,14 @@ pub async fn commit_changes(
         })
         .await?;
 
-    // Flatten Rename ops into Delete(from) + Put(to) and validate every path up front.
-    // Deletes of hard-excluded paths stay allowed so clients can clean them up.
     let max_blob = state.config.max_blob_bytes as i64;
     let mut flat = Vec::with_capacity(req.ops.len());
+    let mut patched_blobs: Vec<crate::blobs::StoredBlob> = Vec::new();
     for op in req.ops {
         match op {
             CommitOp::Put { path, base_rev, hash, size, mtime_ms, meta } => {
                 let path = validate_write_path(&path, e2ee)?;
+                auth.check_scope(&vault_id, VaultRole::Editor, Some(&path))?;
                 let meta = validate_meta(meta, &path)?;
                 let hash = hash.trim().to_lowercase();
                 if !is_valid_sha256(&hash) {
@@ -580,15 +972,30 @@ pub async fn commit_changes(
                 if size < 0 || size > max_blob {
                     return Err(AppError::payload_too_large(format!("invalid size for {path}")));
                 }
-                flat.push(FlatOp::Put { path, base_rev, hash, size, mtime_ms, meta });
+                flat.push(FlatOp::Put {
+                    path,
+                    base_rev,
+                    hash,
+                    size,
+                    mtime_ms,
+                    meta,
+                    prev_path: None,
+                    op_kind: "put",
+                });
             }
             CommitOp::Delete { path, base_rev } => {
                 let path = normalize_path_for(&path, e2ee)?;
-                flat.push(FlatOp::Delete { path, base_rev });
+                auth.check_scope(&vault_id, VaultRole::Editor, Some(&path))?;
+                flat.push(FlatOp::Delete { path, base_rev, op_kind: "delete" });
             }
             CommitOp::Rename { from_path, from_base_rev, to_path, to_base_rev, hash, size, mtime_ms, meta } => {
                 let from_path = normalize_path_for(&from_path, e2ee)?;
                 let to_path = validate_write_path(&to_path, e2ee)?;
+                if from_path == to_path {
+                    return Err(AppError::bad_request("rename from_path and to_path must differ"));
+                }
+                auth.check_scope(&vault_id, VaultRole::Editor, Some(&from_path))?;
+                auth.check_scope(&vault_id, VaultRole::Editor, Some(&to_path))?;
                 let meta = validate_meta(meta, &to_path)?;
                 let hash = hash.trim().to_lowercase();
                 if !is_valid_sha256(&hash) {
@@ -597,8 +1004,44 @@ pub async fn commit_changes(
                 if size < 0 || size > max_blob {
                     return Err(AppError::payload_too_large(format!("invalid size for {to_path}")));
                 }
-                flat.push(FlatOp::Delete { path: from_path, base_rev: from_base_rev });
-                flat.push(FlatOp::Put { path: to_path, base_rev: to_base_rev, hash, size, mtime_ms, meta });
+                flat.push(FlatOp::Delete { path: from_path.clone(), base_rev: from_base_rev, op_kind: "rename" });
+                flat.push(FlatOp::Put {
+                    path: to_path,
+                    base_rev: to_base_rev,
+                    hash,
+                    size,
+                    mtime_ms,
+                    meta,
+                    prev_path: Some(from_path),
+                    op_kind: "rename",
+                });
+            }
+            CommitOp::Patch { path, base_rev, base_hash, hash, size, mtime_ms, codec, patch_b64, meta } => {
+                let path = validate_write_path(&path, e2ee)?;
+                auth.check_scope(&vault_id, VaultRole::Editor, Some(&path))?;
+                let meta = validate_meta(meta, &path)?;
+                let hash = hash.trim().to_lowercase();
+                if !is_valid_sha256(&hash) {
+                    return Err(AppError::bad_request(format!("invalid sha256 for {path}")));
+                }
+                if size < 0 || size > max_blob {
+                    return Err(AppError::payload_too_large(format!("invalid size for {path}")));
+                }
+                if !cq.dry_run {
+                    let stored =
+                        materialize_patch_blob(&state, &vault_id, &base_hash, &hash, size, &codec, &patch_b64).await?;
+                    patched_blobs.push(stored);
+                }
+                flat.push(FlatOp::Put {
+                    path,
+                    base_rev,
+                    hash,
+                    size,
+                    mtime_ms,
+                    meta,
+                    prev_path: None,
+                    op_kind: "patch",
+                });
             }
         }
     }
@@ -608,27 +1051,12 @@ pub async fn commit_changes(
     let device_id = auth.device_id.clone();
 
     if cq.dry_run {
-        // Same logic in a transaction that is always rolled back. The writer is used so the
-        // answer reflects exactly what a commit right now would see.
+        // Purely read-only on WAL reader pool: zero writer-lock contention.
         let resp = state
             .db
-            .run(move |conn| {
-                let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-                verify_vault_role(&tx, &vault_id, &auth.user_id, VaultRole::Editor)?;
-                let base_seq: i64 =
-                    tx.query_row("SELECT latest_seq FROM vaults WHERE id = ?1", [&vault_id], |r| r.get(0))?;
-                let applied = apply_ops(&tx, &blobs_store, &vault_id, &device_id, flat, now, true)?;
-                drop(tx); // roll back
-                Ok(CommitPreflightResponse {
-                    vault_id,
-                    latest_seq: base_seq,
-                    ok: applied.conflicts.is_empty() && applied.quota.is_none(),
-                    would_commit: applied.committed.len(),
-                    conflicts: applied.conflicts,
-                    missing_blobs: applied.missing_blobs,
-                    quota: applied.quota,
-                    delta_bytes: applied.delta_bytes,
-                })
+            .run_read(move |conn| {
+                verify_vault_role(conn, &vault_id, &auth.user_id, VaultRole::Editor)?;
+                preflight_ops_readonly(conn, &blobs_store, &vault_id, flat)
             })
             .await?;
         return Ok(Json(resp).into_response());
@@ -649,14 +1077,16 @@ pub async fn commit_changes(
                 }
             }
             verify_vault_role(&tx, &vault_id, &auth.user_id, VaultRole::Editor)?;
-            let applied = apply_ops(&tx, &blobs_store, &vault_id, &device_id, flat, now, false)?;
+            for rec in &patched_blobs {
+                record_blob(&tx, &blobs_store, &vault_id, rec, now)?;
+            }
+            let applied = apply_ops(&tx, &blobs_store, &vault_id, &device_id, flat, now)?;
             if !applied.conflicts.is_empty() {
-                // Transaction drops and rolls back atomically.
                 return Err(AppError::sync_conflict(applied.conflicts));
             }
             tx.execute(
-                "UPDATE vaults SET latest_seq = ?1, updated_at = ?2 WHERE id = ?3",
-                params![applied.latest_seq, now, vault_id],
+                "UPDATE vaults SET latest_seq = ?1, state_hash = ?2, updated_at = ?3 WHERE id = ?4",
+                params![applied.latest_seq, applied.state_hash, now, vault_id],
             )?;
             let members = vault_member_user_ids(&tx, &vault_id)?;
             let body = CommitResponse { vault_id, latest_seq: applied.latest_seq, committed: applied.committed };
@@ -682,6 +1112,14 @@ pub async fn commit_changes(
     for uid in notify_users {
         state.ws.publish(&uid, ev.clone());
     }
+    let changed_paths: Vec<String> = resp.committed.iter().map(|c| c.path.clone()).collect();
+    crate::webhooks::dispatch_vault_webhooks(
+        state.db.clone(),
+        resp.vault_id.clone(),
+        "commit",
+        resp.latest_seq,
+        changed_paths,
+    );
 
     Ok(Json(resp).into_response())
 }

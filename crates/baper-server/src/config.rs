@@ -93,6 +93,25 @@ pub struct ServerConfig {
     /// Maximum concurrent Argon2 password hash/verify operations so login bursts cannot starve
     /// SQLite/blob blocking threads or spike container RAM (default: 4).
     pub max_argon2_concurrent: usize,
+    /// Optional 32-byte hex/base64 master key used to envelope-encrypt TOTP secrets at rest.
+    pub secret_key: Option<String>,
+    /// Optional bearer token enabling the `/v1/admin/*` HTTP management API.
+    pub admin_token: Option<String>,
+    /// Store composed blobs virtually as tiny `BVIR` recipe files (zero duplication + O(log K)
+    /// range seeks). Default: true.
+    pub virtual_compose: bool,
+    /// Maximum byte size for optional inline micro-blobs stored inside SQLite (0 = disabled).
+    pub inline_blob_max_bytes: u64,
+    /// WebAuthn Relying Party ID for Passkeys (default: `"localhost"`).
+    pub rp_id: String,
+    /// Optional S3/R2/B2 object storage endpoint for hybrid cold blob tiering.
+    pub s3_endpoint: Option<String>,
+    pub s3_bucket: Option<String>,
+    pub s3_region: String,
+    pub s3_access_key: Option<String>,
+    pub s3_secret_key: Option<String>,
+    /// Blobs larger than this (bytes) are tiered to S3 when configured (default: 1 MiB).
+    pub s3_cold_threshold_bytes: u64,
 }
 
 impl Default for ServerConfig {
@@ -137,6 +156,17 @@ impl Default for ServerConfig {
             max_ws_per_user: 32,
             max_ws_total: 2048,
             max_argon2_concurrent: 4,
+            secret_key: None,
+            admin_token: None,
+            virtual_compose: true,
+            inline_blob_max_bytes: 0,
+            rp_id: "localhost".into(),
+            s3_endpoint: None,
+            s3_bucket: None,
+            s3_region: "auto".into(),
+            s3_access_key: None,
+            s3_secret_key: None,
+            s3_cold_threshold_bytes: 1024 * 1024,
         }
     }
 }
@@ -273,6 +303,47 @@ impl ServerConfig {
                 cfg.max_argon2_concurrent = n;
             }
         }
+        if let Ok(v) = std::env::var("BAPER_SECRET_KEY") {
+            cfg.secret_key = Some(v);
+        }
+        if let Ok(v) = std::env::var("BAPER_ADMIN_TOKEN") {
+            cfg.admin_token = Some(v);
+        }
+        if let Ok(v) = std::env::var("BAPER_VIRTUAL_COMPOSE") {
+            cfg.virtual_compose = !matches!(v.trim(), "0" | "false" | "FALSE" | "no" | "off");
+        }
+        if let Ok(v) = std::env::var("BAPER_INLINE_BLOB_MAX_BYTES") {
+            if let Ok(n) = v.trim().parse() {
+                cfg.inline_blob_max_bytes = n;
+            }
+        }
+        if let Ok(v) = std::env::var("BAPER_RP_ID") {
+            if !v.trim().is_empty() {
+                cfg.rp_id = v.trim().to_string();
+            }
+        }
+        if let Ok(v) = std::env::var("BAPER_S3_ENDPOINT") {
+            cfg.s3_endpoint = Some(v);
+        }
+        if let Ok(v) = std::env::var("BAPER_S3_BUCKET") {
+            cfg.s3_bucket = Some(v);
+        }
+        if let Ok(v) = std::env::var("BAPER_S3_REGION") {
+            if !v.trim().is_empty() {
+                cfg.s3_region = v.trim().to_string();
+            }
+        }
+        if let Ok(v) = std::env::var("BAPER_S3_ACCESS_KEY") {
+            cfg.s3_access_key = Some(v);
+        }
+        if let Ok(v) = std::env::var("BAPER_S3_SECRET_KEY") {
+            cfg.s3_secret_key = Some(v);
+        }
+        if let Ok(v) = std::env::var("BAPER_S3_COLD_THRESHOLD_BYTES") {
+            if let Ok(n) = v.trim().parse() {
+                cfg.s3_cold_threshold_bytes = n;
+            }
+        }
         cfg.normalize();
         Ok(cfg)
     }
@@ -288,6 +359,15 @@ impl ServerConfig {
         blank(&mut self.metrics_token);
         blank(&mut self.mail_command);
         blank(&mut self.alert_webhook);
+        blank(&mut self.secret_key);
+        blank(&mut self.admin_token);
+        blank(&mut self.s3_endpoint);
+        blank(&mut self.s3_bucket);
+        blank(&mut self.s3_access_key);
+        blank(&mut self.s3_secret_key);
+        if let Some(t) = self.admin_token.as_mut() {
+            *t = t.trim().to_string();
+        }
         if let Some(t) = self.metrics_token.as_mut() {
             *t = t.trim().to_string();
         }

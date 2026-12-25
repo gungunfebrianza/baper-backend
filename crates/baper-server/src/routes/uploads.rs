@@ -62,6 +62,11 @@ fn busy_uploads() -> &'static Mutex<HashSet<String>> {
     BUSY.get_or_init(Default::default)
 }
 
+/// Snapshot of upload IDs with an active PATCH/complete request in flight.
+pub(crate) fn busy_upload_ids() -> HashSet<String> {
+    busy_uploads().lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 /// Exclusive claim on one upload for the duration of a request.
 struct UploadGuard(String);
 
@@ -211,15 +216,22 @@ pub async fn create_upload(
                 return Ok(UploadCreateOutcome::Deduplicated(body));
             }
             check_pending_upload_quota(&tx, &v_id, size, pending_limit)?;
-            // Bound the partial files one user can leave around.
+            // Bound the partial files one user can leave around, skipping any upload with
+            // an active PATCH/complete request currently in flight so we never unlink an active transfer.
+            let active_busy = busy_upload_ids();
             let evicted: Vec<String> = {
                 let mut s = tx
                     .prepare("SELECT id FROM uploads WHERE user_id = ?1 ORDER BY updated_at DESC LIMIT -1 OFFSET ?2")?;
                 let rows = s
-                    .query_map(params![&u_id, MAX_ACTIVE_UPLOADS_PER_USER - 1], |r| r.get(0))?
+                    .query_map(params![&u_id, MAX_ACTIVE_UPLOADS_PER_USER - 1], |r| r.get::<_, String>(0))?
                     .collect::<Result<Vec<String>, _>>()?;
-                rows
+                rows.into_iter().filter(|id| !active_busy.contains(id)).collect()
             };
+            let current_count: i64 =
+                tx.query_row("SELECT COUNT(*) FROM uploads WHERE user_id = ?1", [&u_id], |r| r.get(0))?;
+            if current_count - (evicted.len() as i64) >= MAX_ACTIVE_UPLOADS_PER_USER {
+                return Err(AppError::rate_limited("too many concurrent active uploads; retry shortly", 5));
+            }
             for old in &evicted {
                 tx.execute("DELETE FROM uploads WHERE id = ?1", [old])?;
             }

@@ -10,6 +10,9 @@ use tokio_util::io::ReaderStream;
 /// Header of blob files stored uncompressed (zstd would not shrink them). zstd files
 /// start with the zstd frame magic `28 B5 2F FD` instead.
 pub const RAW_MAGIC: &[u8; 4] = b"BRAW";
+/// Header of virtual composed blob recipes (`BVIR` + JSON `Vec<ChunkRef>`). Eliminates
+/// 2x storage duplication for chunked files and enables O(log K) instant Range seeks.
+pub const VIRTUAL_MAGIC: &[u8; 4] = b"BVIR";
 /// Bytes of the upload sampled to decide between zstd and raw storage.
 const SAMPLE_BYTES: usize = 64 * 1024;
 /// Store raw when zstd output of the sample is larger than this fraction of its input.
@@ -176,23 +179,117 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> AppResult<T> + Send + '
     tokio::task::spawn_blocking(f).await?
 }
 
-/// Open a stored blob file for reading its original bytes (zstd or `BRAW` raw).
-fn open_blob_reader(path: &Path) -> std::io::Result<Box<dyn Read + Send>> {
+/// Reader over a virtual composed blob (`BVIR`) that streams its underlying chunks in order,
+/// supporting O(log K) range seeks directly to the chunk containing `start_offset`.
+struct VirtualReader {
+    root: PathBuf,
+    chunks: Vec<baper_sync_proto::ChunkRef>,
+    idx: usize,
+    current: Option<Box<dyn Read + Send>>,
+    skip_in_first: u64,
+}
+
+impl VirtualReader {
+    fn open_at(root: PathBuf, chunks: Vec<baper_sync_proto::ChunkRef>, start: u64) -> std::io::Result<Self> {
+        let mut offsets = Vec::with_capacity(chunks.len());
+        let mut acc = 0u64;
+        for c in &chunks {
+            offsets.push(acc);
+            acc = acc.saturating_add(c.size.max(0) as u64);
+        }
+        if start > acc {
+            return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "range start beyond end of blob"));
+        }
+        if start == acc {
+            return Ok(Self { root, idx: chunks.len(), chunks, current: None, skip_in_first: 0 });
+        }
+        // Binary search: largest `idx` with `offsets[idx] <= start`.
+        let idx = match offsets.binary_search(&start) {
+            Ok(i) => i,
+            Err(i) => i.saturating_sub(1),
+        };
+        let skip_in_first = start - offsets[idx];
+        Ok(Self { root, chunks, idx, current: None, skip_in_first })
+    }
+
+    fn open_chunk(&mut self) -> std::io::Result<bool> {
+        while self.idx < self.chunks.len() {
+            let chunk = &self.chunks[self.idx];
+            let chunk_path = self.root.join(&chunk.hash[..2]).join(format!("{}.zst", chunk.hash));
+            let (mut reader, mut intra_skip) = open_blob_reader_at(&chunk_path, self.skip_in_first)?;
+            self.skip_in_first = 0;
+            if intra_skip > 0 {
+                let skipped = std::io::copy(&mut (&mut reader).take(intra_skip), &mut std::io::sink())?;
+                if skipped < intra_skip {
+                    return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "chunk shorter than recipe"));
+                }
+                intra_skip = 0;
+                let _ = intra_skip;
+            }
+            self.current = Some(reader);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+}
+
+impl Read for VirtualReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            if self.current.is_none() && !self.open_chunk()? {
+                return Ok(0);
+            }
+            let r = self.current.as_mut().unwrap();
+            match r.read(buf) {
+                Ok(0) => {
+                    self.current = None;
+                    self.idx += 1;
+                }
+                Ok(n) => return Ok(n),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
+/// Open a stored blob file at byte offset `start`, returning `(reader, remaining_bytes_to_skip)`.
+/// Raw (`BRAW`) and virtual (`BVIR`) blobs jump directly to `start` (skip = 0); zstd blobs
+/// return `skip = start` so callers can discard the prefix in bounded bursts.
+fn open_blob_reader_at(path: &Path, start: u64) -> std::io::Result<(Box<dyn Read + Send>, u64)> {
     let mut file = std::fs::File::open(path)?;
     let mut magic = [0u8; 4];
     let n = read_up_to(&mut file, &mut magic)?;
     if n == RAW_MAGIC.len() && &magic == RAW_MAGIC {
-        return Ok(Box::new(std::io::BufReader::with_capacity(64 * 1024, file)));
+        file.seek(SeekFrom::Start(RAW_MAGIC.len() as u64 + start))?;
+        return Ok((Box::new(std::io::BufReader::with_capacity(64 * 1024, file)), 0));
+    }
+    if n == VIRTUAL_MAGIC.len() && &magic == VIRTUAL_MAGIC {
+        let mut raw = Vec::new();
+        file.read_to_end(&mut raw)?;
+        let chunks: Vec<baper_sync_proto::ChunkRef> = serde_json::from_slice(&raw)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("invalid BVIR recipe: {e}")))?;
+        let root = path
+            .parent()
+            .and_then(Path::parent)
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid blob path"))?
+            .to_path_buf();
+        return Ok((Box::new(VirtualReader::open_at(root, chunks, start)?), 0));
     }
     file.seek(SeekFrom::Start(0))?;
-    Ok(Box::new(zstd::stream::read::Decoder::new(file)?))
+    Ok((Box::new(zstd::stream::read::Decoder::new(file)?), start))
 }
 
-/// Whether a stored blob file is zstd-compressed (anything but a `BRAW` file).
+/// Open a stored blob file for reading its original bytes (zstd, `BRAW` raw, or `BVIR` virtual).
+fn open_blob_reader(path: &Path) -> std::io::Result<Box<dyn Read + Send>> {
+    Ok(open_blob_reader_at(path, 0)?.0)
+}
+
+/// Whether a stored blob file is plain zstd-compressed (neither `BRAW` nor `BVIR`).
 fn file_is_compressed(path: &Path) -> bool {
     let Ok(mut file) = std::fs::File::open(path) else { return true };
     let mut magic = [0u8; 4];
-    !matches!(read_up_to(&mut file, &mut magic), Ok(4) if &magic == RAW_MAGIC)
+    !matches!(read_up_to(&mut file, &mut magic), Ok(4) if &magic == RAW_MAGIC || &magic == VIRTUAL_MAGIC)
 }
 
 /// Whether the blob file at `path` is a `BRAW` raw file (which servers before protocol 2
@@ -451,6 +548,153 @@ impl BlobStore {
         self.put_stream(expected_hash, stream).await
     }
 
+    /// Store a virtual composed blob (`BVIR` recipe) without duplicating chunk bytes on disk.
+    /// Streams every chunk once to verify exact declared sizes and whole-file SHA-256, then
+    /// writes a tiny `BVIR` recipe file atomically into the CAS directory.
+    pub async fn put_virtual(
+        &self,
+        expected_hash: &str,
+        chunks: &[baper_sync_proto::ChunkRef],
+    ) -> AppResult<StoredBlob> {
+        let target = self.blob_path(expected_hash)?;
+        let expected_owned = expected_hash.to_string();
+        let chunks_owned = chunks.to_vec();
+        let root = self.root.clone();
+        let tmp_path = self.root.join(".tmp").join(format!("{}.bvir", uuid::Uuid::new_v4()));
+        let max_bytes = self.max_blob_bytes;
+
+        blocking(move || -> AppResult<StoredBlob> {
+            let mut hasher = Sha256::new();
+            let mut total_raw = 0u64;
+            let mut buf = vec![0u8; 256 * 1024];
+            for (idx, chunk) in chunks_owned.iter().enumerate() {
+                let cpath = root.join(&chunk.hash[..2]).join(format!("{}.zst", chunk.hash));
+                let mut reader = open_blob_reader(&cpath).map_err(|e| {
+                    if e.kind() == std::io::ErrorKind::NotFound {
+                        AppError::new(
+                            ErrorCode::MissingChunks,
+                            format!("1 chunk(s) must be uploaded to this vault first"),
+                        )
+                        .with("missing", vec![chunk.hash.clone()])
+                    } else {
+                        AppError::from(e)
+                    }
+                })?;
+                let mut got = 0i64;
+                loop {
+                    let n = match reader.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => n,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(e) => return Err(e.into()),
+                    };
+                    got += n as i64;
+                    if got > chunk.size {
+                        return Err(AppError::bad_request(format!(
+                            "chunk {idx} is larger than its declared {} bytes",
+                            chunk.size
+                        )));
+                    }
+                    total_raw = total_raw.saturating_add(n as u64);
+                    if total_raw > max_bytes {
+                        return Err(AppError::payload_too_large(format!(
+                            "blob exceeds maximum size of {max_bytes} bytes"
+                        )));
+                    }
+                    hasher.update(&buf[..n]);
+                }
+                if got != chunk.size {
+                    return Err(AppError::bad_request(format!(
+                        "chunk {idx} is {got} bytes, not its declared {}",
+                        chunk.size
+                    )));
+                }
+            }
+            let actual = hex::encode(hasher.finalize());
+            if actual != expected_owned {
+                return Err(AppError::bad_request(format!(
+                    "sha256 mismatch: expected {expected_owned}, got {actual}"
+                )));
+            }
+            if target.is_file() {
+                let meta = std::fs::metadata(&target)?;
+                return Ok(StoredBlob {
+                    hash: actual,
+                    raw_size: total_raw as i64,
+                    stored_size: meta.len() as i64,
+                    deduplicated: true,
+                    compressed: file_is_compressed(&target),
+                });
+            }
+            let recipe_json = serde_json::to_vec(&chunks_owned)?;
+            let mut file = std::fs::File::create(&tmp_path)?;
+            file.write_all(VIRTUAL_MAGIC)?;
+            file.write_all(&recipe_json)?;
+            file.sync_all()?;
+            let stored_size = file.metadata()?.len();
+            drop(file);
+
+            let parent = target.parent().ok_or_else(|| AppError::internal("blob path has no parent"))?;
+            let new_shard = !parent.is_dir();
+            if new_shard {
+                std::fs::create_dir_all(parent)?;
+            }
+            if let Err(e) = std::fs::rename(&tmp_path, &target) {
+                let _ = std::fs::remove_file(&tmp_path);
+                if !target.is_file() {
+                    return Err(e.into());
+                }
+                return Ok(StoredBlob {
+                    hash: actual,
+                    raw_size: total_raw as i64,
+                    stored_size: stored_size as i64,
+                    deduplicated: true,
+                    compressed: false,
+                });
+            }
+            sync_dir(parent)?;
+            if new_shard {
+                sync_dir(&root)?;
+            }
+            Ok(StoredBlob {
+                hash: actual,
+                raw_size: total_raw as i64,
+                stored_size: stored_size as i64,
+                deduplicated: false,
+                compressed: false,
+            })
+        })
+        .await
+    }
+
+    /// Zero-copy raw zstd passthrough: if blob `hash` is stored as a plain zstd stream on
+    /// disk (neither `BRAW` nor `BVIR`), returns `(ReaderStream<tokio::fs::File>, on_disk_len)`
+    /// so `GET /blobs/{hash}` can serve it with `Content-Encoding: zstd` and zero CPU decode.
+    pub async fn open_raw_zstd_passthrough(
+        &self,
+        hash: &str,
+    ) -> AppResult<Option<(impl Stream<Item = Result<bytes::Bytes, std::io::Error>> + Send + 'static, u64)>> {
+        let path = self.blob_path(hash)?;
+        let path_c = path.clone();
+        let meta_opt = blocking(move || -> AppResult<Option<u64>> {
+            let meta = match std::fs::metadata(&path_c) {
+                Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(e.into()),
+            };
+            if !file_is_compressed(&path_c) {
+                return Ok(None);
+            }
+            Ok(Some(meta.len()))
+        })
+        .await?;
+        let Some(disk_len) = meta_opt else {
+            return Ok(None);
+        };
+        let file = tokio::fs::File::open(&path).await?;
+        Ok(Some((ReaderStream::with_capacity(file, DOWNLOAD_CHUNK_BYTES), disk_len)))
+    }
+
     /// Stream decompressed raw bytes of blob `hash` without loading the entire file into RAM.
     pub async fn open_decompressed_stream(
         &self,
@@ -474,23 +718,13 @@ impl BlobStore {
         let hash_owned = hash.to_string();
         // `(reader, bytes still to discard)`: raw blobs seek, zstd blobs skip while streaming.
         let (reader, skip) = blocking(move || -> AppResult<(Box<dyn Read + Send>, u64)> {
-            let mut file = std::fs::File::open(&path).map_err(|e| {
+            open_blob_reader_at(&path, start).map_err(|e| {
                 if e.kind() == std::io::ErrorKind::NotFound {
                     AppError::not_found(format!("blob {hash_owned} not found"))
                 } else {
                     e.into()
                 }
-            })?;
-            let mut magic = [0u8; 4];
-            let n = read_up_to(&mut file, &mut magic)?;
-            if n == RAW_MAGIC.len() && &magic == RAW_MAGIC {
-                file.seek(SeekFrom::Start(RAW_MAGIC.len() as u64 + start))?;
-                let reader: Box<dyn Read + Send> =
-                    Box::new(std::io::BufReader::with_capacity(DOWNLOAD_CHUNK_BYTES, file));
-                return Ok((reader, 0));
-            }
-            file.seek(SeekFrom::Start(0))?;
-            Ok((Box::new(zstd::stream::read::Decoder::new(file)?), start))
+            })
         })
         .await?;
 

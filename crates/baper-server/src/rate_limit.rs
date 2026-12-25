@@ -428,6 +428,106 @@ impl LoginGuard {
         st.next_prune_at = ((st.entries.len() + st.trusted.len()) * 2).max(PRUNE_THRESHOLD);
     }
 
+    /// Persist active lockouts and trusted `(email, ip)` pairs to SQLite so brute-force
+    /// protection survives server restarts and container redeploys.
+    pub fn persist_to_db(&self, db: &crate::db::Db) -> crate::error::AppResult<()> {
+        let now = Instant::now();
+        let now_ms = crate::db::now_ms();
+        let (entries, trusted): (Vec<(String, u32, i64, Option<i64>, u32, i64)>, Vec<(String, i64)>) = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let window = self.cfg.window;
+            st.entries.retain(|_, e| !e.is_stale(now, window));
+            st.trusted.retain(|_, until| *until > now);
+            let e_rows = st
+                .entries
+                .iter()
+                .map(|(k, e)| {
+                    let ws_ago = now.saturating_duration_since(e.window_start).as_millis() as i64;
+                    let le_ago = now.saturating_duration_since(e.last_event).as_millis() as i64;
+                    let lock_until = e.remaining_lock(now).map(|rem| now_ms + rem.as_millis() as i64);
+                    (k.clone(), e.failures, now_ms - ws_ago, lock_until, e.lockouts, now_ms - le_ago)
+                })
+                .collect();
+            let t_rows = st
+                .trusted
+                .iter()
+                .filter_map(|(k, until)| {
+                    until.checked_duration_since(now).map(|rem| (k.clone(), now_ms + rem.as_millis() as i64))
+                })
+                .collect();
+            (e_rows, t_rows)
+        };
+        db.with_conn(|conn| {
+            let tx = conn.transaction()?;
+            tx.execute("DELETE FROM login_guard_state", [])?;
+            tx.execute("DELETE FROM login_trusted_pairs", [])?;
+            {
+                let mut ins = tx.prepare_cached(
+                    "INSERT INTO login_guard_state (key, failures, window_start_ms, locked_until_ms, lockouts, last_event_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                )?;
+                for (k, failures, ws, lu, lockouts, le) in entries {
+                    ins.execute(rusqlite::params![k, failures as i64, ws, lu, lockouts as i64, le])?;
+                }
+            }
+            {
+                let mut ins = tx.prepare_cached(
+                    "INSERT INTO login_trusted_pairs (pair_key, expires_at_ms) VALUES (?1, ?2)",
+                )?;
+                for (k, exp) in trusted {
+                    ins.execute(rusqlite::params![k, exp])?;
+                }
+            }
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    /// Restore previously persisted lockouts and trusted pairs from SQLite on server startup.
+    pub fn load_from_db(&self, db: &crate::db::Db) -> crate::error::AppResult<usize> {
+        let now = Instant::now();
+        let now_ms = crate::db::now_ms();
+        let (e_rows, t_rows): (Vec<(String, i64, i64, Option<i64>, i64, i64)>, Vec<(String, i64)>) =
+            db.with_read_conn(|conn| {
+                let mut s1 = conn.prepare(
+                    "SELECT key, failures, window_start_ms, locked_until_ms, lockouts, last_event_ms FROM login_guard_state",
+                )?;
+                let e = s1
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                let mut s2 = conn.prepare("SELECT pair_key, expires_at_ms FROM login_trusted_pairs WHERE expires_at_ms > ?1")?;
+                let t = s2
+                    .query_map([now_ms], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok((e, t))
+            })?;
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut loaded = 0usize;
+        for (k, failures, ws_ms, lu_ms, lockouts, le_ms) in e_rows {
+            let locked_until = lu_ms.and_then(|u| (u > now_ms).then(|| now + Duration::from_millis((u - now_ms) as u64)));
+            let ws = now.checked_sub(Duration::from_millis((now_ms - ws_ms).max(0) as u64)).unwrap_or(now);
+            let le = now.checked_sub(Duration::from_millis((now_ms - le_ms).max(0) as u64)).unwrap_or(now);
+            let entry = FailEntry {
+                failures: failures.max(0) as u32,
+                window_start: ws,
+                locked_until,
+                lockouts: lockouts.max(0) as u32,
+                last_event: le,
+            };
+            if !entry.is_stale(now, self.cfg.window) {
+                st.entries.insert(k, entry);
+                loaded += 1;
+            }
+        }
+        for (k, exp_ms) in t_rows {
+            if exp_ms > now_ms {
+                st.trusted.insert(k, now + Duration::from_millis((exp_ms - now_ms) as u64));
+                loaded += 1;
+            }
+        }
+        Ok(loaded)
+    }
+
     #[cfg(test)]
     fn tracked(&self) -> usize {
         let st = self.state.lock().unwrap();

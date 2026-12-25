@@ -93,5 +93,24 @@ max_ws_total = 2048
 # Max concurrent Argon2 password hash/verify jobs (keeps SQLite/blob blocking pool responsive)
 max_argon2_concurrent = 4
 
+# Optional 32-byte hex/passphrase master key to envelope-encrypt TOTP secrets at rest
+# secret_key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+# Optional bearer token enabling the `/v1/admin/*` HTTP management API
+# admin_token = "long-random-admin-token"
+# Store chunk-composed blobs virtually as tiny BVIR recipes (zero duplication + O(log K) range seeks)
+virtual_compose = true
+# Optional SQLite inline micro-blob ceiling in bytes (0 = disabled, e.g. 4096 for tiny notes)
+inline_blob_max_bytes = 0
+# WebAuthn Relying Party ID for Passkeys
+rp_id = "localhost"
+
+# Optional S3 / Cloudflare R2 / Backblaze B2 cold-tier object storage + presigned URLs
+# s3_endpoint = "https://<account>.r2.cloudflarestorage.com"
+# s3_bucket = "baper-blobs"
+# s3_region = "auto"
+# s3_access_key = "..."
+# s3_secret_key = "..."
+# s3_cold_threshold_bytes = 1048576
+
 # Structured JSON logs (great for systemd/Docker log collectors)
 log_json = true

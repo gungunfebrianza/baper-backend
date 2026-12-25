@@ -28,6 +28,47 @@ pub struct ScrubReport {
     pub wrapped: bool,
 }
 
+/// Find all vaults (and their member user IDs) that reference any blob in `hashes`, then
+/// push `WsEvent::RepairRequested` to online devices so healthy clients automatically
+/// re-upload quarantined/missing blobs in the background (`ws_repair`).
+pub fn broadcast_repair_requests(db: &Db, ws: &crate::ws_hub::WsHub, hashes: &[String]) -> usize {
+    if hashes.is_empty() {
+        return 0;
+    }
+    let Ok(hashes_json) = serde_json::to_string(hashes) else {
+        return 0;
+    };
+    let Ok(vault_map) = db.with_read_conn(|conn| {
+        let mut by_vault: std::collections::BTreeMap<String, Vec<String>> = std::collections::BTreeMap::new();
+        let mut stmt = conn.prepare_cached(
+            "SELECT DISTINCT vb.vault_id, vb.hash
+             FROM json_each(?1) je
+             JOIN vault_blobs vb ON vb.hash = je.value",
+        )?;
+        for row in stmt.query_map([&hashes_json], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+            let (vid, h) = row?;
+            by_vault.entry(vid).or_default().push(h);
+        }
+        let mut out = Vec::with_capacity(by_vault.len());
+        for (vid, hs) in by_vault {
+            let members = crate::auth::vault_member_user_ids(conn, &vid)?;
+            out.push((vid, hs, members));
+        }
+        Ok(out)
+    }) else {
+        return 0;
+    };
+    let mut notified = 0usize;
+    for (vault_id, repair_hashes, members) in vault_map {
+        let ev = baper_sync_proto::WsEvent::RepairRequested { vault_id, hashes: repair_hashes };
+        for uid in members {
+            ws.publish(&uid, ev.clone());
+            notified += 1;
+        }
+    }
+    notified
+}
+
 /// Verify up to `limit` blobs after `cursor` (hash order), advancing `cursor`; an empty
 /// cursor starts from the beginning. With `quarantine`, corrupt files are moved away.
 pub fn scrub_batch(

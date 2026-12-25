@@ -20,7 +20,7 @@ pub async fn list_members(
         .run_read(move |conn| {
             verify_vault_role(conn, &vault_id, &auth.user_id, VaultRole::Viewer)?;
             let mut stmt = conn.prepare(
-                "SELECT m.user_id, u.email, m.role, m.added_at
+                "SELECT m.user_id, u.email, m.role, m.added_at, m.e2ee_wrapped_key
                  FROM vault_members m
                  JOIN users u ON u.id = m.user_id
                  WHERE m.vault_id = ?1
@@ -34,6 +34,7 @@ pub async fn list_members(
                         email: r.get(1)?,
                         role: VaultRole::parse(&role_s).unwrap_or(VaultRole::Viewer),
                         added_at: r.get(3)?,
+                        e2ee_wrapped_key: r.get(4)?,
                     })
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -76,12 +77,20 @@ pub async fn add_member(
                 return Err(AppError::bad_request("you are already the owner of this vault"));
             }
             conn.execute(
-                "INSERT INTO vault_members (vault_id, user_id, role, added_at)
-                 VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT(vault_id, user_id) DO UPDATE SET role = excluded.role",
-                params![&vault_id, &user_id, req.role.as_str(), now],
+                "INSERT INTO vault_members (vault_id, user_id, role, added_at, e2ee_wrapped_key)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(vault_id, user_id) DO UPDATE SET
+                    role = excluded.role,
+                    e2ee_wrapped_key = COALESCE(excluded.e2ee_wrapped_key, vault_members.e2ee_wrapped_key)",
+                params![&vault_id, &user_id, req.role.as_str(), now, &req.e2ee_wrapped_key],
             )?;
-            Ok(VaultMemberInfo { user_id, email, role: req.role, added_at: now })
+            Ok(VaultMemberInfo {
+                user_id,
+                email,
+                role: req.role,
+                added_at: now,
+                e2ee_wrapped_key: req.e2ee_wrapped_key,
+            })
         })
         .await
         .context("add_member: insert membership")?;
@@ -107,8 +116,9 @@ pub async fn update_member(
                 return Err(AppError::bad_request("cannot change the vault owner's own role"));
             }
             let n = conn.execute(
-                "UPDATE vault_members SET role = ?1 WHERE vault_id = ?2 AND user_id = ?3",
-                params![req.role.as_str(), &vault_id, &member_uid],
+                "UPDATE vault_members SET role = ?1, e2ee_wrapped_key = COALESCE(?2, e2ee_wrapped_key)
+                 WHERE vault_id = ?3 AND user_id = ?4",
+                params![req.role.as_str(), &req.e2ee_wrapped_key, &vault_id, &member_uid],
             )?;
             if n == 0 {
                 return Err(AppError::not_found("member not found"));
@@ -164,23 +174,28 @@ fn default_activity_limit() -> i64 {
     50
 }
 
-/// `GET /v1/vaults/{id}/activity` — recent per-vault collaboration activity feed.
+/// `GET /v1/vaults/{id}/activity` — recent per-vault collaboration activity feed enriched
+/// with human-readable actor email, device name, semantic operation kind, and rename lineage.
 pub async fn vault_activity(
     State(state): State<AppState>,
     auth: AuthContext,
     Path(vault_id): Path<String>,
     Query(q): Query<ActivityQuery>,
 ) -> AppResult<Json<Vec<ActivityEntry>>> {
+    auth.check_scope(&vault_id, VaultRole::Viewer, None)?;
     let limit = q.limit.clamp(1, 200);
     let rows = state
         .db
         .run_read(move |conn| {
             verify_vault_role(conn, &vault_id, &auth.user_id, VaultRole::Viewer)?;
-            let mut stmt = conn.prepare(
-                "SELECT seq, path, rev, deleted, device_id, created_at
-                 FROM changes
-                 WHERE vault_id = ?1
-                 ORDER BY seq DESC
+            let mut stmt = conn.prepare_cached(
+                "SELECT c.seq, c.path, c.rev, c.deleted, c.device_id, c.created_at,
+                        d.name, u.email, c.op, c.prev_path
+                 FROM changes c
+                 LEFT JOIN devices d ON d.id = c.device_id
+                 LEFT JOIN users u ON u.id = d.user_id
+                 WHERE c.vault_id = ?1
+                 ORDER BY c.seq DESC
                  LIMIT ?2",
             )?;
             let list = stmt
@@ -192,6 +207,10 @@ pub async fn vault_activity(
                         deleted: r.get::<_, i64>(3)? != 0,
                         device_id: r.get(4)?,
                         created_at: r.get(5)?,
+                        device_name: r.get(6)?,
+                        user_email: r.get(7)?,
+                        op: r.get(8)?,
+                        prev_path: r.get(9)?,
                     })
                 })?
                 .collect::<Result<Vec<_>, _>>()?;

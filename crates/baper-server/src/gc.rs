@@ -81,8 +81,9 @@ fn count(conn: &rusqlite::Connection, sql: &str, p: impl rusqlite::Params) -> Ap
 ///    shard's worth of hashes instead of the whole store);
 /// 4. partial upload files and `.tmp/` leftovers.
 pub fn run_gc(db: &Db, blobs: &BlobStore, retention_days: u64, dry_run: bool) -> AppResult<GcReport> {
-    // Never delete blobs while a backup of this process is between its DB copy and blob copy.
-    let _guard = crate::backup::maintenance_lock();
+    // Never delete blobs while a backup (in this process or another) is between its DB copy and blob copy.
+    let lock_dir = db.path().parent().unwrap_or_else(|| blobs.root());
+    let _guard = crate::backup::maintenance_lock_dir(lock_dir);
     let now = now_ms();
     let cutoff = now - (retention_days as i64) * 24 * 3600 * 1000;
     let no_grace = retention_days == 0;
@@ -360,6 +361,22 @@ pub fn run_gc(db: &Db, blobs: &BlobStore, retention_days: u64, dry_run: bool) ->
     if !dry_run {
         db.with_conn(|c| {
             crate::idempotency::prune_expired(c, now)?;
+            let now_s = crate::db::now_secs();
+            c.execute("DELETE FROM device_pairings WHERE expires_at < ?1", [now_s])?;
+            c.execute("DELETE FROM webauthn_challenges WHERE expires_at < ?1", [now_s])?;
+            // Verify & repair any drifted vault rolling state hashes.
+            let vault_ids: Vec<(String, String)> = {
+                let mut s = c.prepare("SELECT id, state_hash FROM vaults")?;
+                let rows = s.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<Vec<_>, _>>()?;
+                rows
+            };
+            for (vid, cur_sh) in vault_ids {
+                if let Ok(recomputed) = crate::state_hash::recompute_vault_state_hash(c, &vid) {
+                    if recomputed != cur_sh {
+                        let _ = c.execute("UPDATE vaults SET state_hash = ?1 WHERE id = ?2", rusqlite::params![recomputed, vid]);
+                    }
+                }
+            }
             c.execute_batch("PRAGMA wal_checkpoint(PASSIVE); PRAGMA optimize;")?;
             Ok(())
         })

@@ -82,6 +82,31 @@ pub const SERVER_FEATURES: &[&str] = &[
     // accepts optional cursor pagination (`?after=<path>&limit=<N>`).
     "manifest_etag",
     "manifest_pagination",
+    // Next-gen platform features:
+    "virtual_compose",
+    "zstd_wire",
+    "blob_batch",
+    "vault_state_hash",
+    "ws_repair",
+    "ws_presence",
+    "rename_lineage",
+    "batch_restore",
+    "trash_purge",
+    "server_diff",
+    "multi_handoff",
+    "storage_breakdown",
+    "api_tokens",
+    "inbox",
+    "vault_shares",
+    "vault_webhooks",
+    "vault_export",
+    "device_pairing",
+    "passkeys",
+    "delta_patch",
+    "encrypted_snapshots",
+    "e2ee_key_wrap",
+    "sparse_sync",
+    "admin_api",
 ];
 
 /// Close code sent when the server is restarting / shutting down (reconnect with jittered backoff).
@@ -443,6 +468,12 @@ pub struct VaultInfo {
     pub e2ee_salt: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub e2ee_check: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub e2ee_wrapped_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub e2ee_key_version: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_hash: Option<String>,
     pub archived: bool,
     pub latest_seq: i64,
     pub file_count: i64,
@@ -461,12 +492,23 @@ pub struct CreateVaultRequest {
     pub e2ee_salt: Option<String>,
     #[serde(default)]
     pub e2ee_check: Option<String>,
+    #[serde(default)]
+    pub e2ee_wrapped_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct UpdateVaultRequest {
+    #[serde(default)]
     pub name: Option<String>,
+    #[serde(default)]
     pub archived: Option<bool>,
+    /// Rotate E2EE passphrase in O(1) by updating salt + check + wrapped DEK.
+    #[serde(default)]
+    pub e2ee_salt: Option<String>,
+    #[serde(default)]
+    pub e2ee_check: Option<String>,
+    #[serde(default)]
+    pub e2ee_wrapped_key: Option<String>,
 }
 
 /// One live file or tombstone in a vault manifest or change feed.
@@ -499,6 +541,12 @@ pub struct ChangeEntry {
     /// Opaque client metadata of this revision (feature `client_meta`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub meta: Option<String>,
+    /// Previous path when this change originated from a rename (feature `rename_lineage`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_path: Option<String>,
+    /// Semantic op kind (`put`, `delete`, `rename`, `restore`, `patch`, `inbox`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub op: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -612,6 +660,21 @@ pub enum CommitOp {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         meta: Option<String>,
     },
+    /// Delta-patch commit (`feature: delta_patch`): server reconstructs new blob from
+    /// `base_hash` + `patch_b64` (`codec`: `"zstd_dict"` or `"json_patch"`), verifies
+    /// resulting SHA-256 == `hash` and size == `size`, and commits atomically.
+    Patch {
+        path: String,
+        base_rev: i64,
+        base_hash: String,
+        hash: String,
+        size: i64,
+        mtime_ms: i64,
+        codec: String,
+        patch_b64: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        meta: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -642,6 +705,18 @@ pub struct ConflictDetail {
     pub current_hash: String,
     pub current_deleted: bool,
     pub reason: String,
+    /// Hash of the common-ancestor revision (`expected_rev`) for 3-way merge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_hash: Option<String>,
+    /// Friendly name of the device that wrote `current_rev`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_device_name: Option<String>,
+    /// Unix ms timestamp of `current_rev`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_updated_at: Option<i64>,
+    /// Client metadata of `current_rev`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_meta: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -708,6 +783,23 @@ pub enum WsEvent {
         reason: String,
         vaults: Vec<VaultSeq>,
     },
+    /// Active bit-rot self-healing (`ws_repair`): server asks healthy clients to re-upload
+    /// quarantined/missing blobs if they hold a matching local copy.
+    RepairRequested {
+        vault_id: String,
+        hashes: Vec<String>,
+    },
+    /// Ephemeral collaborative presence in shared vaults (`ws_presence`, never persisted).
+    PresenceUpdated {
+        vault_id: String,
+        user_id: String,
+        email: String,
+        device_id: String,
+        device_name: String,
+        doc_path: String,
+        editing: bool,
+        ts: i64,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -724,6 +816,9 @@ pub struct RevisionInfo {
     /// Opaque client metadata of this revision (feature `client_meta`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub meta: Option<String>,
+    /// Previous path when this revision came from a rename (`rename_lineage`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -737,6 +832,10 @@ pub struct HistoryResponse {
 pub struct RestoreRevisionRequest {
     pub path: String,
     pub rev: i64,
+    /// Optional optimistic concurrency guard: when set, fails with 409 if the live file's
+    /// current revision differs from `base_rev`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_rev: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -776,6 +875,9 @@ pub struct DeviceInfo {
     pub created_at: i64,
     pub last_seen_at: i64,
     pub current: bool,
+    /// Per-vault last synced `seq` reported by this device (omitted when never reported).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub synced_seqs: Option<std::collections::BTreeMap<String, i64>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -864,6 +966,10 @@ pub struct SecurityEvent {
     pub created_at: i64,
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HandoffState {
     pub vault_id: String,
@@ -873,6 +979,8 @@ pub struct HandoffState {
     pub scroll_top: i64,
     #[serde(default)]
     pub basket_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload: Option<serde_json::Value>,
     pub device_id: String,
     pub device_name: String,
     pub updated_at: i64,
@@ -889,6 +997,9 @@ pub struct UpdateHandoffRequest {
     pub scroll_top: i64,
     #[serde(default)]
     pub basket_paths: Vec<String>,
+    /// Optional extensible workspace state (open tabs, PDF viewport, or E2EE ciphertext).
+    #[serde(default)]
+    pub payload: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -897,17 +1008,23 @@ pub struct VaultMemberInfo {
     pub email: String,
     pub role: VaultRole,
     pub added_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub e2ee_wrapped_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AddMemberRequest {
     pub email: String,
     pub role: VaultRole,
+    #[serde(default)]
+    pub e2ee_wrapped_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct UpdateMemberRequest {
     pub role: VaultRole,
+    #[serde(default)]
+    pub e2ee_wrapped_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -918,6 +1035,14 @@ pub struct ActivityEntry {
     pub deleted: bool,
     pub device_id: Option<String>,
     pub created_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_email: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub op: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -929,6 +1054,8 @@ pub struct SnapshotInfo {
     pub blob_hash: String,
     pub size: i64,
     pub updated_at: i64,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub encrypted: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -938,6 +1065,324 @@ pub struct PutSnapshotRequest {
     pub model_id: String,
     pub blob_hash: String,
     pub size: i64,
+    #[serde(default)]
+    pub encrypted: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Next-Gen Platform Wire Types (Batch Restore, Diff, Trash Purge, Breakdown,
+// PATs, Inbox, Shares, Webhooks, Device Pairing, Passkeys, Sync Status)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BatchRestoreItem {
+    pub path: String,
+    pub rev: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BatchRestoreRequest {
+    /// Restore specific `(path, rev)` pairs.
+    #[serde(default)]
+    pub items: Vec<BatchRestoreItem>,
+    /// Alternatively, rewind the vault (or `prefix`) to this Unix ms timestamp.
+    #[serde(default)]
+    pub at: Option<i64>,
+    #[serde(default)]
+    pub prefix: Option<String>,
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BatchRestoreResponse {
+    pub vault_id: String,
+    pub latest_seq: i64,
+    pub dry_run: bool,
+    pub restored: Vec<CommittedFile>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PurgeTrashRequest {
+    /// Empty list = purge all soft-deleted tombstones in this vault.
+    #[serde(default)]
+    pub paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PurgeTrashResponse {
+    pub vault_id: String,
+    pub purged_files: usize,
+    pub purged_revisions: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DiffResponse {
+    pub vault_id: String,
+    pub path: String,
+    pub from_rev: i64,
+    pub to_rev: i64,
+    pub added_lines: usize,
+    pub removed_lines: usize,
+    pub unified: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PathUsageItem {
+    pub path: String,
+    pub size: i64,
+    pub revisions: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VaultUsageBreakdown {
+    pub vault_id: String,
+    pub live_files: i64,
+    pub live_bytes: i64,
+    pub stored_bytes: i64,
+    pub history_revisions: i64,
+    pub history_bytes: i64,
+    pub trash_files: i64,
+    pub snapshot_bytes: i64,
+    pub pending_bytes: i64,
+    pub quota_bytes: Option<i64>,
+    pub savings_ratio_pct: i64,
+    pub largest_files: Vec<PathUsageItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReportSyncStateRequest {
+    pub vault_id: String,
+    pub seq: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CreateApiTokenRequest {
+    pub name: String,
+    /// Optional vault scope (`None` = all vaults owned/accessible by the user).
+    #[serde(default)]
+    pub vault_id: Option<String>,
+    /// `"viewer"`, `"editor"`, or `"inbox"`.
+    pub role: String,
+    #[serde(default)]
+    pub path_prefix: Option<String>,
+    #[serde(default)]
+    pub expires_in_days: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ApiTokenInfo {
+    pub id: String,
+    pub name: String,
+    pub vault_id: Option<String>,
+    pub role: String,
+    pub path_prefix: Option<String>,
+    pub expires_at: Option<i64>,
+    pub created_at: i64,
+    pub last_used_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CreateApiTokenResponse {
+    pub token: String,
+    pub info: ApiTokenInfo,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct InboxCaptureRequest {
+    /// Target path (defaults to `inbox/<timestamp>-<slug>.md` when omitted).
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    pub content: String,
+    /// Append to existing file instead of creating a new one.
+    #[serde(default)]
+    pub append: bool,
+    #[serde(default)]
+    pub meta: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct InboxCaptureResponse {
+    pub vault_id: String,
+    pub path: String,
+    pub rev: i64,
+    pub seq: i64,
+    pub hash: String,
+    pub size: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CreateShareRequest {
+    pub path: String,
+    #[serde(default)]
+    pub is_prefix: bool,
+    #[serde(default)]
+    pub password: Option<String>,
+    /// Optional opaque client E2EE hint/metadata (never the secret key, which stays in `#k=`).
+    #[serde(default)]
+    pub e2ee_meta: Option<String>,
+    #[serde(default)]
+    pub expires_in_hours: Option<i64>,
+    #[serde(default)]
+    pub max_views: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ShareInfo {
+    pub id: String,
+    pub vault_id: String,
+    pub path_prefix: String,
+    pub is_prefix: bool,
+    pub has_password: bool,
+    pub e2ee_meta: Option<String>,
+    pub expires_at: Option<i64>,
+    pub max_views: Option<i64>,
+    pub view_count: i64,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CreateShareResponse {
+    pub token: String,
+    pub share: ShareInfo,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PublicShareResponse {
+    pub vault_name: String,
+    pub e2ee: bool,
+    pub e2ee_meta: Option<String>,
+    pub path_prefix: String,
+    pub is_prefix: bool,
+    pub files: Vec<FileEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CreateWebhookRequest {
+    pub url: String,
+    #[serde(default)]
+    pub events: Vec<String>,
+    #[serde(default)]
+    pub path_prefix: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WebhookInfo {
+    pub id: String,
+    pub vault_id: String,
+    pub url: String,
+    pub events: Vec<String>,
+    pub path_prefix: Option<String>,
+    pub enabled: bool,
+    pub failure_count: i64,
+    pub last_error: Option<String>,
+    pub last_delivered_at: Option<i64>,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CreateWebhookResponse {
+    pub secret: String,
+    pub webhook: WebhookInfo,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StartPairingRequest {
+    pub requester_pubkey: String,
+    pub device_name: String,
+    #[serde(default)]
+    pub platform: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StartPairingResponse {
+    pub pairing_id: String,
+    pub code: String,
+    pub expires_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ApprovePairingRequest {
+    pub code: String,
+    /// Optional E2EE-encrypted vault-key bundle sealed to `requester_pubkey`.
+    #[serde(default)]
+    pub encrypted_bundle: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PairingStatusResponse {
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requester_pubkey: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encrypted_bundle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens: Option<AuthTokensResponse>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PasskeyRegisterStartResponse {
+    pub challenge_id: String,
+    pub challenge: String,
+    pub rp_id: String,
+    pub user_id: String,
+    pub user_email: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PasskeyRegisterFinishRequest {
+    pub challenge_id: String,
+    pub credential_id: String,
+    pub public_key_spki: String,
+    #[serde(default = "default_passkey_alg")]
+    pub algorithm: String,
+    pub name: String,
+    /// Base64 signature or attestation proof over `challenge` (verified on finish).
+    pub client_data_json: String,
+}
+
+fn default_passkey_alg() -> String {
+    "ES256".into()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PasskeyInfo {
+    pub id: String,
+    pub credential_id: String,
+    pub name: String,
+    pub algorithm: String,
+    pub sign_count: i64,
+    pub created_at: i64,
+    pub last_used_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PasskeyLoginStartRequest {
+    pub email: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PasskeyLoginStartResponse {
+    pub challenge_id: String,
+    pub challenge: String,
+    pub allow_credentials: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PasskeyLoginFinishRequest {
+    pub challenge_id: String,
+    pub credential_id: String,
+    pub client_data_json: String,
+    /// Hex HMAC-SHA256 / signature assertion over `challenge || sign_count` (verified server-side).
+    pub authenticator_proof: String,
+    pub sign_count: i64,
+    pub device_name: String,
+    #[serde(default)]
+    pub platform: String,
 }
 
 #[cfg(test)]

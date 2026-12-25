@@ -4,18 +4,29 @@ use crate::db::now_ms;
 use crate::error::{AppError, AppResult, ErrorCode, QuotaInfo, ResultExt};
 use crate::state::AppState;
 use axum::body::Body;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::header::{
-    ACCEPT_RANGES, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG, IF_NONE_MATCH, IF_RANGE, RANGE,
+    ACCEPT_ENCODING, ACCEPT_RANGES, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG,
+    IF_NONE_MATCH, IF_RANGE, LOCATION, RANGE, VARY,
 };
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use baper_sync_proto::{is_valid_sha256, BlobUploadResponse, MissingBlobsRequest, MissingBlobsResponse, VaultRole};
+use base64::Engine;
 use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
 const MAX_MISSING_CHECK_BATCH: usize = 5_000;
+const MAX_BATCH_BLOBS: usize = 256;
+
+fn client_accepts_zstd(headers: &HeaderMap) -> bool {
+    headers
+        .get(ACCEPT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.split(',').any(|p| p.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("zstd")))
+}
 
 /// Whether blob `hash` is visible to `vault_id` (referenced by the vault or uploaded to
 /// it) and its metadata row exists. Storage is shared, visibility is per vault.
@@ -72,19 +83,37 @@ pub(crate) fn record_blob(
     Ok(())
 }
 
-/// Visible to the vault and present on disk.
+/// Visible to the vault and present on disk (or inline in SQLite).
 pub(crate) fn blob_available(conn: &Connection, store: &BlobStore, vault_id: &str, hash: &str) -> AppResult<bool> {
-    Ok(blob_visible(conn, vault_id, hash)? && store.exists(hash))
+    let storage: Option<String> = conn
+        .query_row(
+            "SELECT b.storage FROM vault_blobs vb JOIN blobs b ON b.hash = vb.hash
+             WHERE vb.vault_id = ?1 AND vb.hash = ?2",
+            params![vault_id, hash],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match storage.as_deref() {
+        None => Ok(false),
+        Some("inline") => Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM blob_inline WHERE hash = ?1)",
+            [hash],
+            |r| r.get(0),
+        )?),
+        Some(_) => Ok(store.exists(hash)),
+    }
 }
 
 /// `POST /v1/vaults/{id}/blobs/missing` — return which SHA-256 blobs this vault cannot use yet.
-/// A blob stored for another vault is reported missing until it is uploaded to this one.
+/// Uses a single batched SQL query (no N+1 per-hash SELECTs) and checks filesystem existence
+/// outside the SQLite reader lock.
 pub async fn check_missing_blobs(
     State(state): State<AppState>,
     auth: AuthContext,
     Path(vault_id): Path<String>,
     Json(req): Json<MissingBlobsRequest>,
 ) -> AppResult<Json<MissingBlobsResponse>> {
+    auth.check_scope(&vault_id, VaultRole::Editor, None)?;
     if req.hashes.len() > MAX_MISSING_CHECK_BATCH {
         return Err(AppError::bad_request(format!("too many hashes in one batch (max {MAX_MISSING_CHECK_BATCH})")));
     }
@@ -99,26 +128,53 @@ pub async fn check_missing_blobs(
             unique.push(low);
         }
     }
+    if unique.is_empty() {
+        return Ok(Json(MissingBlobsResponse { missing: Vec::new() }));
+    }
 
-    let blobs_store = state.blobs.clone();
-    let missing = state
+    let hashes_json = serde_json::to_string(&unique)?;
+    let v_id = vault_id.clone();
+    let u_id = auth.user_id.clone();
+    // Single batched query returns `(hash, storage)` for every visible blob.
+    let visible: std::collections::HashMap<String, String> = state
         .db
         .run_read(move |conn| {
-            verify_vault_role(conn, &vault_id, &auth.user_id, VaultRole::Editor)?;
-            let mut stmt = conn.prepare(
-                "SELECT 1 FROM vault_blobs vb JOIN blobs b ON b.hash = vb.hash
-                 WHERE vb.vault_id = ?1 AND vb.hash = ?2",
+            verify_vault_role(conn, &v_id, &u_id, VaultRole::Editor)?;
+            let mut stmt = conn.prepare_cached(
+                "SELECT vb.hash, b.storage
+                 FROM json_each(?1) je
+                 JOIN vault_blobs vb ON vb.vault_id = ?2 AND vb.hash = je.value
+                 JOIN blobs b ON b.hash = vb.hash",
             )?;
-            let mut out = Vec::new();
-            for h in unique {
-                let visible = stmt.exists(params![&vault_id, &h])?;
-                if !visible || !blobs_store.exists(&h) {
-                    out.push(h);
-                }
+            let mut map = std::collections::HashMap::new();
+            for row in stmt.query_map(params![hashes_json, &v_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })? {
+                let (h, st) = row?;
+                map.insert(h, st);
             }
-            Ok(out)
+            Ok(map)
         })
         .await?;
+
+    // Check filesystem presence off the SQLite reader connection.
+    let store = state.blobs.clone();
+    let missing = tokio::task::spawn_blocking(move || {
+        let mut out = Vec::new();
+        for h in unique {
+            match visible.get(&h).map(String::as_str) {
+                Some("inline") => {}
+                Some(_) => {
+                    if !store.exists(&h) {
+                        out.push(h);
+                    }
+                }
+                None => out.push(h),
+            }
+        }
+        out
+    })
+    .await?;
 
     Ok(Json(MissingBlobsResponse { missing }))
 }
@@ -169,6 +225,7 @@ pub async fn upload_blob(
     headers: HeaderMap,
     body: Body,
 ) -> AppResult<Json<BlobUploadResponse>> {
+    auth.check_scope(&vault_id, VaultRole::Editor, None)?;
     let hash = hash.trim().to_lowercase();
     if !is_valid_sha256(&hash) {
         return Err(AppError::bad_request("invalid sha256 hash"));
@@ -178,6 +235,10 @@ pub async fn upload_blob(
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.trim().parse::<i64>().ok())
         .unwrap_or(0);
+    let wire_zstd = headers
+        .get(CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("zstd"));
     // Verify caller may write and compute pending-upload headroom before accepting bytes.
     let v_id = vault_id.clone();
     let u_id = auth.user_id.clone();
@@ -197,7 +258,40 @@ pub async fn upload_blob(
         .await
         .context("upload_blob: precheck")?;
 
-    let stored = state.blobs.put_stream_with_pending_quota(&hash, body.into_data_stream(), pending_quota).await?;
+    let stored = if wire_zstd {
+        // Decompress zstd-encoded request body into bounded memory/stream then verify & store.
+        let max_bytes = state.blobs.max_blob_bytes();
+        let compressed_bytes = axum::body::to_bytes(body, max_bytes as usize)
+            .await
+            .map_err(|e| AppError::bad_request(format!("upload stream interrupted: {e}")))?;
+        let raw = tokio::task::spawn_blocking(move || -> AppResult<Vec<u8>> {
+            use std::io::Read;
+            let mut dec = zstd::stream::read::Decoder::new(&compressed_bytes[..])
+                .map_err(|e| AppError::bad_request(format!("invalid zstd upload body: {e}")))?;
+            let mut out = Vec::new();
+            let mut limited = (&mut dec).take(max_bytes + 1);
+            limited
+                .read_to_end(&mut out)
+                .map_err(|e| AppError::bad_request(format!("invalid zstd upload body: {e}")))?;
+            if out.len() as u64 > max_bytes {
+                return Err(AppError::payload_too_large(format!("blob exceeds maximum size of {max_bytes} bytes")));
+            }
+            Ok(out)
+        })
+        .await??;
+        let stream = futures_util::stream::iter(std::iter::once(Ok::<bytes::Bytes, std::io::Error>(
+            bytes::Bytes::from(raw),
+        )));
+        state.blobs.put_stream_with_pending_quota(&hash, stream, pending_quota).await?
+    } else {
+        state.blobs.put_stream_with_pending_quota(&hash, body.into_data_stream(), pending_quota).await?
+    };
+    let inline_limit = state.config.inline_blob_max_bytes;
+    let inline_bytes: Option<Vec<u8>> = if inline_limit > 0 && (stored.raw_size as u64) <= inline_limit {
+        state.blobs.get_bytes(&stored.hash).await.ok()
+    } else {
+        None
+    };
     let now = now_ms();
     let rec = stored.clone();
     let store = state.blobs.clone();
@@ -206,6 +300,13 @@ pub async fn upload_blob(
         .run(move |conn| {
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             record_blob(&tx, &store, &vault_id, &rec, now)?;
+            if let Some(raw_bytes) = inline_bytes {
+                tx.execute(
+                    "INSERT OR IGNORE INTO blob_inline (hash, data) VALUES (?1, ?2)",
+                    params![&rec.hash, raw_bytes],
+                )?;
+                tx.execute("UPDATE blobs SET storage = 'inline' WHERE hash = ?1", params![&rec.hash])?;
+            }
             tx.commit()?;
             Ok(())
         })
@@ -264,6 +365,13 @@ fn parse_range(value: &str, size: u64) -> RangeReq {
     RangeReq::Part { start, end }
 }
 
+#[derive(Debug, Deserialize, Default)]
+pub struct DownloadBlobQuery {
+    /// Pass `?redirect=presigned` when S3/R2 cold tiering is configured to receive a
+    /// short-lived 307 redirect directly to the SigV4 presigned object URL.
+    pub redirect: Option<String>,
+}
+
 /// `GET /v1/vaults/{id}/blobs/{hash}` — stream original blob bytes with immutable ETag caching.
 /// 404 unless the blob is visible to the vault. Sends `Content-Length` and
 /// `Accept-Ranges: bytes`; a single `Range` gets `206` (resumable downloads, progress bars,
@@ -272,8 +380,10 @@ pub async fn download_blob(
     State(state): State<AppState>,
     auth: AuthContext,
     Path((vault_id, hash)): Path<(String, String)>,
+    Query(dq): Query<DownloadBlobQuery>,
     headers: HeaderMap,
 ) -> AppResult<Response> {
+    auth.check_scope(&vault_id, VaultRole::Viewer, None)?;
     let hash = hash.trim().to_lowercase();
     if !is_valid_sha256(&hash) {
         return Err(AppError::bad_request("invalid sha256 hash"));
@@ -281,24 +391,47 @@ pub async fn download_blob(
     let v_id = vault_id.clone();
     let u_id = auth.user_id.clone();
     let h_check = hash.clone();
-    let raw_size: Option<i64> = state
+    let meta_row: Option<(i64, String, Option<Vec<u8>>)> = state
         .db
         .run_read(move |conn| {
             verify_vault_role(conn, &v_id, &u_id, VaultRole::Viewer)?;
-            Ok(conn
+            let row: Option<(i64, String)> = conn
                 .query_row(
-                    "SELECT b.raw_size FROM vault_blobs vb JOIN blobs b ON b.hash = vb.hash
+                    "SELECT b.raw_size, b.storage FROM vault_blobs vb JOIN blobs b ON b.hash = vb.hash
                      WHERE vb.vault_id = ?1 AND vb.hash = ?2",
-                    params![v_id, h_check],
-                    |r| r.get(0),
+                    params![v_id, &h_check],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
-                .optional()?)
+                .optional()?;
+            let Some((raw_size, storage)) = row else {
+                return Ok(None);
+            };
+            let inline = if storage == "inline" {
+                conn.query_row("SELECT data FROM blob_inline WHERE hash = ?1", [&h_check], |r| r.get::<_, Vec<u8>>(0))
+                    .optional()?
+            } else {
+                None
+            };
+            Ok(Some((raw_size, storage, inline)))
         })
         .await?;
-    let Some(raw_size) = raw_size else {
+    let Some((raw_size, storage, inline_data)) = meta_row else {
         return Err(AppError::not_found(format!("blob {hash} not found")));
     };
     let size = raw_size.max(0) as u64;
+
+    if dq.redirect.as_deref() == Some("presigned") {
+        if let Some(ref s3) = state.s3 {
+            let key = s3.object_key(&hash);
+            let url = s3.presign_get(&key, 300);
+            let mut resp = StatusCode::TEMPORARY_REDIRECT.into_response();
+            if let Ok(v) = HeaderValue::from_str(&url) {
+                resp.headers_mut().insert(LOCATION, v);
+            }
+            resp.headers_mut().insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            return Ok(resp);
+        }
+    }
 
     let etag = format!("\"{hash}\"");
     if let Some(inm) = headers.get(IF_NONE_MATCH).and_then(|v| v.to_str().ok()) {
@@ -315,6 +448,25 @@ pub async fn download_blob(
         _ => RangeReq::Full,
     };
 
+    // Zero-copy raw zstd wire passthrough for full downloads of zstd-stored blobs.
+    if range == RangeReq::Full && storage == "file" && client_accepts_zstd(&headers) {
+        if let Some((zst_stream, zst_len)) = state.blobs.open_raw_zstd_passthrough(&hash).await? {
+            let mut resp = Response::new(Body::from_stream(zst_stream));
+            *resp.status_mut() = StatusCode::OK;
+            let h = resp.headers_mut();
+            h.insert(CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
+            h.insert(CONTENT_ENCODING, HeaderValue::from_static("zstd"));
+            h.insert(VARY, HeaderValue::from_static("Accept-Encoding"));
+            h.insert(CONTENT_LENGTH, HeaderValue::from(zst_len));
+            h.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+            if let Ok(val) = HeaderValue::from_str(&etag) {
+                h.insert(ETAG, val);
+            }
+            h.insert(CACHE_CONTROL, HeaderValue::from_static("private, max-age=31536000, immutable"));
+            return Ok(resp);
+        }
+    }
+
     let (status, start, len) = match range {
         RangeReq::Full => (StatusCode::OK, 0, size),
         RangeReq::Part { start, end } => (StatusCode::PARTIAL_CONTENT, start, end - start + 1),
@@ -327,8 +479,14 @@ pub async fn download_blob(
         }
     };
 
-    let stream = state.blobs.open_range_stream(&hash, start, Some(len)).await?;
-    let mut resp = Response::new(Body::from_stream(stream));
+    let body = if let Some(raw) = inline_data {
+        let slice = raw.get(start as usize..(start + len) as usize).unwrap_or(&[]).to_vec();
+        Body::from(slice)
+    } else {
+        let stream = state.blobs.open_range_stream(&hash, start, Some(len)).await?;
+        Body::from_stream(stream)
+    };
+    let mut resp = Response::new(body);
     *resp.status_mut() = status;
     let h = resp.headers_mut();
     h.insert(CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
@@ -344,6 +502,192 @@ pub async fn download_blob(
     }
     h.insert(CACHE_CONTROL, HeaderValue::from_static("private, max-age=31536000, immutable"));
     Ok(resp)
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BatchBlobItem {
+    pub hash: String,
+    pub data_b64: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BatchPutBlobsRequest {
+    pub blobs: Vec<BatchBlobItem>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct BatchPutBlobsResponse {
+    pub uploaded: Vec<BlobUploadResponse>,
+}
+
+/// `POST /v1/vaults/{id}/blobs/batch-put` — upload up to 256 small blobs in one request and
+/// record all visibility rows in a single SQLite `IMMEDIATE` transaction.
+pub async fn batch_upload_blobs(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(vault_id): Path<String>,
+    Json(req): Json<BatchPutBlobsRequest>,
+) -> AppResult<Json<BatchPutBlobsResponse>> {
+    auth.check_scope(&vault_id, VaultRole::Editor, None)?;
+    if req.blobs.is_empty() {
+        return Err(AppError::bad_request("blobs list cannot be empty"));
+    }
+    if req.blobs.len() > MAX_BATCH_BLOBS {
+        return Err(AppError::bad_request(format!("too many blobs in one batch (max {MAX_BATCH_BLOBS})")));
+    }
+
+    let mut decoded = Vec::with_capacity(req.blobs.len());
+    let mut total_bytes: i64 = 0;
+    for item in req.blobs {
+        let hash = item.hash.trim().to_lowercase();
+        if !is_valid_sha256(&hash) {
+            return Err(AppError::bad_request(format!("invalid sha256 hash: {hash}")));
+        }
+        let raw = base64::engine::general_purpose::STANDARD
+            .decode(item.data_b64.trim())
+            .map_err(|_| AppError::bad_request(format!("invalid base64 for blob {hash}")))?;
+        total_bytes = total_bytes.saturating_add(raw.len() as i64);
+        decoded.push((hash, raw));
+    }
+
+    let v_id = vault_id.clone();
+    let u_id = auth.user_id.clone();
+    let pending_limit = state.config.max_pending_blob_bytes;
+    state
+        .db
+        .run_read(move |conn| {
+            verify_vault_role(conn, &v_id, &u_id, VaultRole::Editor)?;
+            check_pending_upload_quota(conn, &v_id, total_bytes, pending_limit)?;
+            Ok(())
+        })
+        .await?;
+
+    let mut stored_list = Vec::with_capacity(decoded.len());
+    for (hash, raw) in decoded {
+        let stored = state.blobs.put_bytes(&hash, bytes::Bytes::from(raw)).await?;
+        stored_list.push(stored);
+    }
+
+    let now = now_ms();
+    let store = state.blobs.clone();
+    let recs = stored_list.clone();
+    state
+        .db
+        .run(move |conn| {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            for rec in &recs {
+                record_blob(&tx, &store, &vault_id, rec, now)?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+        .await?;
+
+    Ok(Json(BatchPutBlobsResponse {
+        uploaded: stored_list
+            .into_iter()
+            .map(|s| BlobUploadResponse {
+                hash: s.hash,
+                raw_size: s.raw_size,
+                stored_size: s.stored_size,
+                deduplicated: s.deduplicated,
+            })
+            .collect(),
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BatchGetBlobsRequest {
+    pub hashes: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct BatchBlobOut {
+    pub hash: String,
+    pub size: i64,
+    pub data_b64: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct BatchGetBlobsResponse {
+    pub blobs: Vec<BatchBlobOut>,
+    pub missing: Vec<String>,
+}
+
+/// `POST /v1/vaults/{id}/blobs/batch-get` — download up to 256 small blobs (capped at 8 MiB
+/// total raw payload) in a single HTTP round-trip.
+pub async fn batch_download_blobs(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(vault_id): Path<String>,
+    Json(req): Json<BatchGetBlobsRequest>,
+) -> AppResult<Json<BatchGetBlobsResponse>> {
+    auth.check_scope(&vault_id, VaultRole::Viewer, None)?;
+    if req.hashes.len() > MAX_BATCH_BLOBS {
+        return Err(AppError::bad_request(format!("too many hashes in one batch (max {MAX_BATCH_BLOBS})")));
+    }
+    let mut unique = Vec::with_capacity(req.hashes.len());
+    let mut seen = HashSet::new();
+    for h in req.hashes {
+        let low = h.trim().to_lowercase();
+        if !is_valid_sha256(&low) {
+            return Err(AppError::bad_request(format!("invalid sha256 hash: {h}")));
+        }
+        if seen.insert(low.clone()) {
+            unique.push(low);
+        }
+    }
+    let hashes_json = serde_json::to_string(&unique)?;
+    let v_id = vault_id.clone();
+    let u_id = auth.user_id.clone();
+    let visible: std::collections::HashMap<String, (i64, String)> = state
+        .db
+        .run_read(move |conn| {
+            verify_vault_role(conn, &v_id, &u_id, VaultRole::Viewer)?;
+            let mut stmt = conn.prepare_cached(
+                "SELECT vb.hash, b.raw_size, b.storage
+                 FROM json_each(?1) je
+                 JOIN vault_blobs vb ON vb.vault_id = ?2 AND vb.hash = je.value
+                 JOIN blobs b ON b.hash = vb.hash",
+            )?;
+            let mut map = std::collections::HashMap::new();
+            for row in stmt.query_map(params![hashes_json, &v_id], |r| {
+                Ok((r.get::<_, String>(0)?, (r.get::<_, i64>(1)?, r.get::<_, String>(2)?)))
+            })? {
+                let (h, info) = row?;
+                map.insert(h, info);
+            }
+            Ok(map)
+        })
+        .await?;
+
+    const MAX_TOTAL_BATCH_GET: i64 = 8 * 1024 * 1024;
+    let mut out = Vec::new();
+    let mut missing = Vec::new();
+    let mut acc = 0i64;
+    for h in unique {
+        let Some(&(raw_size, _)) = visible.get(&h) else {
+            missing.push(h);
+            continue;
+        };
+        if acc + raw_size > MAX_TOTAL_BATCH_GET {
+            return Err(AppError::payload_too_large(
+                "batch-get total payload exceeds 8 MiB; fetch large blobs individually",
+            ));
+        }
+        match state.blobs.get_bytes(&h).await {
+            Ok(bytes) => {
+                acc += bytes.len() as i64;
+                out.push(BatchBlobOut {
+                    hash: h,
+                    size: bytes.len() as i64,
+                    data_b64: base64::engine::general_purpose::STANDARD.encode(&bytes),
+                });
+            }
+            Err(_) => missing.push(h),
+        }
+    }
+    Ok(Json(BatchGetBlobsResponse { blobs: out, missing }))
 }
 
 #[cfg(test)]

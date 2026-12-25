@@ -1,18 +1,18 @@
 [
   {
-    "created_at": 1797148284479,
-    "current": true,
-    "id": "b1405887-5ca6-45c5-8d0e-10d8429a5df3",
-    "last_seen_at": 1797148285729,
-    "name": "Desk-PC",
-    "platform": "windows"
-  },
-  {
-    "created_at": 1797148285350,
+    "created_at": 1798227303185,
     "current": false,
-    "id": "79192477-b4a8-4135-9741-4cfe1530a9db",
-    "last_seen_at": 1797148285350,
+    "id": "e9f9c218-ac5c-48b7-ac34-f37a85208add",
+    "last_seen_at": 1798227303185,
     "name": "Work laptop",
     "platform": "linux"
+  },
+  {
+    "created_at": 1798227303129,
+    "current": true,
+    "id": "86b41b0c-f93a-4cda-a487-5bacd4647938",
+    "last_seen_at": 1798227303129,
+    "name": "Desk-PC",
+    "platform": "windows"
   }
 ]

@@ -10,8 +10,8 @@
 use crate::error::{AppError, ErrorCode};
 use axum::body::Body;
 use axum::extract::{MatchedPath, State};
-use axum::http::header::{CONTENT_LENGTH, CONTENT_TYPE};
-use axum::http::{Method, Request, StatusCode, Uri};
+use axum::http::header::{ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, VARY};
+use axum::http::{HeaderValue, Method, Request, StatusCode, Uri};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use std::any::Any;
@@ -117,6 +117,38 @@ pub async fn timeout_middleware(State(limit): State<Duration>, req: Request<Body
         Err(_) => {
             AppError::new(ErrorCode::RequestTimeout, "request timed out; retry shortly").retry_after(1).into_response()
         }
+    }
+}
+
+/// Compress JSON API responses (>= 1 KiB) with zstd when the client sends `Accept-Encoding: zstd`.
+pub async fn zstd_response_middleware(req: Request<Body>, next: Next) -> Response {
+    let accepts_zstd = req
+        .headers()
+        .get(ACCEPT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.split(',').any(|p| p.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("zstd")));
+    let is_head = req.method() == Method::HEAD;
+    let resp = next.run(req).await;
+    if !accepts_zstd || is_head || resp.headers().contains_key(CONTENT_ENCODING) || !is_json(&resp) {
+        return resp;
+    }
+    let (mut parts, body) = resp.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, 16 * 1024 * 1024).await else {
+        return Response::from_parts(parts, Body::empty());
+    };
+    if bytes.len() < 1024 {
+        return Response::from_parts(parts, Body::from(bytes));
+    }
+    let raw = bytes.clone();
+    let compressed = tokio::task::spawn_blocking(move || zstd::bulk::compress(&raw, 3)).await;
+    match compressed {
+        Ok(Ok(z)) if z.len() < bytes.len() => {
+            parts.headers.insert(CONTENT_ENCODING, HeaderValue::from_static("zstd"));
+            parts.headers.insert(VARY, HeaderValue::from_static("Accept-Encoding"));
+            parts.headers.insert(CONTENT_LENGTH, HeaderValue::from(z.len()));
+            Response::from_parts(parts, Body::from(z))
+        }
+        _ => Response::from_parts(parts, Body::from(bytes)),
     }
 }
 

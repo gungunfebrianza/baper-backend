@@ -26,12 +26,60 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
-/// Serialises GC and backups inside one process: GC deleting a blob between a backup's DB
-/// snapshot and its blob copy would leave the backup referencing a blob it lacks.
+/// Serialises GC and backups both inside one process and across processes (e.g. a CLI `gc`
+/// running beside a live `serve` backup) via an advisory lock file `<data_dir>/.maintenance.lock`.
 static MAINTENANCE: Mutex<()> = Mutex::new(());
 
-pub(crate) fn maintenance_lock() -> MutexGuard<'static, ()> {
-    MAINTENANCE.lock().unwrap_or_else(|e| e.into_inner())
+pub(crate) struct MaintenanceGuard {
+    _in_proc: MutexGuard<'static, ()>,
+    lock_path: Option<PathBuf>,
+}
+
+impl Drop for MaintenanceGuard {
+    fn drop(&mut self) {
+        if let Some(p) = &self.lock_path {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+/// Acquire both the in-process mutex and a cross-process lock file in `data_dir` (waiting up
+/// to 30 seconds for another process, and reclaiming stale locks older than 6 hours).
+pub(crate) fn maintenance_lock_dir(data_dir: &Path) -> MaintenanceGuard {
+    let in_proc = MAINTENANCE.lock().unwrap_or_else(|e| e.into_inner());
+    let lock_path = data_dir.join(".maintenance.lock");
+    let _ = std::fs::create_dir_all(data_dir);
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let mut acquired = false;
+    loop {
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&lock_path) {
+            Ok(mut f) => {
+                use std::io::Write;
+                let _ = writeln!(f, "pid={}", std::process::id());
+                acquired = true;
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                // Reclaim stale lock left by a hard-killed process (> 6 hours old).
+                let stale = std::fs::metadata(&lock_path)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|m| SystemTime::now().duration_since(m).ok())
+                    .is_some_and(|age| age > Duration::from_secs(6 * 3600));
+                if stale {
+                    let _ = std::fs::remove_file(&lock_path);
+                    continue;
+                }
+                if std::time::Instant::now() >= deadline {
+                    tracing::warn!(path = %lock_path.display(), "proceeding after waiting 30 s for cross-process maintenance lock");
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(_) => break,
+        }
+    }
+    MaintenanceGuard { _in_proc: in_proc, lock_path: acquired.then_some(lock_path) }
 }
 
 /// Name of the shared blob folder inside a backup directory.
@@ -108,7 +156,8 @@ fn blob_rel_path(hash: &str) -> PathBuf {
 /// Create a backup in `out_dir`: online DB copy, integrity check, incremental blob copy,
 /// manifest. Fails (after keeping the bad copy as `*.db.corrupt`) when the check fails.
 pub fn run_backup(db: &Db, blobs: &BlobStore, out_dir: &Path, opts: &BackupOptions) -> AppResult<BackupReport> {
-    let _guard = maintenance_lock();
+    let lock_dir = db.path().parent().unwrap_or_else(|| blobs.root());
+    let _guard = maintenance_lock_dir(lock_dir);
     let mut report = BackupReport { dry_run: opts.dry_run, ..Default::default() };
     let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S").to_string();
     let db_name = format!("baper-{stamp}.db");
@@ -434,6 +483,7 @@ fn drill_in(
             "SELECT DISTINCT hash FROM files WHERE hash != ''",
             "SELECT DISTINCT hash FROM revisions WHERE hash != ''",
             "SELECT DISTINCT blob_hash FROM vault_snapshots WHERE blob_hash != ''",
+            "SELECT DISTINCT chunk_hash FROM blob_chunks WHERE chunk_hash != ''",
         ] {
             let mut s = conn.prepare(sql)?;
             for h in s.query_map([], |r| r.get::<_, String>(0))? {

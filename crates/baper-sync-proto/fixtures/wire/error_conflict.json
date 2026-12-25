@@ -3,8 +3,11 @@
   "conflicts": [
     {
       "current_deleted": false,
+      "current_device_name": "Desk-PC",
       "current_hash": "90f8ec5669cd34183b9b0fdf8b94f5efb4c3672876330f4aa76088c2b4ad17be",
+      "current_meta": "ph1:5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e",
       "current_rev": 1,
+      "current_updated_at": 1798227303209,
       "expected_rev": 0,
       "path": "notes/hello.md",
       "reason": "revision mismatch"

@@ -87,6 +87,17 @@ pub async fn flush_last_seen(db: &Db) -> AppResult<usize> {
     res
 }
 
+/// Scope restriction for a Personal Access Token (`bpt_...`). Regular device sessions
+/// (`bpa_...`) have `token_scope: None`.
+#[derive(Debug, Clone)]
+pub struct TokenScope {
+    pub token_id: String,
+    pub vault_id: Option<String>,
+    /// `"viewer"`, `"editor"`, or `"inbox"`.
+    pub role: String,
+    pub path_prefix: Option<String>,
+}
+
 /// Authenticated request identity extracted from `Authorization: Bearer <token>`.
 #[derive(Debug, Clone)]
 pub struct AuthContext {
@@ -94,6 +105,68 @@ pub struct AuthContext {
     pub email: String,
     pub device_id: String,
     pub device_name: String,
+    pub token_scope: Option<TokenScope>,
+}
+
+impl AuthContext {
+    /// Enforce that a scoped PAT (`bpt_...`) permits access to `vault_id` at `min_role`
+    /// (and optional `path`). Regular device tokens always pass.
+    pub fn check_scope(&self, vault_id: &str, min_role: baper_sync_proto::VaultRole, path: Option<&str>) -> AppResult<()> {
+        let Some(scope) = &self.token_scope else {
+            return Ok(());
+        };
+        if let Some(ref allowed_vault) = scope.vault_id {
+            if allowed_vault != vault_id {
+                return Err(AppError::forbidden("API token is not scoped to this vault"));
+            }
+        }
+        let granted = match scope.role.as_str() {
+            "editor" => baper_sync_proto::VaultRole::Editor,
+            "viewer" => baper_sync_proto::VaultRole::Viewer,
+            "inbox" => {
+                return Err(AppError::forbidden("inbox-scoped API token may only call /inbox"));
+            }
+            _ => return Err(AppError::forbidden("invalid API token role")),
+        };
+        if granted < min_role {
+            return Err(AppError::forbidden(format!("API token requires '{}' role", min_role.as_str())));
+        }
+        if let (Some(ref pref), Some(p)) = (&scope.path_prefix, path) {
+            if !p.starts_with(pref.as_str()) {
+                return Err(AppError::forbidden(format!("API token is restricted to paths under '{pref}'")));
+            }
+        }
+        Ok(())
+    }
+
+    /// Enforce that this auth context may call `POST /v1/vaults/{id}/inbox` on `path`.
+    pub fn check_inbox_scope(&self, vault_id: &str, path: &str) -> AppResult<()> {
+        let Some(scope) = &self.token_scope else {
+            return Ok(());
+        };
+        if let Some(ref allowed_vault) = scope.vault_id {
+            if allowed_vault != vault_id {
+                return Err(AppError::forbidden("API token is not scoped to this vault"));
+            }
+        }
+        if !matches!(scope.role.as_str(), "editor" | "inbox") {
+            return Err(AppError::forbidden("API token does not allow inbox capture"));
+        }
+        if let Some(ref pref) = scope.path_prefix {
+            if !path.starts_with(pref.as_str()) {
+                return Err(AppError::forbidden(format!("API token is restricted to paths under '{pref}'")));
+            }
+        }
+        Ok(())
+    }
+
+    /// Reject scoped PATs on account-level security/admin/device management endpoints.
+    pub fn require_device_session(&self) -> AppResult<()> {
+        if self.token_scope.is_some() {
+            return Err(AppError::forbidden("this endpoint requires a full device session, not a scoped API token"));
+        }
+        Ok(())
+    }
 }
 
 impl FromRequestParts<AppState> for AuthContext {
@@ -231,6 +304,59 @@ pub async fn authenticate_access_token(db: &Db, token: &str) -> AppResult<AuthCo
     let token_hash = hash_token(token);
     let now_s = now_secs();
     let now_m = now_ms();
+
+    // Scoped Personal Access Token (`bpt_...`)
+    if token.starts_with("bpt_") {
+        let th = token_hash.clone();
+        let ctx = db
+            .run_read(move |conn| {
+                let row: Option<(String, String, String, String, Option<String>, String, Option<String>, Option<i64>, Option<i64>, Option<i64>)> = conn
+                    .query_row(
+                        "SELECT t.id, t.user_id, u.email, t.name, t.vault_id, t.role, t.path_prefix,
+                                t.expires_at, t.revoked_at, u.suspended_at
+                         FROM api_tokens t
+                         JOIN users u ON u.id = t.user_id
+                         WHERE t.token_hash = ?1",
+                        [&th],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?)),
+                    )
+                    .optional()?;
+                let Some((id, user_id, email, name, vault_id, role, path_prefix, expires_at, revoked_at, suspended_at)) = row else {
+                    return Err(AppError::unauthorized("invalid API token"));
+                };
+                if suspended_at.is_some() {
+                    return Err(AppError::forbidden("account has been suspended"));
+                }
+                if revoked_at.is_some() {
+                    return Err(AppError::unauthorized("API token has been revoked"));
+                }
+                if expires_at.is_some_and(|e| e <= now_s) {
+                    return Err(AppError::unauthorized("API token expired"));
+                }
+                Ok(AuthContext {
+                    user_id,
+                    email,
+                    device_id: format!("pat:{id}"),
+                    device_name: format!("Token: {name}"),
+                    token_scope: Some(TokenScope { token_id: id, vault_id, role, path_prefix }),
+                })
+            })
+            .await?;
+        if let Some(ref scope) = ctx.token_scope {
+            let tid = scope.token_id.clone();
+            let db_bg = db.clone();
+            tokio::spawn(async move {
+                let _ = db_bg
+                    .run(move |c| {
+                        c.execute("UPDATE api_tokens SET last_used_at = ?1 WHERE id = ?2", params![now_m, tid])?;
+                        Ok(())
+                    })
+                    .await;
+            });
+        }
+        return Ok(ctx);
+    }
+
     struct AuthRow {
         device_id: String,
         user_id: String,
@@ -239,12 +365,13 @@ pub async fn authenticate_access_token(db: &Db, token: &str) -> AppResult<AuthCo
         expires_at: i64,
         revoked_at: Option<i64>,
         last_seen_at: i64,
+        suspended_at: Option<i64>,
     }
     let (ctx, db_last_seen) = db
         .run_read(move |conn| {
             let row = conn
                 .query_row(
-                    "SELECT d.id, d.user_id, u.email, d.name, d.access_expires_at, d.revoked_at, d.last_seen_at
+                    "SELECT d.id, d.user_id, u.email, d.name, d.access_expires_at, d.revoked_at, d.last_seen_at, u.suspended_at
                      FROM devices d
                      JOIN users u ON u.id = d.user_id
                      WHERE d.access_token_hash = ?1",
@@ -258,6 +385,7 @@ pub async fn authenticate_access_token(db: &Db, token: &str) -> AppResult<AuthCo
                             expires_at: r.get(4)?,
                             revoked_at: r.get(5)?,
                             last_seen_at: r.get(6)?,
+                            suspended_at: r.get(7)?,
                         })
                     },
                 )
@@ -266,6 +394,9 @@ pub async fn authenticate_access_token(db: &Db, token: &str) -> AppResult<AuthCo
             let Some(row) = row else {
                 return Err(AppError::unauthorized("invalid access token"));
             };
+            if row.suspended_at.is_some() {
+                return Err(AppError::forbidden("account has been suspended"));
+            }
             if row.revoked_at.is_some() {
                 return Err(AppError::unauthorized("device has been revoked"));
             }
@@ -278,6 +409,7 @@ pub async fn authenticate_access_token(db: &Db, token: &str) -> AppResult<AuthCo
                     email: row.email,
                     device_id: row.device_id,
                     device_name: row.device_name,
+                    token_scope: None,
                 },
                 row.last_seen_at,
             ))

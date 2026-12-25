@@ -16,7 +16,7 @@ pub async fn get_profile_settings(
 ) -> AppResult<Json<ProfileSettings>> {
     let got = state
         .db
-        .run(move |conn| {
+        .run_read(move |conn| {
             let row: Option<(i64, String, i64)> = conn
                 .query_row(
                     "SELECT rev, settings, updated_at FROM profile_settings WHERE user_id = ?1",

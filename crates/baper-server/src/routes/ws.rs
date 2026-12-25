@@ -126,7 +126,7 @@ async fn close(socket: &mut WebSocket, code: u16, reason: &'static str) {
 }
 
 async fn handle_socket(mut socket: WebSocket, state: AppState, auth: AuthContext) {
-    let AuthContext { user_id, device_id, .. } = auth;
+    let AuthContext { user_id, email, device_id, device_name, .. } = auth;
     // Subscribe before reading seqs so no change between the two is missed.
     let mut sub = state.ws.subscribe(&user_id);
     tracing::debug!(%user_id, %device_id, "ws client connected");
@@ -220,6 +220,9 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, auth: AuthContext
                             break;
                         }
                     }
+                    Some(Ok(Message::Text(txt))) if txt.trim().starts_with('{') => {
+                        handle_client_json(&state, &user_id, &email, &device_id, &device_name, &txt).await;
+                    }
                     Some(Ok(Message::Close(_))) | None => break,
                     Some(Err(_)) => break,
                     _ => {}
@@ -228,4 +231,83 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, auth: AuthContext
         }
     }
     tracing::debug!(%user_id, %device_id, "ws client disconnected");
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum ClientWsMessage {
+    /// Ephemeral collaborative presence heartbeat (`ws_presence`, zero DB writes).
+    Presence {
+        vault_id: String,
+        doc_path: String,
+        #[serde(default)]
+        editing: bool,
+    },
+    /// Piggybacked device sync progress (`seq` synced so far).
+    SyncState {
+        vault_id: String,
+        seq: i64,
+    },
+}
+
+async fn handle_client_json(
+    state: &AppState,
+    user_id: &str,
+    email: &str,
+    device_id: &str,
+    device_name: &str,
+    txt: &str,
+) {
+    let Ok(msg) = serde_json::from_str::<ClientWsMessage>(txt) else {
+        return;
+    };
+    match msg {
+        ClientWsMessage::Presence { vault_id, doc_path, editing } => {
+            let uid = user_id.to_string();
+            let vid = vault_id.clone();
+            let members = state
+                .db
+                .run_read(move |conn| {
+                    crate::auth::verify_vault_role(conn, &vid, &uid, baper_sync_proto::VaultRole::Viewer)?;
+                    crate::auth::vault_member_user_ids(conn, &vid)
+                })
+                .await;
+            if let Ok(members) = members {
+                let ev = WsEvent::PresenceUpdated {
+                    vault_id,
+                    user_id: user_id.to_string(),
+                    email: email.to_string(),
+                    device_id: device_id.to_string(),
+                    device_name: device_name.to_string(),
+                    doc_path: doc_path.chars().take(512).collect(),
+                    editing,
+                    ts: crate::db::now_ms(),
+                };
+                for m in members {
+                    state.ws.publish(&m, ev.clone());
+                }
+            }
+        }
+        ClientWsMessage::SyncState { vault_id, seq } => {
+            let uid = user_id.to_string();
+            let did = device_id.to_string();
+            let vid = vault_id;
+            let _ = state
+                .db
+                .run(move |conn| {
+                    crate::auth::verify_vault_role(conn, &vid, &uid, baper_sync_proto::VaultRole::Viewer)?;
+                    let raw: Option<String> = conn
+                        .query_row("SELECT synced_seqs_json FROM devices WHERE id = ?1", [&did], |r| r.get(0))
+                        .optional()?
+                        .flatten();
+                    let mut map: std::collections::BTreeMap<String, i64> =
+                        raw.as_deref().and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default();
+                    map.insert(vid, seq.max(0));
+                    let json = serde_json::to_string(&map)?;
+                    conn.execute("UPDATE devices SET synced_seqs_json = ?1 WHERE id = ?2", rusqlite::params![json, &did])?;
+                    Ok(())
+                })
+                .await;
+        }
+    }
 }

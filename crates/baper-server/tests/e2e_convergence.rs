@@ -76,6 +76,7 @@ async fn two_devices_converge_with_rename_json_merge_and_head_seq() {
                 e2ee: false,
                 e2ee_salt: None,
                 e2ee_check: None,
+                e2ee_wrapped_key: None,
             })
             .unwrap(),
         ),
@@ -300,6 +301,7 @@ async fn invite_register_password_change_shared_acls_handoff_and_snapshots() {
                 e2ee: false,
                 e2ee_salt: None,
                 e2ee_check: None,
+                e2ee_wrapped_key: None,
             })
             .unwrap(),
         ),
@@ -312,7 +314,7 @@ async fn invite_register_password_change_shared_acls_handoff_and_snapshots() {
         &format!("/v1/vaults/{}/members", vault.id),
         Some(&alice.access_token),
         Some(
-            serde_json::to_value(AddMemberRequest { email: "bob@baper.app".into(), role: VaultRole::Viewer }).unwrap(),
+            serde_json::to_value(AddMemberRequest { email: "bob@baper.app".into(), role: VaultRole::Viewer, e2ee_wrapped_key: None }).unwrap(),
         ),
     )
     .await;
@@ -353,6 +355,7 @@ async fn invite_register_password_change_shared_acls_handoff_and_snapshots() {
                 col: 5,
                 scroll_top: 800,
                 basket_paths: vec!["refs.md".into()],
+                payload: None,
             })
             .unwrap(),
         ),
@@ -374,6 +377,7 @@ async fn invite_register_password_change_shared_acls_handoff_and_snapshots() {
                 model_id: "".into(),
                 blob_hash: snap_hash,
                 size: snap_bytes.len() as i64,
+                encrypted: false,
             })
             .unwrap(),
         ),

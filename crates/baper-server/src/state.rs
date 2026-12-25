@@ -31,6 +31,10 @@ pub struct AppState {
     pub argon2_sem: Arc<Semaphore>,
     /// Set to `true` as soon as `SIGINT`/`SIGTERM` arrives so `/readyz` flips to 503 during drain.
     pub shutting_down: Arc<AtomicBool>,
+    /// Optional 32-byte master key for encrypting TOTP secrets at rest (`BAPER_SECRET_KEY`).
+    pub secret_key: Option<[u8; 32]>,
+    /// Optional S3/R2/B2 object storage config for hybrid hot-local / cold-S3 tiering.
+    pub s3: Option<Arc<crate::s3::S3Config>>,
 }
 
 impl AppState {
@@ -39,8 +43,11 @@ impl AppState {
         let db = Db::open_with_readers(&config.db_path(), config.db_read_conns)?;
         let blobs = BlobStore::open(&config.blobs_dir(), config.max_blob_bytes, config.zstd_level)?;
         let login_guard = LoginGuard::new(LoginGuardConfig::from_server(&config));
+        let _ = login_guard.load_from_db(&db);
         let trusted_proxies: Vec<(IpAddr, u8)> = config.trusted_proxies.split(',').filter_map(parse_cidr).collect();
         let argon2_slots = config.max_argon2_concurrent.max(1);
+        let secret_key = crate::security::parse_server_secret_key(config.secret_key.as_deref());
+        let s3 = crate::s3::S3Config::from_server(&config).map(Arc::new);
         Ok(Self {
             config: Arc::new(config),
             db,
@@ -52,6 +59,8 @@ impl AppState {
             trusted_proxies: Arc::new(trusted_proxies),
             argon2_sem: Arc::new(Semaphore::new(argon2_slots)),
             shutting_down: Arc::new(AtomicBool::new(false)),
+            secret_key,
+            s3,
         })
     }
 

@@ -1,10 +1,10 @@
 {
-  "access_expires_at": 1797753085,
+  "access_expires_at": 1798832103,
   "access_token": "bpa_0000000000000000000000000000000000000000000000000000000000000000",
-  "device_id": "79192477-b4a8-4135-9741-4cfe1530a9db",
+  "device_id": "e9f9c218-ac5c-48b7-ac34-f37a85208add",
   "device_name": "Laptop",
   "email": "wire@baper.app",
-  "refresh_expires_at": 1804924285,
+  "refresh_expires_at": 1806003303,
   "refresh_token": "bpr_1111111111111111111111111111111111111111111111111111111111111111",
-  "user_id": "ea55a213-2832-426a-956e-a8046e35a4db"
+  "user_id": "40386502-37e7-4ecc-bf77-74ae839216a6"
 }

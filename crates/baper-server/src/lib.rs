@@ -12,10 +12,13 @@ pub mod ops;
 pub mod rate_limit;
 pub mod request_id;
 pub mod routes;
+pub mod s3;
 pub mod scrub;
 pub mod security;
 pub mod state;
+pub mod state_hash;
 pub mod totp;
+pub mod webhooks;
 pub mod ws_hub;
 
 use crate::rate_limit::{rate_limit_middleware, RateLimiter};
@@ -54,6 +57,7 @@ pub fn build_cors(origins: &str) -> CorsLayer {
             HeaderName::from_static("upload-offset"),
             HeaderName::from_static("if-none-match"),
             HeaderName::from_static("x-baper-device"),
+            HeaderName::from_static("x-share-password"),
             HeaderName::from_static(request_id::REQUEST_ID_HEADER),
             HeaderName::from_static(baper_sync_proto::IDEMPOTENCY_KEY_HEADER),
         ])
@@ -62,6 +66,7 @@ pub fn build_cors(origins: &str) -> CorsLayer {
             HeaderName::from_static("upload-offset"),
             HeaderName::from_static("etag"),
             HeaderName::from_static("x-vault-seq"),
+            HeaderName::from_static("x-vault-state-hash"),
             HeaderName::from_static(request_id::REQUEST_ID_HEADER),
             HeaderName::from_static(baper_sync_proto::IDEMPOTENCY_REPLAYED_HEADER),
         ]);
@@ -88,6 +93,8 @@ pub fn build_router(state: AppState) -> Router {
 
     let blob_routes = Router::new()
         .route("/v1/vaults/{id}/blobs/{hash}", put(routes::blobs::upload_blob).get(routes::blobs::download_blob))
+        .route("/v1/vaults/{id}/export", get(routes::export::export_vault))
+        .route("/v1/shares/{token}/blobs/{hash}", get(routes::shares::download_shared_blob))
         .route("/v1/vaults/{id}/uploads", post(routes::uploads::create_upload))
         .route(
             "/v1/vaults/{id}/uploads/{upload_id}",
@@ -107,7 +114,19 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/auth/refresh", post(routes::auth::refresh))
         .route("/v1/auth/logout", post(routes::auth::logout))
         .route("/v1/auth/devices", get(routes::auth::list_devices))
+        .route("/v1/auth/devices/sync-state", post(routes::auth::report_sync_state))
         .route("/v1/auth/devices/{id}", delete(routes::auth::revoke_device).patch(routes::auth::rename_device))
+        .route("/v1/auth/tokens", get(routes::tokens::list_tokens).post(routes::tokens::create_token))
+        .route("/v1/auth/tokens/{id}", delete(routes::tokens::revoke_token))
+        .route("/v1/auth/pair/start", post(routes::pairing::start_pairing))
+        .route("/v1/auth/pair/approve", post(routes::pairing::approve_pairing))
+        .route("/v1/auth/pair/{id}", get(routes::pairing::poll_pairing))
+        .route("/v1/auth/passkeys", get(routes::webauthn::list_passkeys))
+        .route("/v1/auth/passkeys/{id}", delete(routes::webauthn::delete_passkey))
+        .route("/v1/auth/passkeys/register/start", post(routes::webauthn::register_start))
+        .route("/v1/auth/passkeys/register/finish", post(routes::webauthn::register_finish))
+        .route("/v1/auth/passkeys/login/start", post(routes::webauthn::login_start))
+        .route("/v1/auth/passkeys/login/finish", post(routes::webauthn::login_finish))
         .route("/v1/auth/me", get(routes::account::me))
         .route("/v1/auth/2fa/setup", post(routes::account::totp_setup))
         .route("/v1/auth/2fa/enable", post(routes::account::totp_enable))
@@ -116,6 +135,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/auth/password-reset/confirm", post(routes::account::password_reset_confirm))
         .route("/v1/auth/security-events", get(routes::account::security_events))
         .route("/v1/ws", get(routes::ws::ws_handler))
+        .route("/v1/shares/{token}", get(routes::shares::get_public_share))
         .route("/v1/vaults", get(routes::vaults::list_vaults).post(routes::vaults::create_vault))
         .route(
             "/v1/vaults/{id}",
@@ -125,12 +145,22 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/vaults/{id}/manifest", get(routes::sync::get_manifest))
         .route("/v1/vaults/{id}/changes", get(routes::changes::list_changes))
         .route("/v1/vaults/{id}/blobs/missing", post(routes::blobs::check_missing_blobs))
+        .route("/v1/vaults/{id}/blobs/batch-put", post(routes::blobs::batch_upload_blobs))
+        .route("/v1/vaults/{id}/blobs/batch-get", post(routes::blobs::batch_download_blobs))
         .route("/v1/vaults/{id}/blobs/compose", post(routes::chunked::compose_blob))
         .route("/v1/vaults/{id}/blobs/{hash}/chunks", get(routes::chunked::blob_chunks))
         .route("/v1/vaults/{id}/commit", post(routes::sync::commit_changes))
+        .route("/v1/vaults/{id}/inbox", post(routes::tokens::capture_inbox))
         .route("/v1/vaults/{id}/history", get(routes::history::list_history))
-        .route("/v1/vaults/{id}/trash", get(routes::history::list_trash))
+        .route("/v1/vaults/{id}/diff", get(routes::history::diff_revisions))
+        .route("/v1/vaults/{id}/trash", get(routes::history::list_trash).delete(routes::history::purge_trash))
         .route("/v1/vaults/{id}/restore", post(routes::history::restore_revision))
+        .route("/v1/vaults/{id}/restore-batch", post(routes::history::batch_restore))
+        .route("/v1/vaults/{id}/usage/breakdown", get(routes::usage::get_vault_breakdown))
+        .route("/v1/vaults/{id}/shares", get(routes::shares::list_shares).post(routes::shares::create_share))
+        .route("/v1/vaults/{id}/shares/{share_id}", delete(routes::shares::revoke_share))
+        .route("/v1/vaults/{id}/webhooks", get(routes::webhooks::list_webhooks).post(routes::webhooks::create_webhook))
+        .route("/v1/vaults/{id}/webhooks/{webhook_id}", delete(routes::webhooks::delete_webhook))
         .route("/v1/vaults/{id}/members", get(routes::members::list_members).post(routes::members::add_member))
         .route(
             "/v1/vaults/{id}/members/{uid}",
@@ -138,6 +168,7 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/v1/vaults/{id}/activity", get(routes::members::vault_activity))
         .route("/v1/vaults/{id}/handoff", get(routes::handoff::get_handoff).put(routes::handoff::put_handoff))
+        .route("/v1/vaults/{id}/handoff/devices", get(routes::handoff::list_handoff_devices))
         .route(
             "/v1/vaults/{id}/snapshots/{kind}",
             get(routes::snapshots::get_snapshot).put(routes::snapshots::put_snapshot),
@@ -146,6 +177,16 @@ pub fn build_router(state: AppState) -> Router {
             "/v1/profile/settings",
             get(routes::profile::get_profile_settings).put(routes::profile::put_profile_settings),
         )
+        .route("/v1/admin/status", get(routes::admin::admin_status))
+        .route("/v1/admin/doctor", get(routes::admin::admin_doctor))
+        .route("/v1/admin/users", get(routes::admin::admin_list_users))
+        .route("/v1/admin/users/{id}", patch(routes::admin::admin_update_user))
+        .route("/v1/admin/vaults/{id}/quota", patch(routes::admin::admin_update_vault_quota))
+        .route("/v1/admin/invites", post(routes::admin::admin_create_invite))
+        .route("/v1/admin/gc", post(routes::admin::admin_run_gc))
+        .route("/v1/admin/scrub", post(routes::admin::admin_run_scrub))
+        .route("/v1/admin/maintenance/prune-expired", post(routes::admin::admin_prune_expired))
+        .layer(middleware::from_fn(http_errors::zstd_response_middleware))
         .layer(RequestBodyLimitLayer::new(JSON_BODY_LIMIT));
     let json_routes = if state.config.request_timeout_secs > 0 {
         let timeout = std::time::Duration::from_secs(state.config.request_timeout_secs);
@@ -331,6 +372,7 @@ mod tests {
                     e2ee: false,
                     e2ee_salt: None,
                     e2ee_check: None,
+                    e2ee_wrapped_key: None,
                 })
                 .unwrap(),
             ))
@@ -348,7 +390,13 @@ mod tests {
             .header(AUTHORIZATION, &auth_hdr)
             .header(CONTENT_TYPE, "application/json")
             .body(Body::from(
-                serde_json::to_vec(&UpdateVaultRequest { name: Some("PhD Notes".into()), archived: Some(true) })
+                serde_json::to_vec(&UpdateVaultRequest {
+                    name: Some("PhD Notes".into()),
+                    archived: Some(true),
+                    e2ee_salt: None,
+                    e2ee_check: None,
+                    e2ee_wrapped_key: None,
+                })
                     .unwrap(),
             ))
             .unwrap();
@@ -454,6 +502,7 @@ mod tests {
                             e2ee: false,
                             e2ee_salt: None,
                             e2ee_check: None,
+                            e2ee_wrapped_key: None,
                         })
                         .unwrap(),
                     ))
@@ -725,6 +774,7 @@ mod tests {
                                 e2ee: false,
                                 e2ee_salt: None,
                                 e2ee_check: None,
+                                e2ee_wrapped_key: None,
                             })
                             .unwrap(),
                         ))
@@ -835,7 +885,7 @@ mod tests {
                         .header(AUTHORIZATION, &auth_hdr)
                         .header(CONTENT_TYPE, "application/json")
                         .body(Body::from(
-                            serde_json::to_vec(&RestoreRevisionRequest { path: "doc.md".into(), rev: 1 }).unwrap(),
+                            serde_json::to_vec(&RestoreRevisionRequest { path: "doc.md".into(), rev: 1, base_rev: None }).unwrap(),
                         ))
                         .unwrap(),
                 )

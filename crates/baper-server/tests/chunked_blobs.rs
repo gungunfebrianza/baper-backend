@@ -82,6 +82,7 @@ async fn create_vault(ctx: &Ctx, name: &str, e2ee: bool) -> String {
         e2ee,
         e2ee_salt: e2ee.then(|| "c2FsdHNhbHRzYWx0c2FsdA".to_string()),
         e2ee_check: None,
+        e2ee_wrapped_key: None,
     };
     let (st, v) = call_json(ctx, Method::POST, "/v1/vaults", Some(serde_json::to_value(req).unwrap())).await;
     assert_eq!(st, StatusCode::CREATED, "{v}");
@@ -364,7 +365,7 @@ async fn viewers_cannot_compose_but_can_read_recipes() {
 
     let viewer = ctx.as_user("viewer@baper.app");
     let stranger = ctx.as_user("stranger@baper.app");
-    let add = AddMemberRequest { email: "viewer@baper.app".into(), role: VaultRole::Viewer };
+    let add = AddMemberRequest { email: "viewer@baper.app".into(), role: VaultRole::Viewer, e2ee_wrapped_key: None };
     let (st, _) =
         call_json(&ctx, Method::POST, &format!("/v1/vaults/{v}/members"), Some(serde_json::to_value(add).unwrap()))
             .await;

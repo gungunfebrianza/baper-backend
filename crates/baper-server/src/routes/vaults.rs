@@ -19,27 +19,35 @@ pub struct ListVaultsQuery {
 
 fn load_vault_info(conn: &Connection, vault_id: &str, role: VaultRole) -> AppResult<Option<VaultInfo>> {
     conn.query_row(
-        "SELECT v.id, v.name, v.e2ee, v.e2ee_salt, v.e2ee_check, v.archived, v.latest_seq,
+        "SELECT v.id, v.name, v.e2ee, v.e2ee_salt, v.e2ee_check, v.e2ee_wrapped_key, v.e2ee_key_version,
+                v.state_hash, v.archived, v.latest_seq,
                 v.quota_bytes, v.created_at, v.updated_at,
                 v.live_files, v.live_bytes
          FROM vaults v
          WHERE v.id = ?1",
         [vault_id],
         |r| {
+            let e2ee = r.get::<_, i64>(2)? != 0;
+            let wrapped: Option<String> = r.get(5)?;
+            let key_ver: i64 = r.get(6)?;
+            let st_hash: String = r.get(7)?;
             Ok(VaultInfo {
                 id: r.get(0)?,
                 name: r.get(1)?,
                 role,
-                e2ee: r.get::<_, i64>(2)? != 0,
+                e2ee,
                 e2ee_salt: r.get(3)?,
                 e2ee_check: r.get(4)?,
-                archived: r.get::<_, i64>(5)? != 0,
-                latest_seq: r.get(6)?,
-                quota_bytes: r.get(7)?,
-                created_at: r.get(8)?,
-                updated_at: r.get(9)?,
-                file_count: r.get(10)?,
-                total_bytes: r.get(11)?,
+                e2ee_wrapped_key: wrapped,
+                e2ee_key_version: (e2ee && key_ver > 1).then_some(key_ver),
+                state_hash: (!st_hash.is_empty()).then_some(st_hash),
+                archived: r.get::<_, i64>(8)? != 0,
+                latest_seq: r.get(9)?,
+                quota_bytes: r.get(10)?,
+                created_at: r.get(11)?,
+                updated_at: r.get(12)?,
+                file_count: r.get(13)?,
+                total_bytes: r.get(14)?,
             })
         },
     )
@@ -59,7 +67,9 @@ pub async fn list_vaults(
             let sql = if q.include_archived {
                 "SELECT v.id, v.name,
                         CASE WHEN v.user_id = ?1 THEN 'owner' ELSE COALESCE(m.role, 'viewer') END AS role,
-                        v.e2ee, v.e2ee_salt, v.e2ee_check, v.archived, v.latest_seq,
+                        v.e2ee, v.e2ee_salt, v.e2ee_check,
+                        COALESCE(m.e2ee_wrapped_key, v.e2ee_wrapped_key), v.e2ee_key_version,
+                        v.state_hash, v.archived, v.latest_seq,
                         v.quota_bytes, v.created_at, v.updated_at,
                         v.live_files, v.live_bytes
                  FROM vaults v
@@ -69,7 +79,9 @@ pub async fn list_vaults(
             } else {
                 "SELECT v.id, v.name,
                         CASE WHEN v.user_id = ?1 THEN 'owner' ELSE COALESCE(m.role, 'viewer') END AS role,
-                        v.e2ee, v.e2ee_salt, v.e2ee_check, v.archived, v.latest_seq,
+                        v.e2ee, v.e2ee_salt, v.e2ee_check,
+                        COALESCE(m.e2ee_wrapped_key, v.e2ee_wrapped_key), v.e2ee_key_version,
+                        v.state_hash, v.archived, v.latest_seq,
                         v.quota_bytes, v.created_at, v.updated_at,
                         v.live_files, v.live_bytes
                  FROM vaults v
@@ -81,20 +93,26 @@ pub async fn list_vaults(
             let rows = stmt
                 .query_map([auth.user_id], |r| {
                     let role_s: String = r.get(2)?;
+                    let e2ee = r.get::<_, i64>(3)? != 0;
+                    let key_ver: i64 = r.get(7)?;
+                    let st_hash: String = r.get(8)?;
                     Ok(VaultInfo {
                         id: r.get(0)?,
                         name: r.get(1)?,
                         role: VaultRole::parse(&role_s).unwrap_or(VaultRole::Viewer),
-                        e2ee: r.get::<_, i64>(3)? != 0,
+                        e2ee,
                         e2ee_salt: r.get(4)?,
                         e2ee_check: r.get(5)?,
-                        archived: r.get::<_, i64>(6)? != 0,
-                        latest_seq: r.get(7)?,
-                        quota_bytes: r.get(8)?,
-                        created_at: r.get(9)?,
-                        updated_at: r.get(10)?,
-                        file_count: r.get(11)?,
-                        total_bytes: r.get(12)?,
+                        e2ee_wrapped_key: r.get(6)?,
+                        e2ee_key_version: (e2ee && key_ver > 1).then_some(key_ver),
+                        state_hash: (!st_hash.is_empty()).then_some(st_hash),
+                        archived: r.get::<_, i64>(9)? != 0,
+                        latest_seq: r.get(10)?,
+                        quota_bytes: r.get(11)?,
+                        created_at: r.get(12)?,
+                        updated_at: r.get(13)?,
+                        file_count: r.get(14)?,
+                        total_bytes: r.get(15)?,
                     })
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -139,9 +157,9 @@ pub async fn create_vault(
             }
             tx.execute(
                 "INSERT INTO vaults (
-                    id, user_id, name, e2ee, e2ee_salt, e2ee_check, archived,
+                    id, user_id, name, e2ee, e2ee_salt, e2ee_check, e2ee_wrapped_key, archived,
                     latest_seq, quota_bytes, created_at, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, 0, ?7, ?8, ?8)",
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, 0, ?8, ?9, ?9)",
                 params![
                     &id,
                     &auth.user_id,
@@ -149,6 +167,7 @@ pub async fn create_vault(
                     if req.e2ee { 1i64 } else { 0i64 },
                     req.e2ee_salt,
                     req.e2ee_check,
+                    req.e2ee_wrapped_key,
                     default_quota,
                     now
                 ],
@@ -217,6 +236,23 @@ pub async fn update_vault(
                 conn.execute(
                     "UPDATE vaults SET archived = ?1, updated_at = ?2 WHERE id = ?3",
                     params![if archived { 1i64 } else { 0i64 }, now, vault_id],
+                )?;
+            }
+            if req.e2ee_wrapped_key.is_some() || req.e2ee_salt.is_some() || req.e2ee_check.is_some() {
+                let is_e2ee: bool =
+                    conn.query_row("SELECT e2ee != 0 FROM vaults WHERE id = ?1", [&vault_id], |r| r.get(0))?;
+                if !is_e2ee {
+                    return Err(AppError::bad_request("cannot rotate E2EE keys on a non-E2EE vault"));
+                }
+                conn.execute(
+                    "UPDATE vaults SET
+                        e2ee_salt = COALESCE(?1, e2ee_salt),
+                        e2ee_check = COALESCE(?2, e2ee_check),
+                        e2ee_wrapped_key = COALESCE(?3, e2ee_wrapped_key),
+                        e2ee_key_version = e2ee_key_version + 1,
+                        updated_at = ?4
+                     WHERE id = ?5",
+                    params![req.e2ee_salt, req.e2ee_check, req.e2ee_wrapped_key, now, vault_id],
                 )?;
             }
             load_vault_info(conn, &vault_id, VaultRole::Owner)?

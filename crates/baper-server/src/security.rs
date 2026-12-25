@@ -33,6 +33,80 @@ pub mod kind {
     pub const TOTP_DISABLED: &str = "totp_disabled";
     pub const DEVICE_REVOKED: &str = "device_revoked";
     pub const LOGIN_LOCKED: &str = "login_locked";
+    pub const TOKEN_THEFT_SUSPECTED: &str = "token_theft_suspected";
+}
+
+const TOTP_ENC_PREFIX: &str = "enc1:";
+
+/// Derive an optional 32-byte server secret key from config (`BAPER_SECRET_KEY`).
+pub fn parse_server_secret_key(raw: Option<&str>) -> Option<[u8; 32]> {
+    let s = raw?.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if s.len() == 64 {
+        if let Ok(bytes) = hex::decode(s) {
+            if bytes.len() == 32 {
+                let mut out = [0u8; 32];
+                out.copy_from_slice(&bytes);
+                return Some(out);
+            }
+        }
+    }
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"baper-server-secret-v1:");
+    h.update(s.as_bytes());
+    let digest = h.finalize();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    Some(out)
+}
+
+/// Envelope-encrypt a sensitive string (such as a TOTP secret) at rest using XChaCha20-Poly1305
+/// when `BAPER_SECRET_KEY` is configured. Returns the original string when no key is set.
+pub fn encrypt_secret_at_rest(plain: &str, key: Option<&[u8; 32]>) -> AppResult<String> {
+    let Some(k) = key else {
+        return Ok(plain.to_string());
+    };
+    use base64::Engine;
+    use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+    use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+    let cipher = XChaCha20Poly1305::new(k.into());
+    let mut nonce = [0u8; 24];
+    rand::rngs::OsRng.fill_bytes(&mut nonce);
+    let ct = cipher
+        .encrypt(XNonce::from_slice(&nonce), Payload { msg: plain.as_bytes(), aad: b"baper-totp-secret-v1" })
+        .map_err(|_| AppError::internal("failed to encrypt secret at rest"))?;
+    let mut raw = Vec::with_capacity(24 + ct.len());
+    raw.extend_from_slice(&nonce);
+    raw.extend_from_slice(&ct);
+    Ok(format!("{TOTP_ENC_PREFIX}{}", base64::engine::general_purpose::STANDARD.encode(raw)))
+}
+
+/// Decrypt a secret encrypted with [`encrypt_secret_at_rest`], transparently reading legacy
+/// plaintext values when no `enc1:` prefix is present.
+pub fn decrypt_secret_at_rest(stored: &str, key: Option<&[u8; 32]>) -> AppResult<String> {
+    let Some(body) = stored.strip_prefix(TOTP_ENC_PREFIX) else {
+        return Ok(stored.to_string());
+    };
+    let Some(k) = key else {
+        return Err(AppError::internal("encrypted secret in DB requires BAPER_SECRET_KEY to be configured"));
+    };
+    use base64::Engine;
+    use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+    use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(body)
+        .map_err(|_| AppError::internal("corrupt encrypted secret encoding"))?;
+    if raw.len() < 24 + 16 {
+        return Err(AppError::internal("truncated encrypted secret"));
+    }
+    let cipher = XChaCha20Poly1305::new(k.into());
+    let pt = cipher
+        .decrypt(XNonce::from_slice(&raw[..24]), Payload { msg: &raw[24..], aad: b"baper-totp-secret-v1" })
+        .map_err(|_| AppError::internal("failed to decrypt secret at rest (wrong BAPER_SECRET_KEY?)"))?;
+    String::from_utf8(pt).map_err(|_| AppError::internal("decrypted secret is not UTF-8"))
 }
 
 /// Request context stored with an event.

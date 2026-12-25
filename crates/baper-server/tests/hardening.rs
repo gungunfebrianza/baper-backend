@@ -72,6 +72,7 @@ async fn create_vault(ctx: &Ctx, name: &str, e2ee: bool) -> String {
         e2ee,
         e2ee_salt: e2ee.then(|| "c2FsdHNhbHRzYWx0c2FsdA".to_string()),
         e2ee_check: None,
+        e2ee_wrapped_key: None,
     };
     let (st, v) = call_json(ctx, Method::POST, "/v1/vaults", Some(serde_json::to_value(req).unwrap())).await;
     assert_eq!(st, StatusCode::CREATED, "{v}");

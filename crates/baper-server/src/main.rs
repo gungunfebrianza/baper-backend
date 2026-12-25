@@ -234,6 +234,16 @@ enum UserAction {
     /// Turn off two-factor authentication for a user who lost their authenticator and
     /// recovery codes.
     Disable2fa { email: String },
+    /// Update an account's storage quota (`--quota-mb N`, or omit for unlimited).
+    Quota {
+        email: String,
+        #[arg(long)]
+        quota_mb: Option<i64>,
+    },
+    /// Temporarily suspend a user account and revoke all active sessions.
+    Suspend { email: String },
+    /// Lift a suspension on a user account.
+    Unsuspend { email: String },
 }
 
 #[derive(Subcommand)]
@@ -311,24 +321,33 @@ async fn run(command: Command, cfg: ServerConfig) -> anyhow::Result<()> {
             let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
             let mut bg_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
 
-            // Periodic batched flush of `devices.last_seen_at` (keeps auth reads off the writer lock).
+            // Periodic batched flush of `devices.last_seen_at` and persisted `LoginGuard` state.
             {
                 let db = state.db.clone();
+                let login_guard = state.login_guard.clone();
                 let mut rx = shutdown_rx.clone();
                 bg_tasks.push(tokio::spawn(async move {
                     let mut interval = tokio::time::interval(Duration::from_secs(20));
                     interval.tick().await;
+                    let mut ticks = 0u64;
                     loop {
                         tokio::select! {
                             _ = interval.tick() => {
                                 if let Err(e) = flush_last_seen(&db).await {
                                     tracing::warn!(error = %e, "failed to flush batched device last_seen_at");
                                 }
+                                ticks += 1;
+                                if ticks % 6 == 0 {
+                                    let (db_c, lg) = (db.clone(), login_guard.clone());
+                                    let _ = tokio::task::spawn_blocking(move || lg.persist_to_db(&db_c)).await;
+                                }
                             }
                             _ = rx.changed() => {
                                 if let Err(e) = flush_last_seen(&db).await {
                                     tracing::warn!(error = %e, "failed to flush device last_seen_at on shutdown");
                                 }
+                                let (db_c, lg) = (db.clone(), login_guard.clone());
+                                let _ = tokio::task::spawn_blocking(move || lg.persist_to_db(&db_c)).await;
                                 break;
                             }
                         }
@@ -340,6 +359,7 @@ async fn run(command: Command, cfg: ServerConfig) -> anyhow::Result<()> {
             if scrub_per_hour > 0 {
                 let db = state.db.clone();
                 let blobs = state.blobs.clone();
+                let ws_scrub = state.ws.clone();
                 let webhook = alert_webhook.clone();
                 let mut rx = shutdown_rx.clone();
                 let per_tick = scrub_per_hour.div_ceil(12).max(1) as usize;
@@ -365,18 +385,17 @@ async fn run(command: Command, cfg: ServerConfig) -> anyhow::Result<()> {
                                     || !rep.missing.is_empty()
                                     || !rep.quarantine_failed.is_empty()
                                 {
+                                    let broken: Vec<String> =
+                                        rep.corrupt.iter().chain(&rep.missing).cloned().collect();
+                                    let notified =
+                                        baper_server::scrub::broadcast_repair_requests(&db, &ws_scrub, &broken);
                                     let msg = format!(
-                                        "blob scrub found {} corrupt ({} quarantine failed) and {} missing blob(s): {}",
+                                        "blob scrub found {} corrupt ({} quarantine failed) and {} missing blob(s) (repair requested on {} member channel(s)): {}",
                                         rep.corrupt.len(),
                                         rep.quarantine_failed.len(),
                                         rep.missing.len(),
-                                        rep.corrupt
-                                            .iter()
-                                            .chain(&rep.missing)
-                                            .take(10)
-                                            .cloned()
-                                            .collect::<Vec<_>>()
-                                            .join(", ")
+                                        notified,
+                                        broken.iter().take(10).cloned().collect::<Vec<_>>().join(", ")
                                     );
                                     tracing::error!("{msg}");
                                     ops::alert_if_configured(webhook.as_deref(), "blob_corrupt", &msg).await;
@@ -590,6 +609,59 @@ async fn run(command: Command, cfg: ServerConfig) -> anyhow::Result<()> {
                     } else {
                         println!("Two-factor authentication was not enabled for {email_norm}");
                     }
+                }
+                UserAction::Quota { email, quota_mb } => {
+                    let email_norm = email.trim().to_lowercase();
+                    let quota_bytes = quota_mb.map(|mb| mb.max(0) * 1024 * 1024);
+                    let now = now_ms();
+                    let n = state.db.with_conn(|conn| {
+                        Ok(conn.execute(
+                            "UPDATE users SET quota_bytes = ?1, updated_at = ?2 WHERE email = ?3",
+                            params![quota_bytes, now, &email_norm],
+                        )?)
+                    })?;
+                    if n == 0 {
+                        return Err(anyhow!("user {email_norm} not found"));
+                    }
+                    match quota_mb {
+                        Some(mb) => println!("Updated quota for {email_norm} to {mb} MiB"),
+                        None => println!("Updated quota for {email_norm} to unlimited"),
+                    }
+                }
+                UserAction::Suspend { email } => {
+                    let email_norm = email.trim().to_lowercase();
+                    let now = now_ms();
+                    let revoked = state.db.with_conn(|conn| {
+                        let tx = conn.transaction()?;
+                        let n = tx.execute(
+                            "UPDATE users SET suspended_at = ?1, updated_at = ?1 WHERE email = ?2",
+                            params![now, &email_norm],
+                        )?;
+                        if n == 0 {
+                            return Err(baper_server::error::AppError::not_found(format!("user {email_norm} not found")));
+                        }
+                        let r = tx.execute(
+                            "UPDATE devices SET revoked_at = ?1 WHERE revoked_at IS NULL AND user_id = (SELECT id FROM users WHERE email = ?2)",
+                            params![now, &email_norm],
+                        )?;
+                        tx.commit()?;
+                        Ok(r)
+                    })?;
+                    println!("Suspended {email_norm} and revoked {revoked} active device(s)");
+                }
+                UserAction::Unsuspend { email } => {
+                    let email_norm = email.trim().to_lowercase();
+                    let now = now_ms();
+                    let n = state.db.with_conn(|conn| {
+                        Ok(conn.execute(
+                            "UPDATE users SET suspended_at = NULL, updated_at = ?1 WHERE email = ?2",
+                            params![now, &email_norm],
+                        )?)
+                    })?;
+                    if n == 0 {
+                        return Err(anyhow!("user {email_norm} not found"));
+                    }
+                    println!("Unsuspended {email_norm}");
                 }
                 UserAction::Delete { email, yes, purge_vaults } => {
                     let report = ops::delete_user(&state.db, &email, purge_vaults, yes)

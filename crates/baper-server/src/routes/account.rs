@@ -39,8 +39,9 @@ pub async fn me(State(state): State<AppState>, auth: AuthContext) -> AppResult<J
 
 /// `POST /v1/auth/2fa/setup` — create a pending TOTP secret (replaces an earlier pending one).
 pub async fn totp_setup(State(state): State<AppState>, auth: AuthContext) -> AppResult<Json<TotpSetupResponse>> {
+    auth.require_device_session()?;
     let secret = totp::generate_secret();
-    let secret_db = secret.clone();
+    let secret_db = security::encrypt_secret_at_rest(&secret, state.secret_key.as_ref())?;
     let uid = auth.user_id.clone();
     state
         .db
@@ -71,6 +72,7 @@ pub async fn totp_enable(
     Json(req): Json<TotpEnableRequest>,
 ) -> AppResult<Json<TotpEnableResponse>> {
     let uid = auth.user_id.clone();
+    let secret_key = state.secret_key;
     let codes = state
         .db
         .run(move |conn| {
@@ -86,9 +88,10 @@ pub async fn totp_enable(
                     "two-factor authentication is already enabled",
                 ));
             }
-            let Some(pending) = pending else {
+            let Some(pending_stored) = pending else {
                 return Err(AppError::bad_request("start with POST /v1/auth/2fa/setup"));
             };
+            let pending = security::decrypt_secret_at_rest(&pending_stored, secret_key.as_ref())?;
             let now = u64::try_from(crate::db::now_secs()).unwrap_or(0);
             let Some(step) = totp::verify(&pending, &req.code, now, None) else {
                 return Err(security::totp_invalid_error());
@@ -123,9 +126,10 @@ pub async fn totp_disable(
     guard_check(&state, &email, &ip)?;
     let db = state.db.clone();
     let uid = auth.user_id.clone();
+    let secret_key = state.secret_key;
     let res = state
         .run_argon2(move || -> AppResult<()> {
-            let (pw_hash, secret): (String, Option<String>) = db.with_conn(|conn| {
+            let (pw_hash, secret): (String, Option<String>) = db.with_read_conn(|conn| {
                 Ok(conn.query_row("SELECT password_hash, totp_secret FROM users WHERE id = ?1", [&uid], |r| {
                     Ok((r.get(0)?, r.get(1)?))
                 })?)
@@ -133,9 +137,10 @@ pub async fn totp_disable(
             if !verify_password(&req.password, &pw_hash) {
                 return Err(AppError::unauthorized("password is incorrect"));
             }
-            let Some(secret) = secret else {
+            let Some(stored_secret) = secret else {
                 return Err(AppError::new(ErrorCode::TotpNotEnabled, "two-factor authentication is not enabled"));
             };
+            let secret = security::decrypt_secret_at_rest(&stored_secret, secret_key.as_ref())?;
             db.with_conn(|conn| {
                 let tx = conn.transaction()?;
                 security::verify_second_factor(&tx, &uid, &secret, &req.code)?;

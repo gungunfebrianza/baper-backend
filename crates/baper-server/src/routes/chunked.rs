@@ -241,25 +241,33 @@ pub async fn compose_blob(
         Precheck::Ready => {}
     }
 
-    let failure = Arc::new(Mutex::new(None));
-    let stream = concat_stream(state.blobs.clone(), chunks.clone(), failure.clone());
-    let stored = match state.blobs.put_stream(&hash, stream).await {
-        Ok(s) => s,
-        Err(e) => {
-            let inner = failure.lock().unwrap_or_else(|p| p.into_inner()).take();
-            return Err(inner.unwrap_or(e));
+    let stored = if state.config.virtual_compose {
+        state.blobs.put_virtual(&hash, &chunks).await?
+    } else {
+        let failure = Arc::new(Mutex::new(None));
+        let stream = concat_stream(state.blobs.clone(), chunks.clone(), failure.clone());
+        match state.blobs.put_stream(&hash, stream).await {
+            Ok(s) => s,
+            Err(e) => {
+                let inner = failure.lock().unwrap_or_else(|p| p.into_inner()).take();
+                return Err(inner.unwrap_or(e));
+            }
         }
     };
 
     let now = now_ms();
     let rec = stored.clone();
     let store = state.blobs.clone();
+    let is_virtual = state.config.virtual_compose;
     state
         .db
         .run(move |conn| {
             // IMMEDIATE, as for any recorded blob: GC deletes files only under the write lock.
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             record_blob(&tx, &store, &vault_id, &rec, now)?;
+            if is_virtual {
+                tx.execute("UPDATE blobs SET storage = 'virtual' WHERE hash = ?1", params![&rec.hash])?;
+            }
             // Restart the chunks' GC grace windows: until the composed blob is committed,
             // nothing else may reference them.
             let mut touched = 0;

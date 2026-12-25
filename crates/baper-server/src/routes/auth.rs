@@ -104,33 +104,38 @@ async fn login_inner(state: &AppState, email: String, req: LoginRequest) -> AppR
     let db = state.db.clone();
     let password = req.password;
     let totp_code = req.totp.filter(|c| !c.trim().is_empty());
+    let secret_key = state.secret_key;
 
     state
         .run_argon2(move || -> AppResult<(AuthTokensResponse, bool)> {
-            let user: Option<(String, String, String, Option<String>)> = db.with_conn(|conn| {
+            let user: Option<(String, String, String, Option<String>, Option<i64>)> = db.with_read_conn(|conn| {
                 conn.query_row(
-                    "SELECT id, email, password_hash, totp_secret FROM users WHERE email = ?1",
+                    "SELECT id, email, password_hash, totp_secret, suspended_at FROM users WHERE email = ?1",
                     [&email],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
                 )
                 .optional()
                 .map_err(AppError::from)
             })?;
 
-            let Some((user_id, email_db, pw_hash, totp_secret)) = user else {
+            let Some((user_id, email_db, pw_hash, totp_secret, suspended_at)) = user else {
                 return Err(AppError::unauthorized("invalid email or password"));
             };
+            if suspended_at.is_some() {
+                return Err(AppError::forbidden("account has been suspended"));
+            }
             if !verify_password(&password, &pw_hash) {
                 return Err(AppError::unauthorized("invalid email or password"));
             }
-            if let Some(secret) = totp_secret {
+            if let Some(stored_secret) = totp_secret {
                 let Some(code) = totp_code else {
                     return Err(security::totp_required_error());
                 };
+                let secret = security::decrypt_secret_at_rest(&stored_secret, secret_key.as_ref())?;
                 db.with_conn(|conn| security::verify_second_factor(conn, &user_id, &secret, &code))?;
             }
 
-            let known_device: bool = db.with_conn(|conn| {
+            let known_device: bool = db.with_read_conn(|conn| {
                 Ok(conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM devices WHERE user_id = ?1 AND lower(name) = lower(?2) AND platform = ?3)",
                 params![&user_id, &device_name, &platform],
@@ -156,8 +161,12 @@ async fn login_inner(state: &AppState, email: String, req: LoginRequest) -> AppR
 }
 
 /// `POST /v1/auth/refresh` — rotate access & refresh tokens for an active non-revoked device.
+/// Detects reuse of a previously rotated refresh token outside a 30 s grace window and
+/// immediately revokes the device session (`token_theft_suspected`).
 pub async fn refresh(
     State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
     Json(req): Json<RefreshRequest>,
 ) -> AppResult<Json<AuthTokensResponse>> {
     let raw = req.refresh_token.trim();
@@ -170,24 +179,54 @@ pub async fn refresh(
     let access_ttl = state.config.access_ttl_secs;
     let refresh_ttl = state.config.refresh_ttl_secs;
 
-    let resp = state
+    enum RefreshOutcome {
+        Ok(AuthTokensResponse),
+        TheftRevoked { user_id: String, device_id: String, device_name: String },
+    }
+
+    let outcome = state
         .db
-        .run(move |conn| {
+        .run(move |conn| -> AppResult<RefreshOutcome> {
             let tx = conn.transaction()?;
-            let row: Option<(String, String, String, String, i64, Option<i64>)> = tx
+            let row: Option<(String, String, String, String, i64, Option<i64>, Option<i64>)> = tx
                 .query_row(
-                    "SELECT d.id, d.user_id, u.email, d.name, d.refresh_expires_at, d.revoked_at
+                    "SELECT d.id, d.user_id, u.email, d.name, d.refresh_expires_at, d.revoked_at, u.suspended_at
                      FROM devices d
                      JOIN users u ON u.id = d.user_id
                      WHERE d.refresh_token_hash = ?1",
                     [&old_hash],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
                 )
                 .optional()?;
 
-            let Some((device_id, user_id, email, device_name, refresh_exp, revoked_at)) = row else {
+            let Some((device_id, user_id, email, device_name, refresh_exp, revoked_at, suspended_at)) = row else {
+                let prev: Option<(String, String, String, Option<i64>, Option<i64>)> = tx
+                    .query_row(
+                        "SELECT id, user_id, name, revoked_at, prev_refresh_grace_until
+                         FROM devices WHERE prev_refresh_token_hash = ?1",
+                        [&old_hash],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                    )
+                    .optional()?;
+                if let Some((dev_id, uid, dname, rev_at, grace_until)) = prev {
+                    if rev_at.is_none() && grace_until.is_none_or(|g| now_s > g) {
+                        tx.execute(
+                            "UPDATE devices SET revoked_at = ?1 WHERE id = ?2",
+                            params![now_m, &dev_id],
+                        )?;
+                        tx.commit()?;
+                        return Ok(RefreshOutcome::TheftRevoked {
+                            user_id: uid,
+                            device_id: dev_id,
+                            device_name: dname,
+                        });
+                    }
+                }
                 return Err(AppError::unauthorized("invalid refresh token"));
             };
+            if suspended_at.is_some() {
+                return Err(AppError::forbidden("account has been suspended"));
+            }
             if revoked_at.is_some() {
                 return Err(AppError::unauthorized("device has been revoked"));
             }
@@ -199,18 +238,23 @@ pub async fn refresh(
             let new_refresh = generate_token("bpr");
             let access_expires_at = now_s + access_ttl;
             let refresh_expires_at = now_s + refresh_ttl;
+            let grace_until = now_s + 30;
 
             tx.execute(
                 "UPDATE devices
                  SET access_token_hash = ?1,
                      refresh_token_hash = ?2,
-                     access_expires_at = ?3,
-                     refresh_expires_at = ?4,
-                     last_seen_at = ?5
-                 WHERE id = ?6",
+                     prev_refresh_token_hash = ?3,
+                     prev_refresh_grace_until = ?4,
+                     access_expires_at = ?5,
+                     refresh_expires_at = ?6,
+                     last_seen_at = ?7
+                 WHERE id = ?8",
                 params![
                     hash_token(&new_access),
                     hash_token(&new_refresh),
+                    &old_hash,
+                    grace_until,
                     access_expires_at,
                     refresh_expires_at,
                     now_m,
@@ -219,7 +263,7 @@ pub async fn refresh(
             )?;
             tx.commit()?;
 
-            Ok(AuthTokensResponse {
+            Ok(RefreshOutcome::Ok(AuthTokensResponse {
                 user_id,
                 email,
                 device_id,
@@ -228,11 +272,19 @@ pub async fn refresh(
                 refresh_token: new_refresh,
                 access_expires_at,
                 refresh_expires_at,
-            })
+            }))
         })
         .await?;
 
-    Ok(Json(resp))
+    match outcome {
+        RefreshOutcome::Ok(resp) => Ok(Json(resp)),
+        RefreshOutcome::TheftRevoked { user_id, device_id, device_name } => {
+            let ctx = EventCtx::from_request(&headers, &ip).device(Some(&device_id), Some(&device_name));
+            security::record_event(&state, &user_id, kind::TOKEN_THEFT_SUSPECTED, ctx).await;
+            state.ws.disconnect_device(&user_id, &device_id, WS_CLOSE_SESSION_REVOKED, "token_theft_suspected");
+            Err(AppError::unauthorized("refresh token reuse detected; device session revoked"))
+        }
+    }
 }
 
 /// `GET /v1/auth/devices` — list active non-revoked devices connected to the user's account.
@@ -240,9 +292,9 @@ pub async fn list_devices(State(state): State<AppState>, auth: AuthContext) -> A
     let cur_id = auth.device_id.clone();
     let devices = state
         .db
-        .run(move |conn| {
+        .run_read(move |conn| {
             let mut stmt = conn.prepare(
-                "SELECT id, name, platform, created_at, last_seen_at
+                "SELECT id, name, platform, created_at, last_seen_at, synced_seqs_json
                  FROM devices
                  WHERE user_id = ?1 AND revoked_at IS NULL
                  ORDER BY last_seen_at DESC",
@@ -251,6 +303,11 @@ pub async fn list_devices(State(state): State<AppState>, auth: AuthContext) -> A
                 .query_map([&auth.user_id], |r| {
                     let id: String = r.get(0)?;
                     let current = id == cur_id;
+                    let synced_raw: Option<String> = r.get(5)?;
+                    let synced_seqs = synced_raw
+                        .as_deref()
+                        .and_then(|s| serde_json::from_str::<std::collections::BTreeMap<String, i64>>(s).ok())
+                        .filter(|m| !m.is_empty());
                     Ok(DeviceInfo {
                         id,
                         name: r.get(1)?,
@@ -258,6 +315,7 @@ pub async fn list_devices(State(state): State<AppState>, auth: AuthContext) -> A
                         created_at: r.get(3)?,
                         last_seen_at: r.get(4)?,
                         current,
+                        synced_seqs,
                     })
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -265,6 +323,36 @@ pub async fn list_devices(State(state): State<AppState>, auth: AuthContext) -> A
         })
         .await?;
     Ok(Json(devices))
+}
+
+/// `POST /v1/auth/devices/sync-state` — report this device's latest synced `seq` for a vault.
+pub async fn report_sync_state(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Json(req): Json<baper_sync_proto::ReportSyncStateRequest>,
+) -> AppResult<StatusCode> {
+    auth.require_device_session()?;
+    let now = now_ms();
+    state
+        .db
+        .run(move |conn| {
+            crate::auth::verify_vault_role(conn, &req.vault_id, &auth.user_id, baper_sync_proto::VaultRole::Viewer)?;
+            let raw: Option<String> = conn
+                .query_row("SELECT synced_seqs_json FROM devices WHERE id = ?1", [&auth.device_id], |r| r.get(0))
+                .optional()?
+                .flatten();
+            let mut map: std::collections::BTreeMap<String, i64> =
+                raw.as_deref().and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default();
+            map.insert(req.vault_id, req.seq.max(0));
+            let json = serde_json::to_string(&map)?;
+            conn.execute(
+                "UPDATE devices SET synced_seqs_json = ?1, last_seen_at = ?2 WHERE id = ?3",
+                params![json, now, &auth.device_id],
+            )?;
+            Ok(())
+        })
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// `DELETE /v1/auth/devices/{id}` — remotely revoke a device (invalidates both access & refresh tokens).
@@ -336,11 +424,16 @@ pub async fn rename_device(
                 return Err(AppError::not_found("device not found"));
             }
             Ok(conn.query_row(
-                "SELECT id, name, platform, created_at, last_seen_at FROM devices WHERE id = ?1",
+                "SELECT id, name, platform, created_at, last_seen_at, synced_seqs_json FROM devices WHERE id = ?1",
                 [&device_id],
                 |r| {
                     let id: String = r.get(0)?;
                     let current = id == cur_id;
+                    let synced_raw: Option<String> = r.get(5)?;
+                    let synced_seqs = synced_raw
+                        .as_deref()
+                        .and_then(|s| serde_json::from_str::<std::collections::BTreeMap<String, i64>>(s).ok())
+                        .filter(|m| !m.is_empty());
                     Ok(DeviceInfo {
                         id,
                         name: r.get(1)?,
@@ -348,6 +441,7 @@ pub async fn rename_device(
                         created_at: r.get(3)?,
                         last_seen_at: r.get(4)?,
                         current,
+                        synced_seqs,
                     })
                 },
             )?)
@@ -503,7 +597,7 @@ pub async fn change_password(
     let user_id = auth.user_id.clone();
     let res = state
         .run_argon2(move || -> AppResult<()> {
-            let cur_hash: String = db.with_conn(|conn| {
+            let cur_hash: String = db.with_read_conn(|conn| {
                 conn.query_row("SELECT password_hash FROM users WHERE id = ?1", [&auth.user_id], |r| r.get(0))
                     .map_err(AppError::from)
             })?;
