@@ -30,7 +30,7 @@ fn s3_replication_semaphore() -> &'static Arc<Semaphore> {
     SEM.get_or_init(|| Arc::new(Semaphore::new(MAX_CONCURRENT_S3_UPLOADS)))
 }
 
-fn blob_in_prefix(conn: &Connection, vault_id: &str, hash: &str, prefix: &str) -> AppResult<bool> {
+pub(crate) fn blob_in_prefix(conn: &Connection, vault_id: &str, hash: &str, prefix: &str) -> AppResult<bool> {
     let (exact, like) = sql_prefix_bounds(prefix);
     Ok(conn.query_row(
         "SELECT EXISTS(
@@ -145,10 +145,11 @@ pub(crate) fn record_blob(
 }
 
 /// Record a diskless inline micro-blob inside `blobs` + `blob_inline` and make it visible to `vault_id`.
-/// Preserves existing `'file'`/`'virtual'` storage if already on disk; replaces missing/quarantined
-/// `blob_inline` rows cleanly when `storage = 'inline'`.
+/// Preserves existing `'file'`/`'virtual'` storage only when the file is still present on disk;
+/// heals missing/quarantined disk or inline blobs cleanly into `blob_inline`.
 pub(crate) fn record_inline_blob(
     conn: &Connection,
+    store: &BlobStore,
     vault_id: &str,
     hash: &str,
     raw_bytes: &[u8],
@@ -156,25 +157,24 @@ pub(crate) fn record_inline_blob(
 ) -> AppResult<bool> {
     let existing_storage: Option<String> =
         conn.query_row("SELECT storage FROM blobs WHERE hash = ?1", [hash], |r| r.get(0)).optional()?;
+    let already_on_disk = existing_storage.as_deref().is_some_and(|s| s != "inline") && store.exists(hash);
     let existed = existing_storage.is_some();
     let sz = raw_bytes.len() as i64;
-    match existing_storage.as_deref() {
-        None | Some("inline") => {
-            conn.execute(
-                "INSERT INTO blobs (hash, raw_size, stored_size, compressed, created_at, storage)
-                 VALUES (?1, ?2, ?2, 0, ?3, 'inline')
-                 ON CONFLICT(hash) DO UPDATE SET
-                    raw_size = excluded.raw_size,
-                    stored_size = excluded.stored_size,
-                    storage = 'inline',
-                    created_at = MAX(blobs.created_at, excluded.created_at)",
-                params![hash, sz, now],
-            )?;
-            conn.execute("INSERT OR REPLACE INTO blob_inline (hash, data) VALUES (?1, ?2)", params![hash, raw_bytes])?;
-        }
-        Some(_) => {
-            conn.execute("UPDATE blobs SET created_at = MAX(created_at, ?2) WHERE hash = ?1", params![hash, now])?;
-        }
+    if already_on_disk {
+        conn.execute("UPDATE blobs SET created_at = MAX(created_at, ?2) WHERE hash = ?1", params![hash, now])?;
+    } else {
+        conn.execute(
+            "INSERT INTO blobs (hash, raw_size, stored_size, compressed, created_at, storage)
+             VALUES (?1, ?2, ?2, 0, ?3, 'inline')
+             ON CONFLICT(hash) DO UPDATE SET
+                raw_size = excluded.raw_size,
+                stored_size = excluded.stored_size,
+                compressed = 0,
+                storage = 'inline',
+                created_at = MAX(blobs.created_at, excluded.created_at)",
+            params![hash, sz, now],
+        )?;
+        conn.execute("INSERT OR REPLACE INTO blob_inline (hash, data) VALUES (?1, ?2)", params![hash, raw_bytes])?;
     }
     conn.execute(
         "INSERT INTO vault_blobs (vault_id, hash, created_at) VALUES (?1, ?2, ?3)
@@ -403,11 +403,12 @@ pub async fn upload_blob(
         let raw_len = raw.len() as i64;
         let h_db = hash.clone();
         let raw_vec = raw.to_vec();
+        let store_in = state.blobs.clone();
         let deduplicated = state
             .db
             .run(move |conn| {
                 let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-                let existed = record_inline_blob(&tx, &vault_id, &h_db, &raw_vec, now)?;
+                let existed = record_inline_blob(&tx, &store_in, &vault_id, &h_db, &raw_vec, now)?;
                 tx.commit()?;
                 Ok(existed)
             })
@@ -417,13 +418,15 @@ pub async fn upload_blob(
     }
 
     let stored = if wire_zstd {
-        // Stream compressed upload into a temp file, then stream-decompress in O(1) RAM into CAS.
+        // Stream compressed upload into a temp file (auto-cleaned via RAII guard on cancel),
+        // then stream-decompress in O(1) RAM into CAS.
         let max_bytes = state.blobs.max_blob_bytes();
         let zst_tmp = state.blobs.root().join(".tmp").join(format!("{}.zstin", uuid::Uuid::new_v4()));
+        let _zst_guard = crate::blobs::TempFileGuard(zst_tmp.clone());
         let mut f = tokio::fs::File::create(&zst_tmp).await?;
         let mut comp_written = 0u64;
         let mut in_stream = body.into_data_stream();
-        let write_res: AppResult<()> = async {
+        {
             use tokio::io::AsyncWriteExt;
             while let Some(item) = in_stream.next().await {
                 let chunk = item.map_err(|e| AppError::bad_request(format!("upload stream interrupted: {e}")))?;
@@ -436,14 +439,8 @@ pub async fn upload_blob(
                 f.write_all(&chunk).await?;
             }
             f.flush().await?;
-            Ok(())
         }
-        .await;
         drop(f);
-        if let Err(e) = write_res {
-            let _ = tokio::fs::remove_file(&zst_tmp).await;
-            return Err(e);
-        }
 
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(4);
         let zst_path = zst_tmp.clone();
@@ -488,7 +485,6 @@ pub async fn upload_blob(
             Box::pin(futures_util::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|item| (item, rx)) }));
         let put_res = state.blobs.put_stream_with_pending_quota(&hash, out_stream, pending_quota).await;
         let dec_res = decode_handle.await;
-        let _ = tokio::fs::remove_file(&zst_tmp).await;
         match (dec_res, put_res) {
             (Ok(Err(e)), _) => return Err(e),
             (_, Err(e)) => return Err(e),
@@ -800,7 +796,7 @@ pub async fn batch_upload_blobs(
                 });
             }
             for (h, raw) in &inline_items {
-                let existed = record_inline_blob(&tx, &vault_id, h, raw, now)?;
+                let existed = record_inline_blob(&tx, &store, &vault_id, h, raw, now)?;
                 let sz = raw.len() as i64;
                 out.push(BlobUploadResponse { hash: h.clone(), raw_size: sz, stored_size: sz, deduplicated: existed });
             }

@@ -158,6 +158,7 @@ impl S3Config {
     /// `BRAW`/zstd framing) and upload the clean original bytes to S3/R2.
     pub async fn put_blob_from_store(&self, hash: &str, store: &crate::blobs::BlobStore) -> AppResult<()> {
         let tmp = store.root().join(".tmp").join(format!("{}.s3put", uuid::Uuid::new_v4()));
+        let _guard = crate::blobs::TempFileGuard(tmp.clone());
         let stream = store.open_decompressed_stream(hash).await?;
         tokio::pin!(stream);
         let mut file = tokio::fs::File::create(&tmp).await?;
@@ -170,22 +171,16 @@ impl S3Config {
         file.flush().await?;
         drop(file);
         let key = self.object_key(hash);
-        let res = self.put_file(&key, &tmp).await;
-        let _ = tokio::fs::remove_file(&tmp).await;
-        res
+        self.put_file(&key, &tmp).await
     }
 
     /// Hydrate blob `hash` from S3/R2 back into the local `BlobStore`, verifying SHA-256.
     pub async fn hydrate_to_store(&self, hash: &str, store: &crate::blobs::BlobStore) -> AppResult<crate::blobs::StoredBlob> {
         let tmp = store.root().join(".tmp").join(format!("{}.s3get", uuid::Uuid::new_v4()));
+        let _guard = crate::blobs::TempFileGuard(tmp.clone());
         let key = self.object_key(hash);
-        let res = async {
-            self.get_file(&key, &tmp).await?;
-            store.put_file(hash, &tmp).await
-        }
-        .await;
-        let _ = tokio::fs::remove_file(&tmp).await;
-        res
+        self.get_file(&key, &tmp).await?;
+        store.put_file(hash, &tmp).await
     }
 
     /// Delete `key` from S3/R2 during garbage collection.

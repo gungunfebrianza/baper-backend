@@ -3,8 +3,12 @@
 use crate::auth::{generate_token, hash_token, vault_member_user_ids, verify_vault_role, AuthContext, ScopedAuth};
 use crate::db::{now_ms, now_secs};
 use crate::error::{AppError, AppResult};
-use crate::routes::blobs::{load_blob_bytes, maybe_replicate_to_s3, record_blob};
-use crate::routes::sync::{check_case_collision, fetch_file_or_purged, validate_write_path, vault_is_e2ee};
+use crate::routes::blobs::{
+    check_pending_upload_quota, load_blob_bytes, maybe_replicate_to_s3, record_blob, record_inline_blob,
+};
+use crate::routes::sync::{
+    check_case_collision, fetch_file_or_purged, validate_meta, validate_write_path, vault_is_e2ee,
+};
 use crate::state::AppState;
 use crate::state_hash;
 use axum::extract::{Path, State};
@@ -192,6 +196,7 @@ pub async fn capture_inbox(
         .await?;
 
     auth.check_inbox_scope(&vault_id, &norm_path)?;
+    let meta = validate_meta(req.meta, &norm_path)?;
 
     let mut content = if let Some(ref eh) = existing_hash {
         let mut prev = String::from_utf8(load_blob_bytes(&state, eh).await?)
@@ -219,23 +224,97 @@ pub async fn capture_inbox(
     }
     let hash = sha256_hex(&bytes);
     let size = bytes.len() as i64;
-    let stored = state.blobs.put_bytes(&hash, bytes::Bytes::from(bytes)).await?;
+
+    // Pre-verify case collision, vault/account quota, and pending upload quota BEFORE writing to disk.
+    let v_pre = vault_id.clone();
+    let u_pre = auth.user_id.clone();
+    let p_pre = norm_path.clone();
+    let pending_limit = state.config.max_pending_blob_bytes;
+    state
+        .db
+        .run_read(move |conn| {
+            verify_vault_role(conn, &v_pre, &u_pre, VaultRole::Editor)?;
+            check_pending_upload_quota(conn, &v_pre, size, pending_limit)?;
+            let path_lower = case_fold_key(&p_pre);
+            if let Some(other) = check_case_collision(conn, &v_pre, &p_pre, &path_lower)? {
+                return Err(AppError::conflict(format!("case-insensitive path collision with '{other}'")));
+            }
+            let cur = fetch_file_or_purged(conn, &v_pre, &p_pre)?;
+            let old_live_size = cur.as_ref().filter(|c| !c.deleted).map_or(0, |c| c.size);
+            let (owner_id, quota_bytes, vault_live): (String, Option<i64>, i64) = conn.query_row(
+                "SELECT user_id, quota_bytes, live_bytes FROM vaults WHERE id = ?1",
+                [&v_pre],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+            let user_quota_bytes: Option<i64> =
+                conn.query_row("SELECT quota_bytes FROM users WHERE id = ?1", [&owner_id], |r| r.get(0))?;
+            let account_live: i64 = conn.query_row(
+                "SELECT COALESCE(SUM(live_bytes), 0) FROM vaults WHERE user_id = ?1",
+                [&owner_id],
+                |r| r.get(0),
+            )?;
+            let delta = size - old_live_size;
+            if let Some(q) = quota_bytes {
+                if vault_live + delta > q {
+                    return Err(AppError::quota(QuotaInfo {
+                        scope: "vault".into(),
+                        quota_bytes: q,
+                        used_bytes: vault_live,
+                        needed_bytes: delta,
+                    }));
+                }
+            }
+            if let Some(uq) = user_quota_bytes {
+                if account_live + delta > uq {
+                    return Err(AppError::quota(QuotaInfo {
+                        scope: "account".into(),
+                        quota_bytes: uq,
+                        used_bytes: account_live,
+                        needed_bytes: delta,
+                    }));
+                }
+            }
+            Ok(())
+        })
+        .await?;
+
+    let inline_limit = state.config.inline_blob_max_bytes;
+    let use_inline = inline_limit > 0 && (bytes.len() as u64) <= inline_limit;
+    let (disk_stored, inline_raw) = if use_inline {
+        (None, Some(bytes))
+    } else {
+        (Some(state.blobs.put_bytes(&hash, bytes::Bytes::from(bytes)).await?), None)
+    };
 
     let blobs_store = state.blobs.clone();
     let v_id_ws = vault_id.clone();
     let dev_ws = auth.device_id.clone();
+    let expected_append_hash = existing_hash;
     let (resp, members) = state
         .db
         .run(move |conn| {
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             verify_vault_role(&tx, &vault_id, &auth.user_id, VaultRole::Editor)?;
-            record_blob(&tx, &blobs_store, &vault_id, &stored, now)?;
 
             let path_lower = case_fold_key(&norm_path);
             if let Some(other) = check_case_collision(&tx, &vault_id, &norm_path, &path_lower)? {
                 return Err(AppError::conflict(format!("case-insensitive path collision with '{other}'")));
             }
             let cur = fetch_file_or_purged(&tx, &vault_id, &norm_path)?;
+            // CAS protection for `append: true`: reject concurrent modifications instead of clobbering.
+            if want_append {
+                let cur_live_hash = cur.as_ref().filter(|c| !c.deleted).map(|c| c.hash.as_str());
+                if cur_live_hash != expected_append_hash.as_deref() {
+                    return Err(AppError::conflict("file changed concurrently during inbox append; retry"));
+                }
+            }
+
+            if let Some(ref stored) = disk_stored {
+                record_blob(&tx, &blobs_store, &vault_id, stored, now)?;
+            } else if let Some(ref raw) = inline_raw {
+                record_inline_blob(&tx, &blobs_store, &vault_id, &hash, raw, now)?;
+            }
+
             let cur_rev = cur.as_ref().map_or(0, |c| c.rev);
             let old_live_size = cur.as_ref().filter(|c| !c.deleted).map_or(0, |c| c.size);
 
@@ -300,17 +379,17 @@ pub async fn capture_inbox(
                     updated_by = excluded.updated_by,
                     updated_at = excluded.updated_at,
                     meta = excluded.meta",
-                params![&vault_id, &norm_path, &path_lower, next_rev, &hash, size, now, &auth.device_id, &req.meta],
+                params![&vault_id, &norm_path, &path_lower, next_rev, &hash, size, now, &auth.device_id, &meta],
             )?;
             tx.execute(
                 "INSERT INTO changes (vault_id, seq, path, rev, hash, size, mtime_ms, deleted, device_id, created_at, meta, op)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?7, ?9, 'inbox')",
-                params![&vault_id, next_seq, &norm_path, next_rev, &hash, size, now, &auth.device_id, &req.meta],
+                params![&vault_id, next_seq, &norm_path, next_rev, &hash, size, now, &auth.device_id, &meta],
             )?;
             tx.execute(
                 "INSERT INTO revisions (vault_id, path, rev, hash, size, mtime_ms, deleted, device_id, created_at, meta)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?6, ?8)",
-                params![&vault_id, &norm_path, next_rev, &hash, size, now, &auth.device_id, &req.meta],
+                params![&vault_id, &norm_path, next_rev, &hash, size, now, &auth.device_id, &meta],
             )?;
             tx.execute(
                 "UPDATE vault_blobs SET committed = 1 WHERE vault_id = ?1 AND hash = ?2 AND committed = 0",
@@ -329,7 +408,9 @@ pub async fn capture_inbox(
         })
         .await?;
 
-    maybe_replicate_to_s3(&state, resp.hash.clone(), resp.size);
+    if !use_inline {
+        maybe_replicate_to_s3(&state, resp.hash.clone(), resp.size);
+    }
     let ev = WsEvent::VaultChanged { vault_id: v_id_ws.clone(), seq: resp.seq, origin_device_id: Some(dev_ws) };
     for uid in members {
         state.ws.publish(&uid, ev.clone());

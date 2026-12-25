@@ -18,6 +18,16 @@ const SAMPLE_BYTES: usize = 64 * 1024;
 /// Store raw when zstd output of the sample is larger than this fraction of its input.
 const RAW_RATIO: f64 = 0.97;
 
+/// RAII guard that removes a temporary file on drop (even if an async task is cancelled
+/// mid-transfer due to client disconnect or timeout).
+pub(crate) struct TempFileGuard(pub PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 /// Stored blob metadata returned after writing a CAS object.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredBlob {

@@ -1,4 +1,4 @@
-use crate::auth::{verify_vault_owner, verify_vault_role, AuthContext, ScopedAuth};
+use crate::auth::{path_matches_prefix, sql_prefix_bounds, verify_vault_owner, verify_vault_role, AuthContext, ScopedAuth};
 use crate::db::now_ms;
 use crate::error::{AppError, AppResult, ResultExt};
 use crate::state::AppState;
@@ -184,36 +184,60 @@ pub async fn vault_activity(
 ) -> AppResult<Json<Vec<ActivityEntry>>> {
     auth.check_scope(&vault_id, VaultRole::Viewer, None)?;
     let limit = q.limit.clamp(1, 200);
+    let scope_prefix = auth.path_prefix_restriction().map(str::to_string);
     let rows = state
         .db
         .run_read(move |conn| {
             verify_vault_role(conn, &vault_id, &auth.user_id, VaultRole::Viewer)?;
-            let mut stmt = conn.prepare_cached(
-                "SELECT c.seq, c.path, c.rev, c.deleted, c.device_id, c.created_at,
-                        d.name, u.email, c.op, c.prev_path
-                 FROM changes c
-                 LEFT JOIN devices d ON d.id = c.device_id
-                 LEFT JOIN users u ON u.id = d.user_id
-                 WHERE c.vault_id = ?1
-                 ORDER BY c.seq DESC
-                 LIMIT ?2",
-            )?;
-            let list = stmt
-                .query_map(params![&vault_id, limit], |r| {
-                    Ok(ActivityEntry {
-                        seq: r.get(0)?,
-                        path: r.get(1)?,
-                        rev: r.get(2)?,
-                        deleted: r.get::<_, i64>(3)? != 0,
-                        device_id: r.get(4)?,
-                        created_at: r.get(5)?,
-                        device_name: r.get(6)?,
-                        user_email: r.get(7)?,
-                        op: r.get(8)?,
-                        prev_path: r.get(9)?,
-                    })
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
+            let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<ActivityEntry> {
+                Ok(ActivityEntry {
+                    seq: r.get(0)?,
+                    path: r.get(1)?,
+                    rev: r.get(2)?,
+                    deleted: r.get::<_, i64>(3)? != 0,
+                    device_id: r.get(4)?,
+                    created_at: r.get(5)?,
+                    device_name: r.get(6)?,
+                    user_email: r.get(7)?,
+                    op: r.get(8)?,
+                    prev_path: r.get(9)?,
+                })
+            };
+            let list = if let Some(ref sp) = scope_prefix {
+                let (exact, like) = sql_prefix_bounds(sp);
+                let mut stmt = conn.prepare_cached(
+                    "SELECT c.seq, c.path, c.rev, c.deleted, c.device_id, c.created_at,
+                            d.name, u.email, c.op, c.prev_path
+                     FROM changes c
+                     LEFT JOIN devices d ON d.id = c.device_id
+                     LEFT JOIN users u ON u.id = d.user_id
+                     WHERE c.vault_id = ?1 AND (c.path = ?2 OR c.path LIKE ?3 ESCAPE '\\')
+                     ORDER BY c.seq DESC
+                     LIMIT ?4",
+                )?;
+                let mut rows = stmt.query_map(params![&vault_id, exact, like, limit], map_row)?.collect::<Result<Vec<_>, _>>()?;
+                for entry in &mut rows {
+                    if let Some(ref pp) = entry.prev_path {
+                        if !path_matches_prefix(pp, sp) {
+                            entry.prev_path = None;
+                        }
+                    }
+                }
+                rows
+            } else {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT c.seq, c.path, c.rev, c.deleted, c.device_id, c.created_at,
+                            d.name, u.email, c.op, c.prev_path
+                     FROM changes c
+                     LEFT JOIN devices d ON d.id = c.device_id
+                     LEFT JOIN users u ON u.id = d.user_id
+                     WHERE c.vault_id = ?1
+                     ORDER BY c.seq DESC
+                     LIMIT ?2",
+                )?;
+                let rows = stmt.query_map(params![&vault_id, limit], map_row)?.collect::<Result<Vec<_>, _>>()?;
+                rows
+            };
             Ok(list)
         })
         .await

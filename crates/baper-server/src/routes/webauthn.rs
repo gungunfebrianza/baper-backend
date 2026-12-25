@@ -58,7 +58,9 @@ fn verify_client_data_origin(cdj: &serde_json::Value, rp_id: &str) -> AppResult<
         rest.split(':').next().unwrap_or("")
     }
     .to_ascii_lowercase();
-    if host != rp_low && !host.ends_with(&format!(".{rp_low}")) {
+    let rp_is_ip = rp_low.parse::<std::net::IpAddr>().is_ok();
+    let host_ok = host == rp_low || (!rp_is_ip && host.ends_with(&format!(".{rp_low}")));
+    if !host_ok {
         return Err(AppError::unauthorized("client_data_json origin does not match rp_id"));
     }
     Ok(())
@@ -158,6 +160,10 @@ pub async fn register_start(
         .db
         .run(move |conn| {
             conn.execute("DELETE FROM webauthn_challenges WHERE expires_at <= ?1", [now_s])?;
+            let active: i64 = conn.query_row("SELECT COUNT(*) FROM webauthn_challenges", [], |r| r.get(0))?;
+            if active >= MAX_ACTIVE_WEBAUTHN_CHALLENGES {
+                return Err(AppError::rate_limited("too many active passkey challenges; retry shortly", 5));
+            }
             conn.execute(
                 "INSERT INTO webauthn_challenges (id, user_id, kind, challenge, expires_at, created_at)
                  VALUES (?1, ?2, 'register', ?3, ?4, ?5)",
@@ -219,13 +225,16 @@ pub async fn register_finish(
             let Some((ch_uid, challenge, expires_at)) = ch else {
                 return Err(AppError::unauthorized("invalid or expired passkey challenge"));
             };
+            // Burn the registration challenge unconditionally once fetched (single-use).
+            tx.execute("DELETE FROM webauthn_challenges WHERE id = ?1", [&req.challenge_id])?;
             if expires_at <= now_s || ch_uid.as_deref() != Some(auth.user_id.as_str()) {
+                tx.commit()?;
                 return Err(AppError::unauthorized("invalid or expired passkey challenge"));
             }
             if cdj.get("challenge").and_then(|v| v.as_str()) != Some(challenge.as_str()) {
+                tx.commit()?;
                 return Err(AppError::bad_request("client_data_json challenge mismatch"));
             }
-            tx.execute("DELETE FROM webauthn_challenges WHERE id = ?1", [&req.challenge_id])?;
             tx.execute(
                 "INSERT INTO webauthn_credentials (id, user_id, credential_id, public_key_spki, algorithm, sign_count, name, created_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7)",

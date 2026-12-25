@@ -365,7 +365,7 @@ fn base_rev_matches(cur: Option<&CurrentRow>, base_rev: i64, recreate_ok: bool) 
 }
 
 /// Validate opaque client metadata: at most [`MAX_CLIENT_META_BYTES`]; empty = none.
-fn validate_meta(meta: Option<String>, path: &str) -> AppResult<Option<String>> {
+pub(crate) fn validate_meta(meta: Option<String>, path: &str) -> AppResult<Option<String>> {
     match meta {
         Some(m) if m.len() > MAX_CLIENT_META_BYTES => {
             Err(AppError::bad_request(format!("meta for {path} exceeds {MAX_CLIENT_META_BYTES} bytes")))
@@ -1187,7 +1187,7 @@ pub async fn commit_changes(
                 record_blob(&tx, &blobs_store, &vault_id, rec, now)?;
             }
             for (h, raw) in &patched_inline_blobs {
-                record_inline_blob(&tx, &vault_id, h, raw, now)?;
+                record_inline_blob(&tx, &blobs_store, &vault_id, h, raw, now)?;
             }
             let applied = apply_ops(&tx, &blobs_store, &vault_id, &device_id, flat, now)?;
             if !applied.conflicts.is_empty() {

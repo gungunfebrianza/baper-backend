@@ -16,6 +16,9 @@ pub async fn get_handoff(
     Path(vault_id): Path<String>,
 ) -> AppResult<Json<Option<HandoffState>>> {
     auth.check_scope(&vault_id, VaultRole::Viewer, None)?;
+    if auth.path_prefix_restriction().is_some() {
+        return Err(AppError::forbidden("path-scoped API token cannot access vault-wide handoff state"));
+    }
     let got = state
         .db
         .run_read(move |conn| {
@@ -57,6 +60,9 @@ pub async fn list_handoff_devices(
     Path(vault_id): Path<String>,
 ) -> AppResult<Json<Vec<HandoffState>>> {
     auth.check_scope(&vault_id, VaultRole::Viewer, None)?;
+    if auth.path_prefix_restriction().is_some() {
+        return Err(AppError::forbidden("path-scoped API token cannot access vault-wide handoff state"));
+    }
     let list = state
         .db
         .run_read(move |conn| {
@@ -122,7 +128,12 @@ pub async fn put_handoff(
     Path(vault_id): Path<String>,
     Json(req): Json<UpdateHandoffRequest>,
 ) -> AppResult<Json<HandoffState>> {
-    auth.check_scope(&vault_id, VaultRole::Viewer, None)?;
+    // Scoped PATs must hold Editor role and have no path_prefix restriction to mutate handoff state.
+    let pat_role = if auth.token_scope.is_some() { VaultRole::Editor } else { VaultRole::Viewer };
+    auth.check_scope(&vault_id, pat_role, None)?;
+    if auth.path_prefix_restriction().is_some() {
+        return Err(AppError::forbidden("path-scoped API token cannot mutate vault-wide handoff state"));
+    }
     let now = now_ms();
     let basket_clean: Vec<String> = req.basket_paths.into_iter().take(64).collect();
     let basket_json = serde_json::to_string(&basket_clean).unwrap_or_else(|_| "[]".into());

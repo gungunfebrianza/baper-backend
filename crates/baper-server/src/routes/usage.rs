@@ -1,5 +1,5 @@
 use crate::auth::{verify_vault_role, AuthContext, ScopedAuth};
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
 use crate::state::AppState;
 use axum::extract::{Path, State};
 use axum::Json;
@@ -62,6 +62,9 @@ pub async fn get_vault_breakdown(
     Path(vault_id): Path<String>,
 ) -> AppResult<Json<VaultUsageBreakdown>> {
     auth.check_scope(&vault_id, VaultRole::Viewer, None)?;
+    if auth.path_prefix_restriction().is_some() {
+        return Err(AppError::forbidden("path-scoped API token cannot read vault-wide storage breakdown"));
+    }
     let breakdown = state
         .db
         .run_read(move |conn| {

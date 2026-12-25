@@ -21,7 +21,7 @@ use crate::auth::{verify_vault_role, ScopedAuth};
 use crate::blobs::BlobStore;
 use crate::db::now_ms;
 use crate::error::{AppError, AppResult, ErrorCode, ResultExt};
-use crate::routes::blobs::{blob_available, blob_visible, maybe_replicate_to_s3, record_blob};
+use crate::routes::blobs::{blob_available, blob_in_prefix, blob_visible, maybe_replicate_to_s3, record_blob};
 use crate::state::AppState;
 use axum::extract::{Path, State};
 use axum::Json;
@@ -329,10 +329,18 @@ pub async fn blob_chunks(
         return Err(AppError::bad_request("invalid sha256 hash"));
     }
     let h = hash.clone();
+    let scope_prefix = auth.path_prefix_restriction().map(str::to_string);
     let found = state
         .db
         .run_read(move |conn| {
             verify_vault_role(conn, &vault_id, &auth.user_id, VaultRole::Viewer)?;
+            if let Some(ref sp) = scope_prefix {
+                if !blob_in_prefix(conn, &vault_id, &h, sp)? {
+                    return Err(AppError::forbidden(format!(
+                        "API token is restricted to blobs referenced under '{sp}'"
+                    )));
+                }
+            }
             if !blob_visible(conn, &vault_id, &h)? {
                 return Ok(None);
             }

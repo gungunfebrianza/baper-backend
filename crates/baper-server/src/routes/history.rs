@@ -515,9 +515,14 @@ pub async fn batch_restore(
             let e2ee = vault_is_e2ee(&tx, &vault_id)?;
             let prefix = req.prefix.as_deref().map(|p| p.trim().trim_start_matches('/')).filter(|p| !p.is_empty());
 
+            let scope_prefix = auth.path_prefix_restriction().map(str::to_string);
             let items: Vec<BatchRestoreItem> = if let Some(at) = req.at {
                 let snap = manifest_at(&tx, vault_id.clone(), at, false, "", None, prefix)?;
-                snap.files.into_iter().map(|f| BatchRestoreItem { path: f.path, rev: f.rev }).collect()
+                snap.files
+                    .into_iter()
+                    .filter(|f| scope_prefix.as_deref().is_none_or(|sp| path_matches_prefix(&f.path, sp)))
+                    .map(|f| BatchRestoreItem { path: f.path, rev: f.rev })
+                    .collect()
             } else {
                 req.items
             };

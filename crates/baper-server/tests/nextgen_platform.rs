@@ -1749,3 +1749,251 @@ async fn hardening_round2_pat_prefix_isolation_inline_heal_s3_config_export_dos_
     .await;
     assert_eq!(st, StatusCode::UNAUTHORIZED);
 }
+
+#[tokio::test]
+async fn hardening_round3_pat_endpoints_changes_pagination_inbox_hardening_inline_disk_heal_and_webauthn_ip() {
+    let ctx = setup_with(|c| {
+        c.inline_blob_max_bytes = 256;
+        c.rp_id = "127.0.0.1".into();
+    });
+    let v = create_vault(&ctx, "R3Vault", false).await;
+
+    let d1 = b"first inbox file";
+    let d2 = b"second inbox file";
+    let d3 = b"nested subfolder target!";
+    let d_out = b"outside secret doc";
+    let h1 = put_blob(&ctx, &v.id, d1).await;
+    let h2 = put_blob(&ctx, &v.id, d2).await;
+    let h3 = put_blob(&ctx, &v.id, d3).await;
+    let h_out = put_blob(&ctx, &v.id, d_out).await;
+
+    let (st, _) = send_json(
+        &ctx.app,
+        Method::POST,
+        &format!("/v1/vaults/{}/commit", v.id),
+        Some(&ctx.token),
+        Some(json!({"ops": [
+            {"op":"put","path":"inbox/a1.md","base_rev":0,"hash":h1,"size":d1.len(),"mtime_ms":1},
+            {"op":"put","path":"inbox/a2.md","base_rev":0,"hash":h2,"size":d2.len(),"mtime_ms":2},
+            {"op":"put","path":"inbox/sub/target.md","base_rev":0,"hash":h3,"size":d3.len(),"mtime_ms":3},
+            {"op":"put","path":"secret/doc.md","base_rev":0,"hash":h_out,"size":d_out.len(),"mtime_ms":4}
+        ]})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let ts_after_v1 = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    // Modify both inbox/a1.md and secret/doc.md so `restore-batch` at `ts_after_v1` has work in both folders.
+    let (st, _) = send_json(
+        &ctx.app,
+        Method::POST,
+        &format!("/v1/vaults/{}/commit", v.id),
+        Some(&ctx.token),
+        Some(json!({"ops": [
+            {"op":"put","path":"inbox/a1.md","base_rev":1,"hash":h2,"size":d2.len(),"mtime_ms":5},
+            {"op":"put","path":"secret/doc.md","base_rev":1,"hash":h1,"size":d1.len(),"mtime_ms":6}
+        ]})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Create a path-scoped Editor PAT (`inbox`) and a vault-wide Viewer PAT (no prefix).
+    let (_, ed_pat_res) = send_json(
+        &ctx.app,
+        Method::POST,
+        "/v1/auth/tokens",
+        Some(&ctx.token),
+        Some(json!({"name": "InboxEditor", "vault_id": v.id, "role": "editor", "path_prefix": "inbox"})),
+    )
+    .await;
+    let ed_pat = ed_pat_res["token"].as_str().unwrap().to_string();
+    let (_, vw_pat_res) = send_json(
+        &ctx.app,
+        Method::POST,
+        "/v1/auth/tokens",
+        Some(&ctx.token),
+        Some(json!({"name": "VaultViewer", "vault_id": v.id, "role": "viewer"})),
+    )
+    .await;
+    let vw_pat = vw_pat_res["token"].as_str().unwrap().to_string();
+
+    // --- Fix #1: PAT isolation across activity, usage breakdown, handoff, snapshots, chunks ---
+    let (st, act) = send_json(&ctx.app, Method::GET, &format!("/v1/vaults/{}/activity", v.id), Some(&ed_pat), None).await;
+    assert_eq!(st, StatusCode::OK, "{act}");
+    for item in act.as_array().unwrap() {
+        assert!(item["path"].as_str().unwrap().starts_with("inbox/"), "activity leaked outside prefix: {item}");
+    }
+    for (m, uri, body) in [
+        (Method::GET, format!("/v1/vaults/{}/usage/breakdown", v.id), None),
+        (Method::GET, format!("/v1/vaults/{}/handoff", v.id), None),
+        (Method::GET, format!("/v1/vaults/{}/handoff/devices", v.id), None),
+        (Method::PUT, format!("/v1/vaults/{}/handoff", v.id), Some(json!({"doc_path": "inbox/a1.md", "line": 1}))),
+        (Method::GET, format!("/v1/vaults/{}/snapshots/index", v.id), None),
+        (Method::PUT, format!("/v1/vaults/{}/snapshots/index", v.id), Some(json!({"seq": 1, "blob_hash": h1, "size": d1.len()}))),
+        (Method::GET, format!("/v1/vaults/{}/blobs/{h_out}/chunks", v.id), None),
+    ] {
+        let (st, _) = send_json(&ctx.app, m, &uri, Some(&ed_pat), body).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "path-scoped PAT must be forbidden on {uri}");
+    }
+    // Read-only viewer PAT cannot mutate handoff state!
+    let (st, _) = send_json(
+        &ctx.app,
+        Method::PUT,
+        &format!("/v1/vaults/{}/handoff", v.id),
+        Some(&vw_pat),
+        Some(json!({"doc_path": "inbox/a1.md", "line": 1})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // --- Fix #3: GET /changes with BOTH scope_prefix="inbox" AND ?prefix=inbox/sub/&limit=1 ---
+    let (st, ch) = send_json(
+        &ctx.app,
+        Method::GET,
+        &format!("/v1/vaults/{}/changes?since=0&limit=1&prefix=inbox/sub/", v.id),
+        Some(&ed_pat),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{ch}");
+    assert_eq!(ch["changes"].as_array().unwrap().len(), 1, "SQL pagination must apply both prefixes before LIMIT: {ch}");
+    assert_eq!(ch["changes"][0]["path"], "inbox/sub/target.md");
+
+    // --- Fix #7: Point-in-time `restore-batch` without `prefix` scopes cleanly to PAT `path_prefix` ---
+    let (st, br) = send_json(
+        &ctx.app,
+        Method::POST,
+        &format!("/v1/vaults/{}/restore-batch", v.id),
+        Some(&ed_pat),
+        Some(json!({"at": ts_after_v1, "dry_run": true})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{br}");
+    let restored_paths: Vec<&str> = br["restored"].as_array().unwrap().iter().map(|c| c["path"].as_str().unwrap()).collect();
+    assert_eq!(restored_paths, vec!["inbox/a1.md"]);
+
+    // --- Fix #2: `/inbox` validates `meta` size and stores tiny notes disklessly in inline tier ---
+    let huge_meta = "x".repeat(5000);
+    let (st, _) = send_json(
+        &ctx.app,
+        Method::POST,
+        &format!("/v1/vaults/{}/inbox", v.id),
+        Some(&ed_pat),
+        Some(json!({"path": "inbox/meta-too-big.md", "content": "hi", "meta": huge_meta})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let (st, cap) = send_json(
+        &ctx.app,
+        Method::POST,
+        &format!("/v1/vaults/{}/inbox", v.id),
+        Some(&ed_pat),
+        Some(json!({"path": "inbox/inline-clip.md", "content": "short inline note"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{cap}");
+    let h_clip = cap["hash"].as_str().unwrap();
+    assert!(!ctx.state.blobs.exists(h_clip), "tiny inbox capture should be diskless inline when inline_blob_max_bytes > 0");
+
+    // --- Fix #4: `record_inline_blob` heals a missing/quarantined `'file'` blob into `blob_inline` ---
+    let broken_bytes = b"was on disk, then lost";
+    let h_broken = sha256_hex(broken_bytes);
+    // Simulate a blob previously recorded as `storage = 'file'` whose disk file is now gone.
+    ctx.state
+        .db
+        .with_conn(|c| {
+            c.execute(
+                "INSERT INTO blobs (hash, raw_size, stored_size, compressed, created_at, storage)
+                 VALUES (?1, ?2, ?2, 0, 1, 'file')",
+                rusqlite::params![&h_broken, broken_bytes.len() as i64],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let _ = put_blob(&ctx, &v.id, broken_bytes).await;
+    let (st, _, healed_bytes) = send(
+        &ctx.app,
+        Method::GET,
+        &format!("/v1/vaults/{}/blobs/{h_broken}", v.id),
+        Some(&ctx.token),
+        &[],
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(healed_bytes, broken_bytes);
+
+    // --- Fix #5: Invalid `Content-Encoding: zstd` upload returns 400 and leaves zero `.zstin` temp files ---
+    let bogus_hash = sha256_hex(b"never-decoded");
+    let (st, _, _) = send(
+        &ctx.app,
+        Method::PUT,
+        &format!("/v1/vaults/{}/blobs/{bogus_hash}", v.id),
+        Some(&ctx.token),
+        &[(CONTENT_ENCODING.as_str(), "zstd")],
+        Body::from(b"not valid zstd bytes".to_vec()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let leaked_zstin: Vec<_> = std::fs::read_dir(ctx.state.blobs.root().join(".tmp"))
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".zstin"))
+        .collect();
+    assert!(leaked_zstin.is_empty(), "TempFileGuard must clean up .zstin on error: {leaked_zstin:?}");
+
+    // --- Fix #6: WebAuthn IP `rp_id = 127.0.0.1` rejects `evil.127.0.0.1` & burns mismatched register challenge ---
+    use p256::pkcs8::EncodePublicKey as _;
+    let sk = p256::ecdsa::SigningKey::random(&mut rand::rngs::OsRng);
+    let spki = base64::engine::general_purpose::STANDARD.encode(sk.verifying_key().to_public_key_der().unwrap().as_bytes());
+    let (_, rs_ip) = send_json(&ctx.app, Method::POST, "/v1/auth/passkeys/register/start", Some(&ctx.token), None).await;
+    let (st, _) = send_json(
+        &ctx.app,
+        Method::POST,
+        "/v1/auth/passkeys/register/finish",
+        Some(&ctx.token),
+        Some(json!({
+            "challenge_id": rs_ip["challenge_id"],
+            "credential_id": "cred-evil-ip",
+            "public_key_spki": spki,
+            "name": "EvilIP",
+            "client_data_json": format!(r#"{{"type":"webauthn.create","challenge":"{}","origin":"http://evil.127.0.0.1"}}"#, rs_ip["challenge"].as_str().unwrap())
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    // Mismatched challenge burns the registration challenge row!
+    let (st, _) = send_json(
+        &ctx.app,
+        Method::POST,
+        "/v1/auth/passkeys/register/finish",
+        Some(&ctx.token),
+        Some(json!({
+            "challenge_id": rs_ip["challenge_id"],
+            "credential_id": "cred-wrong-ch",
+            "public_key_spki": spki,
+            "name": "WrongCh",
+            "client_data_json": r#"{"type":"webauthn.create","challenge":"wrong","origin":"http://127.0.0.1:8787"}"#
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    // Reusing the burned registration challenge with the right challenge now fails 401!
+    let (st, _) = send_json(
+        &ctx.app,
+        Method::POST,
+        "/v1/auth/passkeys/register/finish",
+        Some(&ctx.token),
+        Some(json!({
+            "challenge_id": rs_ip["challenge_id"],
+            "credential_id": "cred-reused",
+            "public_key_spki": spki,
+            "name": "Reused",
+            "client_data_json": format!(r#"{{"type":"webauthn.create","challenge":"{}","origin":"http://127.0.0.1:8787"}}"#, rs_ip["challenge"].as_str().unwrap())
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+}

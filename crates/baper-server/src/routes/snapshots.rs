@@ -23,6 +23,9 @@ pub async fn get_snapshot(
     Path((vault_id, kind)): Path<(String, String)>,
 ) -> AppResult<Json<Option<SnapshotInfo>>> {
     auth.check_scope(&vault_id, VaultRole::Viewer, None)?;
+    if auth.path_prefix_restriction().is_some() {
+        return Err(AppError::forbidden("path-scoped API token cannot access vault-wide snapshots"));
+    }
     let kind = validate_kind(&kind)?;
     let got = state
         .db
@@ -64,6 +67,9 @@ pub async fn put_snapshot(
     Json(req): Json<PutSnapshotRequest>,
 ) -> AppResult<Json<SnapshotInfo>> {
     auth.check_scope(&vault_id, VaultRole::Editor, None)?;
+    if auth.path_prefix_restriction().is_some() {
+        return Err(AppError::forbidden("path-scoped API token cannot publish vault-wide snapshots"));
+    }
     let kind = validate_kind(&kind)?;
     let blob_hash = req.blob_hash.trim().to_lowercase();
     if !is_valid_sha256(&blob_hash) {
