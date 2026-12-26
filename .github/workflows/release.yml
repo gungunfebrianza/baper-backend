@@ -12,6 +12,10 @@ name: Release image
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - 'docs/**'
+      - 'README.md'
+      - '**/*.md'
     tags: ['v*']
   workflow_dispatch:
 

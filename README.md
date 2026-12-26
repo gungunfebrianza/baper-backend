@@ -3,14 +3,16 @@
 A fast, single-binary Rust sync server designed to run on a small Linux VPS so Baper on **macOS, Windows, and Linux** stays synchronized automatically while remaining 100% local-first.
 
 ## Highlights
-- **Single binary**: Axum + Tokio HTTP/WebSocket API + SQLite (WAL mode) + zstd Content-Addressed Storage (CAS).
-- **Cursor-based delta sync**: Devices fetch only changes since their last `seq` (`GET /v1/vaults/{id}/changes?since=N`).
-- **Deduplicated streaming blobs**: SHA-256 verification, immutable ETags, and zero re-uploads on renames/moves.
-- **Optimistic concurrency**: Atomic batch commits check `base_rev` and return `409 Conflict` instead of silently overwriting.
-- **Real-time WebSocket push (`/v1/ws`)**: Instant sync across your Mac, PC, and Linux machines.
+- **Single binary**: Axum + Tokio HTTP/WebSocket API + SQLite (WAL mode) + 5-tier Content-Addressed Storage (`BZST`, `BRAW`, `BVIR` virtual chunk recipes, SQLite `blob_inline`, optional S3/R2 cold tier).
+- **Cursor-based delta sync**: Devices fetch only changes since their last `seq` (`GET /v1/vaults/{id}/changes?since=N`) and detect silent drift in O(1) via rolling XOR `X-Vault-State-Hash`.
+- **Deduplicated streaming blobs**: SHA-256 verification, immutable ETags, `O(log K)` range seeks, and zero re-uploads on renames/moves.
+- **Optimistic concurrency**: Atomic batch commits check `base_rev` and return `409 Conflict` instead of silently overwriting, with `Idempotency-Key` replay safety.
+- **Real-time WebSocket push (`/v1/ws`)**: Instant sync, live presence, and scrubber-driven `ws_repair` self-healing across macOS, Windows, and Linux.
 - **Baper Layout v2 aware**: Syncs notes, assets, PDFs, `.baper/state/*`, `.baper/templates/`, `.baper/packs/`, opt-in `.baper/ai/`, and excludes `.baper/cache/`, `.git/`, and build directories.
-- **Optional Zero-Knowledge E2EE**: Client-side Argon2id + XChaCha20-Poly1305 encryption of filenames and file contents.
-- **Server-side revision history & 30-day trash**: Restore deleted or overwritten files from any machine.
+- **Optional Zero-Knowledge E2EE**: Client-side Argon2id + HKDF + XChaCha20-Poly1305 (`BPRE2EE2` streaming + `BPRWRAP1` KEK/DEK key wrapping) for filenames and file contents.
+- **Server-side revision history, time machine & portable exports**: 30-day trash/history, `manifest?at=<ms>`, `restore-batch`, and O(1)-RAM ZIP64 / `.tar.zst` exports.
+
+> **Engineering Deep-Dive Blog Series:** Read how Baper and `baper-backend` work together under the hood in [`docs/blog/README.md`](docs/blog/README.md).
 
 ---
 
@@ -61,18 +63,25 @@ baper-backend --config /etc/baper-backend/config.toml user reset-password you@ex
 # Lost authenticator and recovery codes: turn two-factor authentication off.
 baper-backend --config /etc/baper-backend/config.toml user disable2fa you@example.com
 
-# Maintenance (safe to run via cron while server is live)
-baper-backend --config /etc/baper-backend/config.toml gc --dry-run
-baper-backend --config /etc/baper-backend/config.toml gc
+# Diagnostics, secret rotation & maintenance (safe to run via cron while server is live)
+baper-backend --config /etc/baper-backend/config.toml doctor [--json]
+baper-backend --config /etc/baper-backend/config.toml status [--json]
+baper-backend --config /etc/baper-backend/config.toml rekey-secrets [--dry-run] [--json]
+baper-backend --config /etc/baper-backend/config.toml gc [--dry-run]
 baper-backend --config /etc/baper-backend/config.toml backup --out /var/backups/baper [--keep 7] [--dry-run] [--no-blobs] [--hook]
 # Prove a backup restores: integrity_check, foreign keys, every referenced blob present (and intact)
 baper-backend restore-drill --from /var/backups/baper --verify-blobs [--into /new/data-dir]
-# Before rolling back to a binary older than sync protocol 2: rewrite BRAW blobs as zstd
+# Before rolling back across major versions: materialize BVIR/inline blobs or rewrite BRAW as zstd
+baper-backend --config /etc/baper-backend/config.toml blobs materialize-virtual --dry-run|--apply [--json]
 baper-backend --config /etc/baper-backend/config.toml blobs downgrade-raw --dry-run|--apply
 # Re-hash every blob against its SHA-256; corrupt ones move to blobs/.quarantine/ (clients re-upload)
 baper-backend --config /etc/baper-backend/config.toml blobs scrub [--dry-run] [--limit N]
 # Tombstone .git/, node_modules/, .baper/cache/, temp/junk files old clients uploaded (non-E2EE vaults)
 baper-backend --config /etc/baper-backend/config.toml purge-excluded [--vault <id>] [--dry-run]
+# Accounts & invites
+baper-backend --config /etc/baper-backend/config.toml user quota you@example.com --quota-mb 2048
+baper-backend --config /etc/baper-backend/config.toml user suspend|unsuspend you@example.com
+baper-backend --config /etc/baper-backend/config.toml invite create [--email you@example.com] [--quota-mb 2048]
 ```
 
 Operations (deploying prebuilt images, rollback, offsite backups, restore drills, monitoring,
@@ -103,6 +112,13 @@ Every setting can be given in the TOML file (see `config.example.toml`); these e
 | `BAPER_CORS_ORIGINS` | – (none) | Comma-separated browser origins allowed by CORS (`*` = any). The desktop app needs none |
 | `BAPER_MAIL_COMMAND` | – | Command (`/bin/sh -c`) that delivers one email; the RFC 5322 message is on stdin, the recipient also in `$BAPER_MAIL_TO`. E.g. `sendmail -t` or `msmtp -t`. Enables password-reset emails and new-device notifications |
 | `BAPER_MAIL_FROM` | `Baper <baper@localhost>` | `From:` header of those emails |
+| `BAPER_RP_ID` | `localhost` | WebAuthn Relying Party ID for Passkeys (set to your public HTTPS domain) |
+| `BAPER_SECRET_KEY` | – | 32-byte hex master key to envelope-encrypt TOTP and vault webhook secrets at rest (`enc2:<kid>:...`) |
+| `BAPER_PREVIOUS_SECRET_KEYS` | – | Comma-separated previous `BAPER_SECRET_KEY` values for zero-downtime key rotation via `rekey-secrets` |
+| `BAPER_VIRTUAL_COMPOSE` | `true` | Store chunk-composed blobs as tiny `BVIR` virtual recipes (zero 2× duplication + `O(log K)` range seeks) |
+| `BAPER_INLINE_BLOB_MAX_BYTES` | `0` | Optional ceiling (bytes) for storing tiny micro-blobs inline in SQLite (`0` = disabled) |
+| `BAPER_ADMIN_TOKEN` / `BAPER_ADMIN_ALLOW` | – | Optional bearer token & CIDR allowlist enabling `/v1/admin/*` |
+| `BAPER_S3_ENDPOINT` / `BUCKET` / `REGION` / `ACCESS_KEY` / `SECRET_KEY` | – | Optional S3/R2/B2 cold-tier blob replication & SigV4 presigned URLs |
 | `BAPER_LOG_JSON` | `false` | JSON logs |
 | `MALLOC_ARENA_MAX` | – | Set to `2` in Docker; only matters if built without the default `mimalloc` feature |
 
@@ -130,7 +146,9 @@ Every setting can be given in the TOML file (see `config.example.toml`); these e
   returns 10 single-use recovery codes (stored hashed); `POST /v1/auth/2fa/disable
   {"password","code"}` turns it off. Sign-in then needs `"totp"` (a code or a recovery code) in the
   login body, else `401 {"code":"totp_required"}`; a wrong one gives `{"code":"totp_invalid"}`.
-  The TOTP secret is stored in the database unencrypted (never logged): protect backups.
+  When `BAPER_SECRET_KEY` is configured, TOTP secrets and vault webhook secrets are envelope-encrypted
+  at rest (`enc2:<kid>:<XChaCha20-Poly1305>`), with zero-downtime key rotation via `BAPER_PREVIOUS_SECRET_KEYS`
+  and `baper-backend rekey-secrets` (back up `BAPER_SECRET_KEY` off-server alongside DB backups).
 - **Password reset**: `POST /v1/auth/password-reset/request {"email"}` always answers `202`. With
   `BAPER_MAIL_COMMAND` set it emails a one-time code (30 min); without it nothing is sent and the
   admin uses `user reset-password`. `POST /v1/auth/password-reset/confirm
@@ -199,12 +217,14 @@ trash, quota, GC and `GET /v1/vaults/{id}/blobs/{hash}` work as for any other bl
   only the chunks it lacks (by hash, with the normal blob GET). `404 not_found` when the blob
   is not visible to the vault or was not composed in it.
 
-Storage: the composed file is stored whole like any upload, and its chunks are kept too
-(both take disk space). Recipes are per vault (`blob_chunks` table). GC keeps a recipe's
-chunks stored and visible while the vault references the composed blob (live file, kept
-revision or snapshot) and drops the recipe once the vault no longer sees that blob; the GC
-report counts these in `pruned_recipes`. Quota counts committed file sizes only: a composed
-file counts once when committed, and chunk blobs (never committed) do not count.
+Storage: with `BAPER_VIRTUAL_COMPOSE=true` (default), composed files are stored as tiny `BVIR`
+JSON recipes pointing to their chunks—eliminating 2× disk duplication while still serving `O(log K)`
+HTTP `Range` seeks. (With `BAPER_VIRTUAL_COMPOSE=false`, the composed file is materialized whole on
+disk.) Recipes are tracked in `blob_chunks` and `virtual_blob_chunks`; GC keeps constituent chunks
+pinned while any live file, revision, or snapshot references the composed blob. Run
+`baper-backend blobs materialize-virtual --apply` before rolling back to older binaries. Quota
+counts committed file sizes only: a composed file counts once when committed, and chunk blobs
+(never committed) do not count.
 
 ## Metrics
 

@@ -7,6 +7,7 @@ pub mod merge;
 pub mod paths;
 pub mod retry;
 pub mod rules;
+pub mod state_hash;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};

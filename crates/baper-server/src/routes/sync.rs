@@ -1084,6 +1084,9 @@ pub async fn commit_changes(
                 });
             }
             CommitOp::Patch { path, base_rev, base_hash, hash, size, mtime_ms, codec, patch_b64, meta } => {
+                if e2ee {
+                    return Err(AppError::bad_request("server-side delta patch is disabled on E2EE vaults"));
+                }
                 let path = validate_write_path(&path, e2ee)?;
                 auth.check_scope(&vault_id, VaultRole::Editor, Some(&path))?;
                 let meta = validate_meta(meta, &path)?;

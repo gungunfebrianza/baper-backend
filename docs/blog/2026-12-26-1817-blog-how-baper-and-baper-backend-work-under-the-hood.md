@@ -30,6 +30,7 @@ Early on, we tested every off-the-shelf file sync tool the community usually rea
 So we built **`baper-backend`**: a single-binary Rust sync server (Axum + Tokio + SQLite WAL + Content-Addressed Storage) designed to run comfortably inside a **512 MB Linux VPS**, speaking a purpose-built protocol shared directly with the Baper client apps.
 
 ![Baper Desktop Application with Live Cloud Sync Inspector](./assets/baper-desktop-sync-ui.png)
+*Architectural UI mockup illustrating Baper's 3-pane Layout v2 workspace, synced PDF highlight callout, and live Cloud Sync Inspector.*
 
 In this first deep dive, we want to open the hood and walk you—as engineers talking to the community—through **how the Baper client application and `baper-backend` actually talk to each other, why they are connected the way they are, and what happens to every byte from the moment you hit `Cmd+S` until it lands on your other machine milliseconds later.**
 
@@ -51,6 +52,7 @@ Both the **Baper desktop/mobile core** and **`baper-backend`** compile against t
 | `merge` | Conflict-free LWW-Element-Set JSON state mergers with tombstone dominance (`pdf-highlights.json`, `bookmarks.json`, `flashcards.json`, `memory.json`, `learn.json`), 3-way Markdown line merge, and RFC 6902 JSON Patch application. |
 | `e2ee` | Client-side Zero-Knowledge cryptography: Argon2id (`64 MiB`, 3 passes, 1 lane), HKDF-SHA256 domain-separated subkeys, XChaCha20-Poly1305 streaming `BPRE2EE2` chunks, and `BPRWRAP1` KEK/DEK key wrapping. |
 | `retry` | Deterministic backoff + jitter (`RetryPolicy`), `Retry-After` parsing, permanent vs retryable `ErrorCode` classification, and WebSocket reconnect policy (`1001` vs `4001` vs `4002`). |
+| `state_hash` | Order-independent 256-bit rolling XOR vault state commitment (`file_digest`, `apply_transition`, `encode_root`, `decode_root`) so both client and server detect silent drift in O(1). |
 
 Because both apps speak the same typed contract, **a client from an older release can still safely talk to a newer server** (and vice versa): `ErrorCode` is marked `#[non_exhaustive]` with `#[serde(other)] Unknown`, and new server capabilities are explicitly negotiated via `GET /healthz`.
 
@@ -283,7 +285,7 @@ Want to check before uploading gigabytes? Calling `POST /v1/vaults/{id}/commit?d
 
 ## Self-Healing Convergence with Rolling XOR `vault_state_hash`
 
-One of our favorite engineering details in `baper-backend` is **`vault_state_hash`** (`crates/baper-server/src/state_hash.rs`).
+One of our favorite engineering details in `baper-backend` is **`vault_state_hash`** (shared in `crates/baper-sync-proto/src/state_hash.rs` and persisted by `crates/baper-server/src/state_hash.rs`).
 
 In distributed sync systems, the scariest bug is **silent drift**: a client thinks it is at `seq = 418`, the server is at `seq = 418`, yet due to an interrupted write, disk error, or client bug 3 weeks ago, one file on disk has the wrong revision or went missing.
 
@@ -291,7 +293,7 @@ Traditional sync engines only discover silent drift by periodically downloading 
 
 ```text
 For every live (non-deleted) file entry (path, rev, hash):
-    leaf = SHA-256("baper-state-leaf-v1:" || path || "\0" || rev || "\0" || hash)
+    leaf = SHA-256("baper-state-v1:" || path || "\0" || rev.to_le_bytes() || "\0" || hash)
 
 vault_state_hash = XOR of all live leaf digests in the vault
 ```

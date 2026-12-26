@@ -2584,4 +2584,37 @@ async fn security_matrix_materialize_virtual_wal_checkpoint_and_migration_upgrad
     assert!(doc.ok, "doctor failed after 009->011 upgrade: {doc:?}");
     assert_eq!(doc.foreign_key_violations, 0);
     assert!(doc.migrations.iter().any(|m| m == "011_hardening_fixes"));
+
+    // 6. E2EE vaults reject server-side `CommitOp::Patch` upfront with 400 Bad Request, and
+    //    `baper_sync_proto::state_hash` matches the server's rolling XOR root.
+    let e2ee_v = send_json(
+        &ctx.app,
+        Method::POST,
+        "/v1/vaults",
+        Some(&fresh_owner.access_token),
+        Some(json!({"name": "E2eeNoPatch", "e2ee": true, "e2ee_salt": VaultKey::generate_salt_b64()})),
+    )
+    .await;
+    assert_eq!(e2ee_v.0, StatusCode::CREATED);
+    let e2ee_vid = e2ee_v.1["id"].as_str().unwrap();
+    let (st, err) = send_json(
+        &ctx.app,
+        Method::POST,
+        &format!("/v1/vaults/{e2ee_vid}/commit"),
+        Some(&fresh_owner.access_token),
+        Some(json!({"ops": [{
+            "op": "patch", "path": "enc-path", "base_rev": 1,
+            "base_hash": h_inline, "hash": h_inline, "size": 10, "mtime_ms": 1,
+            "codec": "json_patch", "patch_b64": "W10="
+        }]})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{err}");
+    assert!(err["error"].as_str().unwrap().contains("E2EE"));
+
+    let mut client_root = baper_sync_proto::state_hash::EMPTY_ROOT;
+    baper_sync_proto::state_hash::apply_transition(&mut client_root, "inbox/tiny.md", None, Some((1, &h_inline)));
+    let server_root =
+        ctx.state.db.with_read_conn(|c| baper_server::state_hash::recompute_vault_state_hash(c, &v.id)).unwrap();
+    assert_eq!(baper_sync_proto::state_hash::encode_root(&client_root), server_root);
 }

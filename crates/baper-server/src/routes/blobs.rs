@@ -52,41 +52,12 @@ fn client_accepts_zstd(headers: &HeaderMap) -> bool {
         .is_some_and(|v| v.split(',').any(|p| p.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("zstd")))
 }
 
-/// Unified blob reader checking diskless SQLite `blob_inline` first, then local CAS disk,
-/// then S3/R2 hydration when `s3_synced == 1`.
+/// Unified blob reader checking diskless SQLite `blob_inline`, local CAS (`BZST`/`BRAW`/`BVIR`),
+/// and S3/R2 cold-tier hydration (including missing `BVIR` constituent chunks).
 pub(crate) async fn load_blob_bytes(state: &AppState, hash: &str) -> AppResult<Vec<u8>> {
-    let h = hash.to_string();
-    let meta: Option<(String, bool, Option<Vec<u8>>)> = state
-        .db
-        .run_read(move |conn| {
-            let row: Option<(String, i64)> = conn
-                .query_row("SELECT storage, s3_synced FROM blobs WHERE hash = ?1", [&h], |r| Ok((r.get(0)?, r.get(1)?)))
-                .optional()?;
-            let Some((storage, s3_synced)) = row else {
-                return Ok(None);
-            };
-            let inline = if storage == "inline" {
-                conn.query_row("SELECT data FROM blob_inline WHERE hash = ?1", [&h], |r| r.get::<_, Vec<u8>>(0))
-                    .optional()?
-            } else {
-                None
-            };
-            Ok(Some((storage, s3_synced != 0, inline)))
-        })
-        .await?;
-    if let Some((_, _, Some(data))) = meta {
-        return Ok(data);
-    }
-    match state.blobs.get_bytes(hash).await {
-        Ok(bytes) => Ok(bytes),
-        Err(e) if e.is(ErrorCode::NotFound) => {
-            if let (Some((_, true, _)), Some(ref s3)) = (meta, &state.s3) {
-                s3.hydrate_to_store(hash, &state.blobs).await?;
-                return state.blobs.get_bytes(hash).await;
-            }
-            Err(e)
-        }
-        Err(e) => Err(e),
+    match crate::blobs::resolve_blob_for_read(&state.db, &state.blobs, state.s3.as_deref(), hash).await? {
+        crate::blobs::ResolvedBlob::Inline(data) => Ok(data),
+        crate::blobs::ResolvedBlob::LocalFile => state.blobs.get_bytes(hash).await,
     }
 }
 
@@ -644,12 +615,16 @@ pub async fn download_blob(
         _ => RangeReq::Full,
     };
 
-    // Hydrate from S3 if local disk file was evicted while `s3_synced == true`.
-    if inline_data.is_none() && !state.blobs.exists(&hash) && s3_synced {
-        if let Some(ref s3) = state.s3 {
-            s3.hydrate_to_store(&hash, &state.blobs).await?;
+    // Unified 5-tier blob resolution: handles SQLite inline micro-blobs, S3 cold hydration,
+    // and S3 hydration of any evicted constituent chunks inside `BVIR` virtual recipes.
+    let inline_data = if inline_data.is_some() {
+        inline_data
+    } else {
+        match crate::blobs::resolve_blob_for_read(&state.db, &state.blobs, state.s3.as_deref(), &hash).await? {
+            crate::blobs::ResolvedBlob::Inline(data) => Some(data),
+            crate::blobs::ResolvedBlob::LocalFile => None,
         }
-    }
+    };
 
     if range == RangeReq::Full && storage == "file" && client_accepts_zstd(&headers) {
         if let Some((zst_stream, zst_len)) = state.blobs.open_raw_zstd_passthrough(&hash).await? {
