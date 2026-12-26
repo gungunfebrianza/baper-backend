@@ -988,9 +988,11 @@ mod tests {
         run_backup_hook(&cmd, &db_file, None, Duration::from_secs(10)).await.unwrap();
         assert!(out.exists());
 
-        let err = run_backup_hook("echo boom >&2; exit 3", &db_file, None, Duration::from_secs(10)).await.unwrap_err();
+        let err = run_backup_hook(": \"$1\"; echo boom >&2; exit 3", &db_file, None, Duration::from_secs(10))
+            .await
+            .unwrap_err();
         assert!(err.contains("boom"), "{err}");
-        let err = run_backup_hook("sleep 5", &db_file, None, Duration::from_millis(100)).await.unwrap_err();
+        let err = run_backup_hook(": \"$1\"; sleep 5", &db_file, None, Duration::from_millis(100)).await.unwrap_err();
         assert!(err.contains("timed out"), "{err}");
     }
 
