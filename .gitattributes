@@ -3,5 +3,9 @@
 *.rs text eol=lf
 *.sql text eol=lf
 *.toml text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.md text eol=lf
+Dockerfile text eol=lf
 crates/baper-sync-proto/fixtures/*.json text eol=lf
 crates/baper-sync-proto/fixtures/wire/*.json text eol=lf

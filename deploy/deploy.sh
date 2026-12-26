@@ -90,14 +90,14 @@ ENV_PATH="$DIR/$ENV_FILE"
 log() { printf '[deploy %s] %s\n' "$(date -u +%H:%M:%S)" "$*"; }
 die() { printf '[deploy] ERROR: %s\n' "$*" >&2; exit 1; }
 
-# Print a command; run it unless --dry-run.
+# Print a command; run it unless --dry-run (redirecting stdin so piped callers like `ssh ... bash -s` are safe).
 run() {
     printf '  $ %s\n' "$*"
-    if [ "$DRY_RUN" = 0 ]; then "$@"; fi
+    if [ "$DRY_RUN" = 0 ]; then "$@" </dev/null; fi
 }
 
 compose() {
-    docker compose --project-directory "$DIR" -f "$DIR/$COMPOSE_FILE" --env-file "$ENV_PATH" "$@"
+    docker compose --project-directory "$DIR" -f "$DIR/$COMPOSE_FILE" --env-file "$ENV_PATH" "$@" </dev/null
 }
 
 # Set KEY=VALUE in the env file, keeping every other line (it may hold secrets).
@@ -213,8 +213,15 @@ if wait_healthy; then
         fi
     fi
     # Keep the three newest rollback tags.
-    docker image ls --format '{{.Repository}}:{{.Tag}}' 'baper-backend' \
-        | grep ':rollback-' | sort -r | tail -n +4 | xargs -r docker rmi >/dev/null 2>&1 || true
+    docker image ls --format '{{.Repository}}:{{.Tag}}' 'baper-backend' </dev/null \
+        | grep ':rollback-' | sort -r | tail -n +4 | xargs -r docker rmi </dev/null >/dev/null 2>&1 || true
+    # Keep the active image plus the two newest older :sha-* images from the same repository.
+    REPO="${IMAGE%:*}"
+    if [ "$REPO" != "$IMAGE" ]; then
+        docker image ls --format '{{.CreatedAt}}|{{.Repository}}:{{.Tag}}' "$REPO" </dev/null \
+            | grep ':sha-' | grep -Fv "$IMAGE" | sort -r | tail -n +3 | cut -d'|' -f2- \
+            | xargs -r docker rmi </dev/null >/dev/null 2>&1 || true
+    fi
     exit 0
 fi
 

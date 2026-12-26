@@ -37,8 +37,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: taiki-e/install-action@cargo-audit
-      - name: Run cargo audit (advisory report)
-        continue-on-error: true
+      - name: Run cargo audit
         run: cargo audit
 
   scripts:

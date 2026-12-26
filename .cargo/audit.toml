@@ -1,0 +1,12 @@
+# Cargo security audit policy (enforced by CI via `cargo audit`).
+# Only advisories verified as unaffected in this codebase may be ignored here, with justification.
+
+[advisories]
+ignore = [
+    # curve25519-dalek 4.1.3 (via ed25519-dalek 2.2): AVX-512 backend bug only affects nightly
+    # builds with unstable AVX-512 backend enabled; we build on stable rustc 1.100 without it.
+    "RUSTSEC-2026-0620",
+    # crypto-bigint 0.5.5 (via p256 0.13): timing variability in constant-time operations;
+    # baper-server only uses p256 for WebAuthn public-key assertion verification (no secret keys).
+    "RUSTSEC-2026-0387",
+]
