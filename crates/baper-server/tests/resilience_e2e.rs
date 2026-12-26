@@ -119,11 +119,12 @@ async fn send_with_retry(
 #[tokio::test]
 async fn client_retry_policy_with_idempotency_and_manifest_etag_converges() {
     let dir = tempfile::tempdir().unwrap();
-    // Tight rate limit (burst 3, fast refill 20/s) so our client loop hits a real 429 and recovers.
+    // Tight rate limit (burst 3, refill 5/s = 200 ms/token) so 3 quick writes reliably exhaust
+    // the burst and the immediate 4th request always hits a real 429 before recovering.
     let cfg = ServerConfig {
         data_dir: dir.path().to_path_buf(),
         rate_limit_burst: 3.0,
-        rate_limit_per_sec: 20.0,
+        rate_limit_per_sec: 5.0,
         ..Default::default()
     };
     let state = AppState::open(cfg).unwrap();
@@ -213,7 +214,7 @@ async fn client_retry_policy_with_idempotency_and_manifest_etag_converges() {
     assert_eq!(manifest.files.len(), 1);
     let etag = hdrs.get(ETAG).unwrap().to_str().unwrap().to_string();
 
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
     let req_304 = Request::builder()
         .method(Method::GET)
         .uri(format!("/v1/vaults/{}/manifest", vault.id))
