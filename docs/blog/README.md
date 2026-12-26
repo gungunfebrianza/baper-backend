@@ -1,0 +1,21 @@
+# Baper Engineering Blog
+
+Deep-dive technical articles written by the Baper developers explaining how the **Baper desktop/mobile apps** and **`baper-backend`** work together under the hood—from the shared `baper-sync-proto` Rust contract and 5-tier CAS storage to zero-knowledge E2EE, conflict-free merging, realtime WebSockets, and running in ~14 MB RAM on a 512 MB Linux VPS.
+
+## Articles
+
+1. **[Inside Baper & `baper-backend`: How We Built a Local-First Knowledge App and Its Single-Binary Rust Sync Engine](./2026-12-26-1817-blog-how-baper-and-baper-backend-work-under-the-hood.md)** *(2026-12-26)*
+   - Why local-first workspaces break generic file sync, how both apps share `baper-sync-proto`, Baper Layout v2 rules, capability negotiation via `/healthz`, the 4-phase sync loop, optimistic concurrency + `Idempotency-Key`, and rolling XOR `vault_state_hash` self-healing.
+
+2. **[Under the Hood of Baper Sync: 5-Tier CAS Storage (`BZST`/`BRAW`/`BVIR`), Zero-Knowledge E2EE, and Conflict-Free Merging](./2026-12-26-1818-blog-cas-storage-zero-knowledge-e2ee-and-conflict-free-merging.md)** *(2026-12-26)*
+   - Adaptive `BZST` vs `BRAW` streaming, `BVIR` virtual chunk recipes with `O(log K)` range seeks, SQLite `blob_inline`, S3 cold tiering, vault-scoped deduplication, Argon2id + HKDF + XChaCha20-Poly1305 (`BPRE2EE2` / `BPRWRAP1`), LWW tombstone-dominant JSON state merging, 3-way Markdown merge, and streaming ZIP64/PAX exports.
+
+3. **[Realtime WebSockets, Defense-in-Depth Security, and Running `baper-backend` in 14 MB RAM on a 512 MB VPS](./2026-12-26-1819-blog-realtime-websockets-security-and-running-on-a-512mb-vps.md)** *(2026-12-26)*
+   - `/v1/ws` signaling (`hello`, `vault_changed`, `presence`, `repair_blob`, `1001`/`4001`/`4002`), compile-time Axum auth extractors (`AuthContext`, `ScopedAuth`, `AdminAuth`), centralized credential revocation, `enc2:<kid>` secret key rotation, SQLite WAL pool + `mimalloc`, and 7-second zero-compilation GHCR deploys with `monitor.sh` & `restore-drill.sh`.
+
+## Visual Assets
+
+- [Baper + `baper-backend` Architecture Hero](./assets/baper-architecture-hero.png)
+- [Baper Desktop App with Live Cloud Sync Inspector](./assets/baper-desktop-sync-ui.png)
+- [5-Tier CAS Storage, Zero-Knowledge E2EE & Conflict-Free Merging](./assets/baper-cas-e2ee-merge.png)
+- [Production VPS Terminal: GHCR Deploy, `doctor`, `monitor.sh` & `restore-drill.sh`](./assets/baper-vps-terminal-ops.png)
