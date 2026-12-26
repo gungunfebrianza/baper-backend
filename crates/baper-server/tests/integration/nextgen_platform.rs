@@ -2554,15 +2554,15 @@ async fn security_matrix_materialize_virtual_wal_checkpoint_and_migration_upgrad
         )
         .unwrap();
         for (ver, sql) in [
-            ("001_initial", include_str!("../migrations/001_initial.sql")),
-            ("002_platform", include_str!("../migrations/002_platform.sql")),
-            ("003_vault_blobs_uploads", include_str!("../migrations/003_vault_blobs_uploads.sql")),
-            ("004_account_security", include_str!("../migrations/004_account_security.sql")),
-            ("005_live_bytes", include_str!("../migrations/005_live_bytes.sql")),
-            ("006_blob_chunks", include_str!("../migrations/006_blob_chunks.sql")),
-            ("007_idempotency_keys", include_str!("../migrations/007_idempotency_keys.sql")),
-            ("008_indexes", include_str!("../migrations/008_indexes.sql")),
-            ("009_vault_blobs_committed", include_str!("../migrations/009_vault_blobs_committed.sql")),
+            ("001_initial", include_str!("../../migrations/001_initial.sql")),
+            ("002_platform", include_str!("../../migrations/002_platform.sql")),
+            ("003_vault_blobs_uploads", include_str!("../../migrations/003_vault_blobs_uploads.sql")),
+            ("004_account_security", include_str!("../../migrations/004_account_security.sql")),
+            ("005_live_bytes", include_str!("../../migrations/005_live_bytes.sql")),
+            ("006_blob_chunks", include_str!("../../migrations/006_blob_chunks.sql")),
+            ("007_idempotency_keys", include_str!("../../migrations/007_idempotency_keys.sql")),
+            ("008_indexes", include_str!("../../migrations/008_indexes.sql")),
+            ("009_vault_blobs_committed", include_str!("../../migrations/009_vault_blobs_committed.sql")),
         ] {
             raw.execute_batch(sql).unwrap();
             raw.execute("INSERT INTO schema_migrations (version, applied_at) VALUES (?1, 1)", [ver]).unwrap();

@@ -615,16 +615,13 @@ pub async fn download_blob(
         _ => RangeReq::Full,
     };
 
-    // Unified 5-tier blob resolution: handles SQLite inline micro-blobs, S3 cold hydration,
-    // and S3 hydration of any evicted constituent chunks inside `BVIR` virtual recipes.
-    let inline_data = if inline_data.is_some() {
-        inline_data
-    } else {
-        match crate::blobs::resolve_blob_for_read(&state.db, &state.blobs, state.s3.as_deref(), &hash).await? {
-            crate::blobs::ResolvedBlob::Inline(data) => Some(data),
-            crate::blobs::ResolvedBlob::LocalFile => None,
+    // Hydrate from S3 (including missing constituent chunks of `BVIR` virtual recipes) only when
+    // S3 is configured, keeping local-disk downloads at strictly 1 SQLite query.
+    if inline_data.is_none() {
+        if let Some(ref s3) = state.s3 {
+            crate::blobs::hydrate_local_or_virtual_chunks(&state.blobs, s3, &hash, s3_synced).await?;
         }
-    };
+    }
 
     if range == RangeReq::Full && storage == "file" && client_accepts_zstd(&headers) {
         if let Some((zst_stream, zst_len)) = state.blobs.open_raw_zstd_passthrough(&hash).await? {

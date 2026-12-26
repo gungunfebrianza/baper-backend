@@ -1008,6 +1008,30 @@ pub enum ResolvedBlob {
     LocalFile,
 }
 
+/// Ensure `hash` (and, if it is a `BVIR` virtual recipe, every constituent chunk) is present
+/// on local CAS disk, hydrating missing objects from `s3` on demand.
+pub async fn hydrate_local_or_virtual_chunks(
+    blobs: &BlobStore,
+    s3: &crate::s3::S3Config,
+    hash: &str,
+    s3_synced: bool,
+) -> AppResult<()> {
+    if !blobs.exists(hash) && s3_synced {
+        s3.hydrate_to_store(hash, blobs).await?;
+    }
+    if blobs.exists(hash) {
+        let path = blobs.blob_path(hash)?;
+        if let Ok(Some(chunks)) = read_virtual_chunks(&path) {
+            for chunk in chunks {
+                if !blobs.exists(&chunk.hash) {
+                    let _ = s3.hydrate_to_store(&chunk.hash, blobs).await;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Unified async blob resolver: checks `blob_inline`, hydrates missing local blobs from S3
 /// when `s3_synced`, and hydrates any missing constituent chunks of a `BVIR` recipe from S3.
 pub async fn resolve_blob_for_read(
@@ -1031,22 +1055,8 @@ pub async fn resolve_blob_for_read(
     if let Some(data) = inline {
         return Ok(ResolvedBlob::Inline(data));
     }
-    if !blobs.exists(hash) && s3_synced {
-        if let Some(s3_cfg) = s3 {
-            let _ = s3_cfg.hydrate_to_store(hash, blobs).await;
-        }
-    }
-    if blobs.exists(hash) {
-        if let Some(s3_cfg) = s3 {
-            let path = blobs.blob_path(hash)?;
-            if let Ok(Some(chunks)) = read_virtual_chunks(&path) {
-                for chunk in chunks {
-                    if !blobs.exists(&chunk.hash) {
-                        let _ = s3_cfg.hydrate_to_store(&chunk.hash, blobs).await;
-                    }
-                }
-            }
-        }
+    if let Some(s3_cfg) = s3 {
+        let _ = hydrate_local_or_virtual_chunks(blobs, s3_cfg, hash, s3_synced).await;
     }
     Ok(ResolvedBlob::LocalFile)
 }

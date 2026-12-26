@@ -42,6 +42,10 @@ uuid = { version = "1", features = ["v4", "serde"] }
 zeroize = { version = "1", features = ["derive"] }
 zstd = "0.13"
 
+[profile.dev]
+# Line-tables-only keeps full file+line backtraces while shrinking PDB/DWARF size and link times.
+debug = "line-tables-only"
+
 [profile.dev.package.argon2]
 opt-level = 3
 
