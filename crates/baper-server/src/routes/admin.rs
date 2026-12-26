@@ -11,9 +11,11 @@ use crate::metrics::{ip_in_cidr, parse_cidr};
 use crate::ops::{run_doctor, run_status, DoctorReport, StatusReport};
 use crate::rate_limit::ClientIp;
 use crate::scrub::{broadcast_repair_requests, scrub_batch, ScrubReport};
+use crate::security;
 use crate::state::AppState;
-use axum::extract::{Path, State};
+use axum::extract::{FromRequestParts, Path, State};
 use axum::http::header::AUTHORIZATION;
+use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use baper_sync_proto::WS_CLOSE_SESSION_REVOKED;
@@ -61,6 +63,26 @@ fn require_admin(state: &AppState, headers: &HeaderMap, ip: &str) -> AppResult<(
     Ok(())
 }
 
+/// Compile-time Axum extractor for `/v1/admin/*` endpoints. Enforces `admin_token`
+/// presence (404 when disabled), `admin_allow` CIDR allowlist, per-IP brute-force lockout,
+/// and constant-time bearer verification before any admin handler executes.
+#[derive(Debug, Clone)]
+pub struct AdminAuth {
+    pub ip: String,
+}
+
+impl FromRequestParts<AppState> for AdminAuth {
+    type Rejection = AppError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Self::Rejection> {
+        let ClientIp(ip) = ClientIp::from_request_parts(parts, state)
+            .await
+            .map_err(|_| AppError::internal("failed to extract client IP"))?;
+        require_admin(state, &parts.headers, &ip)?;
+        Ok(Self { ip })
+    }
+}
+
 fn record_admin_audit(conn: &rusqlite::Connection, action: &str, target: Option<&str>, ip: &str, detail: Option<&str>) {
     let _ = conn.execute(
         "INSERT INTO admin_audit_log (action, target, ip, detail, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -81,10 +103,8 @@ pub struct AdminAuditEntry {
 /// `GET /v1/admin/audit` — list the latest 100 admin mutation audit log entries.
 pub async fn admin_audit_log(
     State(state): State<AppState>,
-    ClientIp(ip): ClientIp,
-    headers: HeaderMap,
+    _admin: AdminAuth,
 ) -> AppResult<Json<Vec<AdminAuditEntry>>> {
-    require_admin(&state, &headers, &ip)?;
     let rows = state
         .db
         .run_read(|conn| {
@@ -110,12 +130,7 @@ pub async fn admin_audit_log(
 }
 
 /// `GET /v1/admin/status`
-pub async fn admin_status(
-    State(state): State<AppState>,
-    ClientIp(ip): ClientIp,
-    headers: HeaderMap,
-) -> AppResult<Json<StatusReport>> {
-    require_admin(&state, &headers, &ip)?;
+pub async fn admin_status(State(state): State<AppState>, _admin: AdminAuth) -> AppResult<Json<StatusReport>> {
     let db = state.db.clone();
     let blobs = state.blobs.clone();
     let bak = state.config.resolved_backup_dir();
@@ -124,12 +139,7 @@ pub async fn admin_status(
 }
 
 /// `GET /v1/admin/doctor`
-pub async fn admin_doctor(
-    State(state): State<AppState>,
-    ClientIp(ip): ClientIp,
-    headers: HeaderMap,
-) -> AppResult<Json<DoctorReport>> {
-    require_admin(&state, &headers, &ip)?;
+pub async fn admin_doctor(State(state): State<AppState>, _admin: AdminAuth) -> AppResult<Json<DoctorReport>> {
     let db = state.db.clone();
     let blobs = state.blobs.clone();
     let bak = state.config.resolved_backup_dir();
@@ -150,12 +160,7 @@ pub struct AdminUserItem {
 }
 
 /// `GET /v1/admin/users`
-pub async fn admin_list_users(
-    State(state): State<AppState>,
-    ClientIp(ip): ClientIp,
-    headers: HeaderMap,
-) -> AppResult<Json<Vec<AdminUserItem>>> {
-    require_admin(&state, &headers, &ip)?;
+pub async fn admin_list_users(State(state): State<AppState>, _admin: AdminAuth) -> AppResult<Json<Vec<AdminUserItem>>> {
     let users = state
         .db
         .run_read(|conn| {
@@ -199,12 +204,11 @@ pub struct AdminUpdateUserRequest {
 /// `PATCH /v1/admin/users/{id}` — dynamically update user quota or suspend/unsuspend an account.
 pub async fn admin_update_user(
     State(state): State<AppState>,
-    ClientIp(ip): ClientIp,
-    headers: HeaderMap,
+    admin: AdminAuth,
     Path(user_id): Path<String>,
     Json(req): Json<AdminUpdateUserRequest>,
 ) -> AppResult<StatusCode> {
-    require_admin(&state, &headers, &ip)?;
+    let ip = admin.ip;
     let now = now_ms();
     let uid_ws = user_id.clone();
     let did_suspend = req.suspended == Some(true);
@@ -235,10 +239,7 @@ pub async fn admin_update_user(
                     params![val, now, &user_id],
                 )?;
                 if susp {
-                    tx.execute(
-                        "UPDATE devices SET revoked_at = ?1 WHERE user_id = ?2 AND revoked_at IS NULL",
-                        params![now, &user_id],
-                    )?;
+                    security::revoke_all_user_credentials(&tx, &user_id, now)?;
                 }
             }
             record_admin_audit(&tx, "update_user", Some(&user_id), &ip, Some(&detail));
@@ -261,12 +262,11 @@ pub struct AdminUpdateVaultQuotaRequest {
 /// `PATCH /v1/admin/vaults/{id}/quota` — dynamically update a vault's storage quota.
 pub async fn admin_update_vault_quota(
     State(state): State<AppState>,
-    ClientIp(ip): ClientIp,
-    headers: HeaderMap,
+    admin: AdminAuth,
     Path(vault_id): Path<String>,
     Json(req): Json<AdminUpdateVaultQuotaRequest>,
 ) -> AppResult<StatusCode> {
-    require_admin(&state, &headers, &ip)?;
+    let ip = admin.ip;
     if req.quota_bytes.is_some_and(|b| b < 0) {
         return Err(AppError::bad_request("quota_bytes must be non-negative"));
     }
@@ -310,11 +310,10 @@ pub struct AdminCreateInviteResponse {
 /// `POST /v1/admin/invites` — issue a one-time registration invite token.
 pub async fn admin_create_invite(
     State(state): State<AppState>,
-    ClientIp(ip): ClientIp,
-    headers: HeaderMap,
+    admin: AdminAuth,
     Json(req): Json<AdminCreateInviteRequest>,
 ) -> AppResult<(StatusCode, Json<AdminCreateInviteResponse>)> {
-    require_admin(&state, &headers, &ip)?;
+    let ip = admin.ip;
     let db = state.db.clone();
     let email_target = req.email.clone();
     let (token, expires_at) = tokio::task::spawn_blocking(move || {
@@ -341,11 +340,10 @@ pub struct AdminGcRequest {
 /// `POST /v1/admin/gc` — run garbage collection on demand.
 pub async fn admin_run_gc(
     State(state): State<AppState>,
-    ClientIp(ip): ClientIp,
-    headers: HeaderMap,
+    admin: AdminAuth,
     body: Option<Json<AdminGcRequest>>,
 ) -> AppResult<Json<GcReport>> {
-    require_admin(&state, &headers, &ip)?;
+    let ip = admin.ip;
     let req = body.map(|b| b.0).unwrap_or_default();
     let days = req.retention_days.unwrap_or(state.config.retention_days);
     let db = state.db.clone();
@@ -375,11 +373,10 @@ pub struct AdminScrubRequest {
 /// requests for any quarantined or missing blobs.
 pub async fn admin_run_scrub(
     State(state): State<AppState>,
-    ClientIp(ip): ClientIp,
-    headers: HeaderMap,
+    admin: AdminAuth,
     body: Option<Json<AdminScrubRequest>>,
 ) -> AppResult<Json<ScrubReport>> {
-    require_admin(&state, &headers, &ip)?;
+    let ip = admin.ip;
     let req = body.map(|b| b.0).unwrap_or_default();
     let limit = req.limit.unwrap_or(500).clamp(1, 10_000);
     let db = state.db.clone();
@@ -420,10 +417,9 @@ pub struct PruneExpiredReport {
 /// invites, expired pairing sessions, expired WebAuthn challenges, and revoked API tokens.
 pub async fn admin_prune_expired(
     State(state): State<AppState>,
-    ClientIp(ip): ClientIp,
-    headers: HeaderMap,
+    admin: AdminAuth,
 ) -> AppResult<Json<PruneExpiredReport>> {
-    require_admin(&state, &headers, &ip)?;
+    let ip = admin.ip;
     let now_s = now_secs();
     let cutoff_ms = now_ms() - 30 * 24 * 3600 * 1000;
     let rep = state

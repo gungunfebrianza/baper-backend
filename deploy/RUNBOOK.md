@@ -42,10 +42,13 @@ Every deployment:
 
 ```bash
 /opt/baper/src/deploy/deploy.sh --image ghcr.io/<owner>/baper-backend:sha-<commit> --dry-run
-/opt/baper/src/deploy/deploy.sh --image ghcr.io/<owner>/baper-backend:sha-<commit>
+/opt/baper/src/deploy/deploy.sh --image ghcr.io/<owner>/baper-backend:sha-<commit> --sync-scripts
 # without a registry (slow): upload the source to /opt/baper/src, then
 /opt/baper/src/deploy/deploy.sh --build
 ```
+
+Passing `--sync-scripts` copies the image's bundled `/usr/local/share/baper/deploy/*` files into
+`/opt/baper/src/deploy/` after a healthy swap so VPS ops scripts stay current with GHCR releases.
 
 `deploy.sh` (1) tags the running image `baper-backend:rollback-<stamp>`, (2) runs
 `baper-backend backup` in the running container and stops if it fails, (3) pulls or builds,
@@ -76,10 +79,21 @@ What survives a rollback:
 
 * **Database**: migrations only add tables and indexes; an older binary opens a newer
   database and ignores what it does not know. No action needed.
-* **Blobs**: since sync protocol 2 the server stores files that do not compress as `BRAW`
-  (4-byte header + raw bytes) instead of zstd. **Binaries before protocol 2 cannot read them**
-  (downloads of those files fail). Before rolling back to such a binary, while the current
-  one still runs:
+* **Blobs**:
+  * **Virtual (`BVIR`) & inline micro-blobs**: binaries predating `BAPER_VIRTUAL_COMPOSE` or
+    `BAPER_INLINE_BLOB_MAX_BYTES` cannot read `BVIR` recipe files or `blob_inline` rows. Before
+    rolling back to such a binary, materialize them into standard zstd files on disk:
+
+    ```bash
+    cd /opt/baper
+    docker compose exec baper-backend baper-backend blobs materialize-virtual --dry-run
+    docker compose exec baper-backend baper-backend blobs materialize-virtual --apply
+    ```
+
+  * **Raw (`BRAW`) blobs**: since sync protocol 2 the server stores files that do not compress as `BRAW`
+    (4-byte header + raw bytes) instead of zstd. **Binaries before protocol 2 cannot read them**
+    (downloads of those files fail). Before rolling back to such a binary, while the current
+    one still runs:
 
   ```bash
   cd /opt/baper

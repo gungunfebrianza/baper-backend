@@ -19,7 +19,6 @@ use axum::response::Response;
 use baper_sync_proto::VaultRole;
 use chrono::{Datelike, Timelike};
 use futures_util::StreamExt;
-use rusqlite::OptionalExtension;
 use serde::Deserialize;
 use std::io::Write;
 
@@ -169,27 +168,12 @@ async fn stream_zip(
         if name.len() > u16::MAX as usize {
             continue;
         }
-        // Check inline micro-blob and S3 sync status first; hydrate from S3 if evicted locally.
-        let h_c = hash.clone();
-        let (inline, s3_synced): (Option<Vec<u8>>, bool) = state
-            .db
-            .run_read(move |c| {
-                let s3: bool = c
-                    .query_row("SELECT s3_synced != 0 FROM blobs WHERE hash = ?1", [&h_c], |r| r.get(0))
-                    .optional()?
-                    .unwrap_or(false);
-                let inline =
-                    c.query_row("SELECT data FROM blob_inline WHERE hash = ?1", [&h_c], |r| r.get(0)).optional()?;
-                Ok((inline, s3))
-            })
-            .await
-            .unwrap_or((None, false));
-
-        if inline.is_none() && !state.blobs.exists(&hash) && s3_synced {
-            if let Some(ref s3) = state.s3 {
-                let _ = s3.hydrate_to_store(&hash, &state.blobs).await;
-            }
-        }
+        // Unified lookup across inline SQLite, local CAS (BZST/BRAW/BVIR), and S3 cold tier.
+        let resolved = crate::blobs::resolve_blob_for_read(&state.db, &state.blobs, state.s3.as_deref(), &hash).await?;
+        let inline = match resolved {
+            crate::blobs::ResolvedBlob::Inline(data) => Some(data),
+            crate::blobs::ResolvedBlob::LocalFile => None,
+        };
 
         let (dos_time, dos_date) = ms_to_dos_time_date(mtime_ms);
         let use_zip64_entry = (declared_size.max(0) as u64) >= u64::from(u32::MAX);
@@ -434,26 +418,12 @@ fn stream_tar_zst_blocking(
     let mut buf = vec![0u8; 64 * 1024];
 
     for (path, hash, declared_size, mtime_ms) in entries {
-        let (inline, s3_synced): (Option<Vec<u8>>, bool) = state
-            .db
-            .with_read_conn(|c| {
-                let s3: bool = c
-                    .query_row("SELECT s3_synced != 0 FROM blobs WHERE hash = ?1", [&hash], |r| r.get(0))
-                    .optional()?
-                    .unwrap_or(false);
-                let inline =
-                    c.query_row("SELECT data FROM blob_inline WHERE hash = ?1", [&hash], |r| r.get(0)).optional()?;
-                Ok((inline, s3))
-            })
-            .unwrap_or((None, false));
-
-        if inline.is_none() && !state.blobs.exists(&hash) && s3_synced {
-            if let Some(ref s3) = state.s3 {
-                if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                    let _ = handle.block_on(s3.hydrate_to_store(&hash, &state.blobs));
-                }
-            }
-        }
+        let resolved =
+            crate::blobs::resolve_blob_for_read_blocking(&state.db, &state.blobs, state.s3.as_deref(), &hash)?;
+        let inline = match resolved {
+            crate::blobs::ResolvedBlob::Inline(data) => Some(data),
+            crate::blobs::ResolvedBlob::LocalFile => None,
+        };
 
         let size = if let Some(ref raw) = inline {
             raw.len() as u64

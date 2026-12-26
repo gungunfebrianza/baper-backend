@@ -827,6 +827,38 @@ impl BlobStore {
         }
     }
 
+    /// Atomically write verified plaintext `data` to the CAS store as a plain zstd file
+    /// (used when materializing `blob_inline` rows to disk before a rollback).
+    pub fn write_zstd_bytes(&self, expected_hash: &str, data: &[u8]) -> AppResult<u64> {
+        let actual = baper_sync_proto::sha256_hex(data);
+        if actual != expected_hash {
+            return Err(AppError::internal(format!(
+                "inline blob hash mismatch: expected {expected_hash}, got {actual}"
+            )));
+        }
+        let target = self.blob_path(expected_hash)?;
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let tmp = self.root.join(".tmp").join(format!("{}.materialize", uuid::Uuid::new_v4()));
+        let guard = TempFileGuard(tmp.clone());
+        let file = std::fs::File::create(&tmp)?;
+        let mut enc = zstd::stream::write::Encoder::new(file, self.zstd_level)
+            .map_err(|e| AppError::internal_source("zstd init", e))?;
+        enc.write_all(data)?;
+        let mut file = enc.finish()?;
+        file.flush()?;
+        file.sync_all()?;
+        let stored_size = file.metadata()?.len();
+        drop(file);
+        std::fs::rename(&tmp, &target)?;
+        std::mem::forget(guard);
+        if let Some(parent) = target.parent() {
+            let _ = sync_dir(parent);
+        }
+        Ok(stored_size)
+    }
+
     /// Rewrite blob `hash` from the `BRAW` raw or `BVIR` virtual format to a plain zstd stream
     /// (the only format servers before protocol 2 read), for a rollback to such a binary.
     pub fn rewrite_raw_as_zstd(&self, hash: &str) -> AppResult<Option<u64>> {
@@ -950,6 +982,117 @@ impl BlobStore {
         }
         Ok(dest)
     }
+}
+
+/// If `path` is a `BVIR` virtual-composed blob recipe, parse and return its constituent chunks.
+/// Returns `Ok(None)` for standard zstd or `BRAW` files.
+pub fn read_virtual_chunks(path: &Path) -> std::io::Result<Option<Vec<baper_sync_proto::ChunkRef>>> {
+    let mut f = std::fs::File::open(path)?;
+    let mut magic = [0u8; 4];
+    if f.read(&mut magic)? != 4 || &magic != VIRTUAL_MAGIC {
+        return Ok(None);
+    }
+    let mut raw = Vec::new();
+    f.read_to_end(&mut raw)?;
+    let chunks: Vec<baper_sync_proto::ChunkRef> =
+        serde_json::from_slice(&raw).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    Ok(Some(chunks))
+}
+
+/// Unified lookup result across all 5 blob representations (`BZST`, `BRAW`, `BVIR`,
+/// SQLite `blob_inline`, and S3 cold tier).
+pub enum ResolvedBlob {
+    /// Micro-blob stored inline in SQLite `blob_inline`.
+    Inline(Vec<u8>),
+    /// Ready to read from local CAS file (`BZST`, `BRAW`, or `BVIR` with all chunks hydrated).
+    LocalFile,
+}
+
+/// Unified async blob resolver: checks `blob_inline`, hydrates missing local blobs from S3
+/// when `s3_synced`, and hydrates any missing constituent chunks of a `BVIR` recipe from S3.
+pub async fn resolve_blob_for_read(
+    db: &crate::db::Db,
+    blobs: &BlobStore,
+    s3: Option<&crate::s3::S3Config>,
+    hash: &str,
+) -> AppResult<ResolvedBlob> {
+    let h = hash.to_string();
+    let (inline, s3_synced): (Option<Vec<u8>>, bool) = db
+        .run_read(move |c| {
+            use rusqlite::OptionalExtension;
+            let s3_flag: bool = c
+                .query_row("SELECT s3_synced != 0 FROM blobs WHERE hash = ?1", [&h], |r| r.get(0))
+                .optional()?
+                .unwrap_or(false);
+            let inline = c.query_row("SELECT data FROM blob_inline WHERE hash = ?1", [&h], |r| r.get(0)).optional()?;
+            Ok((inline, s3_flag))
+        })
+        .await?;
+    if let Some(data) = inline {
+        return Ok(ResolvedBlob::Inline(data));
+    }
+    if !blobs.exists(hash) && s3_synced {
+        if let Some(s3_cfg) = s3 {
+            let _ = s3_cfg.hydrate_to_store(hash, blobs).await;
+        }
+    }
+    if blobs.exists(hash) {
+        if let Some(s3_cfg) = s3 {
+            let path = blobs.blob_path(hash)?;
+            if let Ok(Some(chunks)) = read_virtual_chunks(&path) {
+                for chunk in chunks {
+                    if !blobs.exists(&chunk.hash) {
+                        let _ = s3_cfg.hydrate_to_store(&chunk.hash, blobs).await;
+                    }
+                }
+            }
+        }
+    }
+    Ok(ResolvedBlob::LocalFile)
+}
+
+/// Blocking-thread variant of [`resolve_blob_for_read`] for synchronous streaming writers
+/// (such as `.tar.zst` export or CLI maintenance).
+pub fn resolve_blob_for_read_blocking(
+    db: &crate::db::Db,
+    blobs: &BlobStore,
+    s3: Option<&crate::s3::S3Config>,
+    hash: &str,
+) -> AppResult<ResolvedBlob> {
+    let (inline, s3_synced): (Option<Vec<u8>>, bool) = db.with_read_conn(|c| {
+        use rusqlite::OptionalExtension;
+        let s3_flag: bool = c
+            .query_row("SELECT s3_synced != 0 FROM blobs WHERE hash = ?1", [hash], |r| r.get(0))
+            .optional()?
+            .unwrap_or(false);
+        let inline = c.query_row("SELECT data FROM blob_inline WHERE hash = ?1", [hash], |r| r.get(0)).optional()?;
+        Ok((inline, s3_flag))
+    })?;
+    if let Some(data) = inline {
+        return Ok(ResolvedBlob::Inline(data));
+    }
+    if !blobs.exists(hash) && s3_synced {
+        if let Some(s3_cfg) = s3 {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let _ = handle.block_on(s3_cfg.hydrate_to_store(hash, blobs));
+            }
+        }
+    }
+    if blobs.exists(hash) {
+        if let Some(s3_cfg) = s3 {
+            let path = blobs.blob_path(hash)?;
+            if let Ok(Some(chunks)) = read_virtual_chunks(&path) {
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    for chunk in chunks {
+                        if !blobs.exists(&chunk.hash) {
+                            let _ = handle.block_on(s3_cfg.hydrate_to_store(&chunk.hash, blobs));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(ResolvedBlob::LocalFile)
 }
 
 /// Helper trait bound assertion so `open_decompressed_stream` stays usable with `AsyncRead`.

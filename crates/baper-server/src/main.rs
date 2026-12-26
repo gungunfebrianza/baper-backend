@@ -194,6 +194,20 @@ enum BlobsAction {
         #[arg(long)]
         apply: bool,
     },
+    /// Materialize `BVIR` virtual-composed recipes and `blob_inline` SQLite rows into standard
+    /// zstd files on disk (needed before rolling back to binaries predating virtual/inline blobs)
+    #[command(group(clap::ArgGroup::new("mode").required(true).args(["dry_run", "apply"])))]
+    MaterializeVirtual {
+        /// Only count virtual, inline, and S3-only blobs
+        #[arg(long)]
+        dry_run: bool,
+        /// Materialize virtual and inline blobs to disk as zstd
+        #[arg(long)]
+        apply: bool,
+        /// Print the report as JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Re-hash stored blobs against their SHA-256 and recorded size; corrupt ones are moved
     /// to `<blobs>/.quarantine/` (clients then re-upload them) unless --dry-run
     Scrub {
@@ -456,6 +470,17 @@ async fn run(command: Command, cfg: ServerConfig) -> anyhow::Result<()> {
                                 } else {
                                     tracing::info!(?rep, "scheduled gc finished");
                                 }
+                                let db_ckpt = db.clone();
+                                if let Ok(Ok((busy, log_f, ckpt_f))) =
+                                    tokio::task::spawn_blocking(move || db_ckpt.checkpoint_truncate()).await
+                                {
+                                    tracing::info!(
+                                        busy,
+                                        log_frames = log_f,
+                                        checkpointed_frames = ckpt_f,
+                                        "wal checkpoint after gc"
+                                    );
+                                }
                             }
                             Ok(Err(e)) => {
                                 metrics::record_gc_result(false, 0);
@@ -505,6 +530,17 @@ async fn run(command: Command, cfg: ServerConfig) -> anyhow::Result<()> {
                                     "scheduled backup finished"
                                 );
                                 after_backup(&backup_dir, backup_command.as_deref(), backup_keep).await;
+                                let db_ckpt = db.clone();
+                                if let Ok(Ok((busy, log_f, ckpt_f))) =
+                                    tokio::task::spawn_blocking(move || db_ckpt.checkpoint_truncate()).await
+                                {
+                                    tracing::info!(
+                                        busy,
+                                        log_frames = log_f,
+                                        checkpointed_frames = ckpt_f,
+                                        "wal checkpoint after backup"
+                                    );
+                                }
                             }
                             Err(e) => {
                                 metrics::record_backup_result(false);
@@ -577,14 +613,23 @@ async fn run(command: Command, cfg: ServerConfig) -> anyhow::Result<()> {
                     let email_norm = email.trim().to_lowercase();
                     let now = now_ms();
                     let revoked = state.db.with_conn(|conn| {
-                        Ok(conn.execute(
-                            "UPDATE devices SET revoked_at = ?1
-                             WHERE revoked_at IS NULL
-                               AND user_id = (SELECT id FROM users WHERE email = ?2)",
-                            params![now, email_norm],
-                        )?)
+                        let tx = conn.transaction()?;
+                        let uid: Option<String> = rusqlite::OptionalExtension::optional(tx.query_row(
+                            "SELECT id FROM users WHERE email = ?1",
+                            [&email_norm],
+                            |r| r.get(0),
+                        ))?;
+                        let Some(uid) = uid else {
+                            return Ok(security::RevokedCredentials::default());
+                        };
+                        let r = security::revoke_all_user_credentials(&tx, &uid, now)?;
+                        tx.commit()?;
+                        Ok(r)
                     })?;
-                    println!("Revoked {revoked} active device(s) for {email_norm}");
+                    println!(
+                        "Revoked {} active device(s), {} API token(s), and {} pairing(s) for {email_norm}",
+                        revoked.devices, revoked.api_tokens, revoked.pairings
+                    );
                 }
                 UserAction::List => {
                     let rows: Vec<(String, String, Option<i64>, i64)> = state.db.with_conn(|conn| {
@@ -648,21 +693,28 @@ async fn run(command: Command, cfg: ServerConfig) -> anyhow::Result<()> {
                     let now = now_ms();
                     let revoked = state.db.with_conn(|conn| {
                         let tx = conn.transaction()?;
-                        let n = tx.execute(
-                            "UPDATE users SET suspended_at = ?1, updated_at = ?1 WHERE email = ?2",
-                            params![now, &email_norm],
+                        let uid: Option<String> = rusqlite::OptionalExtension::optional(tx.query_row(
+                            "SELECT id FROM users WHERE email = ?1",
+                            [&email_norm],
+                            |r| r.get(0),
+                        ))?;
+                        let Some(uid) = uid else {
+                            return Err(baper_server::error::AppError::not_found(format!(
+                                "user {email_norm} not found"
+                            )));
+                        };
+                        tx.execute(
+                            "UPDATE users SET suspended_at = ?1, updated_at = ?1 WHERE id = ?2",
+                            params![now, &uid],
                         )?;
-                        if n == 0 {
-                            return Err(baper_server::error::AppError::not_found(format!("user {email_norm} not found")));
-                        }
-                        let r = tx.execute(
-                            "UPDATE devices SET revoked_at = ?1 WHERE revoked_at IS NULL AND user_id = (SELECT id FROM users WHERE email = ?2)",
-                            params![now, &email_norm],
-                        )?;
+                        let r = security::revoke_all_user_credentials(&tx, &uid, now)?;
                         tx.commit()?;
                         Ok(r)
                     })?;
-                    println!("Suspended {email_norm} and revoked {revoked} active device(s)");
+                    println!(
+                        "Suspended {email_norm} and revoked {} active device(s), {} API token(s), and {} pairing(s)",
+                        revoked.devices, revoked.api_tokens, revoked.pairings
+                    );
                 }
                 UserAction::Unsuspend { email } => {
                     let email_norm = email.trim().to_lowercase();
@@ -719,6 +771,9 @@ async fn run(command: Command, cfg: ServerConfig) -> anyhow::Result<()> {
             let state = open_state(cfg)?;
             let report = run_gc_with_s3(&state.db, &state.blobs, state.s3.as_deref(), days, dry_run)
                 .context("running garbage collection")?;
+            if !dry_run {
+                let _ = state.db.checkpoint_truncate();
+            }
             println!("{}", serde_json::to_string_pretty(&report)?);
             if report.delete_failures > 0 {
                 return Err(anyhow!("{} blob file(s) could not be deleted from disk", report.delete_failures));
@@ -834,6 +889,36 @@ async fn run(command: Command, cfg: ServerConfig) -> anyhow::Result<()> {
                 return Err(CodedCliError::err(
                     CliExit::Integrity,
                     format!("{} blob(s) could not be read or rewritten", report.failed.len()),
+                ));
+            }
+        }
+        Command::Blobs { action: BlobsAction::MaterializeVirtual { dry_run: _, apply, json } } => {
+            let state = open_state(cfg)?;
+            let report = ops::materialize_virtual_blobs(&state.db, &state.blobs, state.s3.as_deref(), apply)
+                .context("materializing virtual and inline blobs")?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "{} blob(s) scanned: {} virtual (BVIR), {} inline (SQLite), {} S3-only",
+                    report.scanned, report.virtual_blobs, report.inline_blobs, report.s3_only_blobs
+                );
+                if apply {
+                    println!(
+                        "Materialized {} virtual + {} inline blob(s) as zstd ({} bytes)",
+                        report.materialized_virtual, report.materialized_inline, report.rewritten_bytes
+                    );
+                } else if report.virtual_blobs > 0 || report.inline_blobs > 0 {
+                    println!("Dry run only; re-run with --apply before rolling back to older binaries.");
+                }
+                for f in &report.failed {
+                    eprintln!("FAILED {f}");
+                }
+            }
+            if !report.failed.is_empty() {
+                return Err(CodedCliError::err(
+                    CliExit::Integrity,
+                    format!("{} blob(s) could not be materialized", report.failed.len()),
                 ));
             }
         }

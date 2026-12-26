@@ -32,6 +32,7 @@ Usage: deploy.sh (--image REF | --build) [options]
   --backup-keep N      backups to keep (default: 7)
   --skip-backup        do not back up first (not recommended)
   --no-rollback        leave a failed deployment running (for debugging)
+  --sync-scripts       copy bundled /usr/local/share/baper/deploy/* into <dir>/src/deploy/
   --dry-run            print the steps and commands, change nothing
   -h, --help
 EOF
@@ -50,6 +51,7 @@ BUILD=0
 PULL=1
 SKIP_BACKUP=0
 ROLLBACK=1
+SYNC_SCRIPTS=0
 DRY_RUN=0
 
 while [ $# -gt 0 ]; do
@@ -67,6 +69,7 @@ while [ $# -gt 0 ]; do
         --backup-keep) BACKUP_KEEP="${2:?}"; shift 2 ;;
         --skip-backup) SKIP_BACKUP=1; shift ;;
         --no-rollback) ROLLBACK=0; shift ;;
+        --sync-scripts) SYNC_SCRIPTS=1; shift ;;
         --dry-run) DRY_RUN=1; shift ;;
         -h|--help) usage; exit 0 ;;
         *) echo "unknown argument: $1" >&2; usage >&2; exit 2 ;;
@@ -199,6 +202,16 @@ if wait_healthy; then
         printf 'DEPLOYED_AT=%s\n' "$STAMP"
     } >"$STATE_FILE"
     log "deployed $IMAGE (rollback target: ${PREVIOUS:-none}; see rollback.sh)"
+    if [ "$SYNC_SCRIPTS" = 1 ]; then
+        if compose exec -T "$SERVICE" test -d /usr/local/share/baper/deploy 2>/dev/null; then
+            mkdir -p "$DIR/src/deploy"
+            compose cp "$SERVICE:/usr/local/share/baper/deploy/." "$DIR/src/deploy/"
+            chmod +x "$DIR/src/deploy/"*.sh 2>/dev/null || true
+            log "synced bundled ops scripts into $DIR/src/deploy/"
+        else
+            log "note: image has no /usr/local/share/baper/deploy; skipping --sync-scripts"
+        fi
+    fi
     # Keep the three newest rollback tags.
     docker image ls --format '{{.Repository}}:{{.Tag}}' 'baper-backend' \
         | grep ':rollback-' | sort -r | tail -n +4 | xargs -r docker rmi >/dev/null 2>&1 || true

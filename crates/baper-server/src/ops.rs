@@ -118,11 +118,8 @@ pub fn delete_user(db: &Db, email: &str, purge_vaults: bool, apply: bool) -> App
                 }
             }
         }
-        // Explicit (not only FK-cascade) so the account is fully signed out and detached.
-        tx.execute(
-            "UPDATE devices SET revoked_at = ?1 WHERE user_id = ?2 AND revoked_at IS NULL",
-            params![now, &user_id],
-        )?;
+        // Explicit (not only FK-cascade) so all active sessions, PATs, pairings, and resets are revoked.
+        let _ = crate::security::revoke_all_user_credentials(&tx, &user_id, now)?;
         tx.execute("DELETE FROM devices WHERE user_id = ?1", [&user_id])?;
         tx.execute("DELETE FROM vault_members WHERE user_id = ?1", [&user_id])?;
         tx.execute("DELETE FROM handoff_state WHERE user_id = ?1", [&user_id])?;
@@ -373,6 +370,115 @@ pub fn downgrade_raw_blobs(db: &Db, blobs: &BlobStore, apply: bool) -> AppResult
             Err(e) => report.failed.push(format!("{hash}: {e}")),
         }
     }
+    Ok(report)
+}
+
+/// Summary of `baper-backend blobs materialize-virtual` (prepares the blob store for
+/// rolling back to binaries predating `BVIR` virtual recipes, inline SQLite micro-blobs, or S3 tiering).
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct MaterializeReport {
+    pub applied: bool,
+    pub scanned: usize,
+    /// `BVIR` virtual-composed recipe blobs found on disk.
+    pub virtual_blobs: usize,
+    /// Micro-blobs stored exclusively in SQLite `blob_inline`.
+    pub inline_blobs: usize,
+    /// Blobs recorded in SQLite as S3-only (`storage = 's3'`) and absent from local disk.
+    pub s3_only_blobs: usize,
+    pub materialized_virtual: usize,
+    pub materialized_inline: usize,
+    pub rewritten_bytes: u64,
+    pub failed: Vec<String>,
+}
+
+/// Materialize `BVIR` virtual-composed recipes and diskless `blob_inline` rows into standard
+/// zstd CAS files on disk so older binaries can read every blob after a rollback.
+pub fn materialize_virtual_blobs(
+    db: &Db,
+    blobs: &BlobStore,
+    s3: Option<&crate::s3::S3Config>,
+    apply: bool,
+) -> AppResult<MaterializeReport> {
+    let mut report = MaterializeReport { applied: apply, ..Default::default() };
+
+    // 1. Scan local CAS files for `BVIR` virtual recipes.
+    for hash in blobs.list_hashes()? {
+        report.scanned += 1;
+        let path = blobs.blob_path(&hash)?;
+        let is_virtual = match crate::blobs::blob_file_is_virtual(&path) {
+            Ok(v) => v,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                report.failed.push(format!("{hash}: {e}"));
+                continue;
+            }
+        };
+        if !is_virtual {
+            continue;
+        }
+        report.virtual_blobs += 1;
+        if !apply {
+            continue;
+        }
+        // Hydrate any missing constituent chunks from S3 before materializing.
+        let _ = crate::blobs::resolve_blob_for_read_blocking(db, blobs, s3, &hash);
+        match blobs.rewrite_raw_as_zstd(&hash) {
+            Ok(Some(size)) => {
+                report.materialized_virtual += 1;
+                report.rewritten_bytes += size;
+                db.with_conn(|c| {
+                    c.execute(
+                        "UPDATE blobs SET stored_size = ?1, compressed = 1, storage = 'file' WHERE hash = ?2",
+                        params![size as i64, &hash],
+                    )?;
+                    c.execute("DELETE FROM virtual_blob_chunks WHERE hash = ?1", [&hash])?;
+                    Ok(())
+                })?;
+            }
+            Ok(None) => {}
+            Err(e) => report.failed.push(format!("{hash}: {e}")),
+        }
+    }
+
+    // 2. Scan SQLite `blob_inline` micro-blobs.
+    let inline_rows: Vec<(String, Vec<u8>)> = db.with_read_conn(|c| {
+        let mut stmt = c.prepare("SELECT hash, data FROM blob_inline")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    })?;
+    report.inline_blobs = inline_rows.len();
+    if apply {
+        for (hash, data) in inline_rows {
+            match blobs.write_zstd_bytes(&hash, &data) {
+                Ok(size) => {
+                    report.materialized_inline += 1;
+                    report.rewritten_bytes += size;
+                    db.with_conn(|c| {
+                        c.execute(
+                            "UPDATE blobs SET stored_size = ?1, compressed = 1, storage = 'file' WHERE hash = ?2",
+                            params![size as i64, &hash],
+                        )?;
+                        c.execute("DELETE FROM blob_inline WHERE hash = ?1", [&hash])?;
+                        Ok(())
+                    })?;
+                }
+                Err(e) => report.failed.push(format!("{hash}: {e}")),
+            }
+        }
+    }
+
+    // 3. Report any blobs marked `storage = 's3'` that are absent locally.
+    let s3_hashes: Vec<String> = db.with_read_conn(|c| {
+        let mut stmt = c.prepare("SELECT hash FROM blobs WHERE storage = 's3'")?;
+        let rows = stmt.query_map([], |r| r.get(0))?.collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    })?;
+    for h in s3_hashes {
+        if !blobs.exists(&h) {
+            report.s3_only_blobs += 1;
+        }
+    }
+
     Ok(report)
 }
 

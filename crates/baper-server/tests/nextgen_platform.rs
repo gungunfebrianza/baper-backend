@@ -1821,7 +1821,9 @@ async fn hardening_round3_pat_endpoints_changes_pagination_inbox_hardening_inlin
     )
     .await;
     assert_eq!(st, StatusCode::OK);
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     let ts_after_v1 = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     // Modify both inbox/a1.md and secret/doc.md so `restore-batch` at `ts_after_v1` has work in both folders.
     let (st, _) = send_json(
         &ctx.app,
@@ -2377,4 +2379,209 @@ async fn secret_key_versioning_and_rekey_rotation() {
     assert_eq!(ring2_only.decrypt(&totp_db).unwrap(), "JBSWY3DPEHPK3PXP");
     assert_eq!(ring2_only.decrypt(&pend_db).unwrap(), "KRUGS4ZANFZSAYJA");
     assert_eq!(ring2_only.decrypt(&wh_db).unwrap(), wh_plain);
+}
+
+#[tokio::test]
+async fn security_matrix_materialize_virtual_wal_checkpoint_and_migration_upgrade() {
+    // 1. AdminAuth + centralized credential revocation on suspend (revokes devices, PATs, and pairings).
+    let ctx = setup_with(|c| {
+        c.admin_token = Some("super-secret-admin-token-12345".into());
+        c.virtual_compose = true;
+        c.inline_blob_max_bytes = 256;
+    });
+    let v = create_vault(&ctx, "MatrixVault", false).await;
+
+    // Issue a PAT and an in-flight pairing before suspending.
+    let (st, pat_res) = send_json(
+        &ctx.app,
+        Method::POST,
+        "/v1/auth/tokens",
+        Some(&ctx.token),
+        Some(json!({"name": "SuspendPat", "vault_id": v.id, "role": "editor"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let pat_tok = pat_res["token"].as_str().unwrap().to_string();
+
+    let (st, pr) = send_json(
+        &ctx.app,
+        Method::POST,
+        "/v1/auth/pair/start",
+        None,
+        Some(json!({"requester_pubkey": "pk-suspend-test", "device_name": "Phone", "platform": "ios"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let p_id = pr["pairing_id"].as_str().unwrap().to_string();
+    let p_code = pr["code"].as_str().unwrap().to_string();
+    let (st, _) =
+        send_json(&ctx.app, Method::POST, "/v1/auth/pair/approve", Some(&ctx.token), Some(json!({"code": p_code})))
+            .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // AdminAuth rejects wrong/missing token.
+    let (st, _) = send_json(&ctx.app, Method::GET, "/v1/admin/status", Some("wrong-token"), None).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    // Suspend via Admin API -> must revoke device, PAT, AND pairing atomically.
+    let (st, _) = send_json(
+        &ctx.app,
+        Method::PATCH,
+        &format!("/v1/admin/users/{}", ctx.user_id),
+        Some("super-secret-admin-token-12345"),
+        Some(json!({"suspended": true})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+
+    // Unsuspend -> old PAT and pairing must STILL be dead (not resurrected!).
+    let (st, _) = send_json(
+        &ctx.app,
+        Method::PATCH,
+        &format!("/v1/admin/users/{}", ctx.user_id),
+        Some("super-secret-admin-token-12345"),
+        Some(json!({"suspended": false})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let (st, _) =
+        send_json(&ctx.app, Method::GET, &format!("/v1/vaults/{}/manifest", v.id), Some(&pat_tok), None).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED, "PAT must stay revoked after suspend+unsuspend");
+    let (st, _) = send_json(&ctx.app, Method::GET, &format!("/v1/auth/pair/{p_id}?code={p_code}"), None, None).await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "pairing must be wiped on suspend");
+
+    // 2. Cross-user IDOR matrix: User B cannot touch User A's vault on any endpoint.
+    let bob_id =
+        baper_server::auth::create_user_sync(&ctx.state.db, "bob-idor@baper.app", "bob password 123", None).unwrap();
+    let bob_dev = baper_server::auth::issue_device_sync(&ctx.state.db, &bob_id, "BobPC", "linux", 3600, 7200).unwrap();
+    for (m, uri, body) in [
+        (Method::GET, format!("/v1/vaults/{}", v.id), None),
+        (Method::GET, format!("/v1/vaults/{}/manifest", v.id), None),
+        (Method::GET, format!("/v1/vaults/{}/changes?since=0", v.id), None),
+        (Method::GET, format!("/v1/vaults/{}/export?format=zip", v.id), None),
+        (Method::GET, format!("/v1/vaults/{}/webhooks", v.id), None),
+        (Method::GET, format!("/v1/vaults/{}/shares", v.id), None),
+        (Method::POST, format!("/v1/vaults/{}/inbox", v.id), Some(json!({"path": "inbox/x.md", "content": "hi"}))),
+        (Method::DELETE, format!("/v1/vaults/{}", v.id), None),
+    ] {
+        let (st, _) = send_json(&ctx.app, m, &uri, Some(&bob_dev.access_token), body).await;
+        assert!(
+            matches!(st, StatusCode::FORBIDDEN | StatusCode::NOT_FOUND),
+            "cross-user IDOR expected 403/404 on {uri}, got {st}"
+        );
+    }
+
+    // 3. `blobs materialize-virtual` rewrites both BVIR virtual blobs AND SQLite inline blobs to plain zstd.
+    let fresh_owner =
+        baper_server::auth::issue_device_sync(&ctx.state.db, &ctx.user_id, "Owner2", "linux", 3600, 7200).unwrap();
+    let c1 = vec![b'A'; 4096];
+    let c2 = vec![b'B'; 4096];
+    let hc1 = sha256_hex(&c1);
+    let hc2 = sha256_hex(&c2);
+    for (h, bytes) in [(&hc1, &c1), (&hc2, &c2)] {
+        let (st, _, b) = send(
+            &ctx.app,
+            Method::PUT,
+            &format!("/v1/vaults/{}/blobs/{h}", v.id),
+            Some(&fresh_owner.access_token),
+            &[],
+            Body::from(bytes.clone()),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    }
+    let mut composed = Vec::with_capacity(8192);
+    composed.extend_from_slice(&c1);
+    composed.extend_from_slice(&c2);
+    let h_vir = sha256_hex(&composed);
+    let (st, _) = send_json(
+        &ctx.app,
+        Method::POST,
+        &format!("/v1/vaults/{}/blobs/compose", v.id),
+        Some(&fresh_owner.access_token),
+        Some(json!({
+            "hash": h_vir,
+            "size": composed.len(),
+            "chunks": [
+                {"hash": hc1, "size": c1.len()},
+                {"hash": hc2, "size": c2.len()}
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    // Also create a tiny inline micro-blob via /inbox.
+    let (st, inb) = send_json(
+        &ctx.app,
+        Method::POST,
+        &format!("/v1/vaults/{}/inbox", v.id),
+        Some(&fresh_owner.access_token),
+        Some(json!({"path": "inbox/tiny.md", "content": "tiny inline content"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{inb}");
+    let h_inline = inb["hash"].as_str().unwrap().to_string();
+
+    let dry = baper_server::ops::materialize_virtual_blobs(&ctx.state.db, &ctx.state.blobs, None, false).unwrap();
+    assert_eq!(dry.virtual_blobs, 1);
+    assert_eq!(dry.inline_blobs, 1);
+    assert_eq!(dry.materialized_virtual, 0);
+    assert_eq!(dry.materialized_inline, 0);
+
+    let applied = baper_server::ops::materialize_virtual_blobs(&ctx.state.db, &ctx.state.blobs, None, true).unwrap();
+    assert_eq!(applied.materialized_virtual, 1);
+    assert_eq!(applied.materialized_inline, 1);
+    assert!(applied.failed.is_empty());
+
+    // After apply: both files exist on disk as non-virtual zstd and download cleanly with exact bytes.
+    assert!(!baper_server::blobs::blob_file_is_virtual(&ctx.state.blobs.blob_path(&h_vir).unwrap()).unwrap());
+    assert!(ctx.state.blobs.exists(&h_inline));
+    assert_eq!(ctx.state.blobs.get_bytes(&h_vir).await.unwrap(), composed);
+    assert_eq!(ctx.state.blobs.get_bytes(&h_inline).await.unwrap(), b"tiny inline content\n");
+
+    // 4. WAL checkpoint truncate succeeds cleanly.
+    let (busy, _, _) = ctx.state.db.checkpoint_truncate().unwrap();
+    assert_eq!(busy, 0);
+
+    // 5. Schema migration upgrade test: pre-nextgen DB (001..009) upgrades cleanly to 011 and passes `doctor`.
+    let up_dir = tempfile::tempdir().unwrap();
+    let up_db_path = up_dir.path().join("baper.db");
+    {
+        let raw = rusqlite::Connection::open(&up_db_path).unwrap();
+        raw.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             CREATE TABLE schema_migrations (version TEXT PRIMARY KEY, applied_at INTEGER NOT NULL);",
+        )
+        .unwrap();
+        for (ver, sql) in [
+            ("001_initial", include_str!("../migrations/001_initial.sql")),
+            ("002_platform", include_str!("../migrations/002_platform.sql")),
+            ("003_vault_blobs_uploads", include_str!("../migrations/003_vault_blobs_uploads.sql")),
+            ("004_account_security", include_str!("../migrations/004_account_security.sql")),
+            ("005_live_bytes", include_str!("../migrations/005_live_bytes.sql")),
+            ("006_blob_chunks", include_str!("../migrations/006_blob_chunks.sql")),
+            ("007_idempotency_keys", include_str!("../migrations/007_idempotency_keys.sql")),
+            ("008_indexes", include_str!("../migrations/008_indexes.sql")),
+            ("009_vault_blobs_committed", include_str!("../migrations/009_vault_blobs_committed.sql")),
+        ] {
+            raw.execute_batch(sql).unwrap();
+            raw.execute("INSERT INTO schema_migrations (version, applied_at) VALUES (?1, 1)", [ver]).unwrap();
+        }
+        raw.execute(
+            "INSERT INTO users (id, email, password_hash, created_at, updated_at) VALUES ('u1', 'old@baper.app', 'h', 1, 1)",
+            [],
+        )
+        .unwrap();
+        raw.execute(
+            "INSERT INTO vaults (id, user_id, name, created_at, updated_at) VALUES ('v1', 'u1', 'OldVault', 1, 1)",
+            [],
+        )
+        .unwrap();
+    }
+    let upgraded_db = baper_server::db::Db::open(&up_db_path).unwrap();
+    let upgraded_blobs = baper_server::blobs::BlobStore::open(&up_dir.path().join("blobs"), 1024 * 1024, 3).unwrap();
+    let doc = baper_server::ops::run_doctor(&upgraded_db, &upgraded_blobs, None).unwrap();
+    assert!(doc.ok, "doctor failed after 009->011 upgrade: {doc:?}");
+    assert_eq!(doc.foreign_key_violations, 0);
+    assert!(doc.migrations.iter().any(|m| m == "011_hardening_fixes"));
 }

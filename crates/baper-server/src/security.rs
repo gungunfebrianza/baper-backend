@@ -580,6 +580,40 @@ pub fn create_reset_token_for_email(conn: &Connection, email: &str) -> AppResult
     create_reset_token_sync(conn, &uid)
 }
 
+/// Counts of credentials invalidated by [`revoke_all_user_credentials`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RevokedCredentials {
+    pub devices: usize,
+    pub api_tokens: usize,
+    pub pairings: usize,
+    pub password_resets: usize,
+}
+
+/// Atomically revoke every active credential for `user_id` inside an open transaction:
+/// active device sessions, scoped Personal Access Tokens (`api_tokens`), in-flight
+/// `device_pairings`, and unused `password_resets`.
+///
+/// Centralizing this guarantees password reset, account suspension, CLI revocation, and
+/// account deletion can never leave stale PATs or pending pairings behind.
+pub fn revoke_all_user_credentials(
+    tx: &rusqlite::Transaction<'_>,
+    user_id: &str,
+    now_ms: i64,
+) -> AppResult<RevokedCredentials> {
+    let devices = tx.execute(
+        "UPDATE devices SET revoked_at = ?1 WHERE user_id = ?2 AND revoked_at IS NULL",
+        params![now_ms, user_id],
+    )?;
+    let api_tokens = tx.execute(
+        "UPDATE api_tokens SET revoked_at = ?1 WHERE user_id = ?2 AND revoked_at IS NULL",
+        params![now_ms, user_id],
+    )?;
+    let pairings = tx.execute("DELETE FROM device_pairings WHERE user_id = ?1", [user_id])?;
+    let password_resets =
+        tx.execute("DELETE FROM password_resets WHERE user_id = ?1 AND used_at IS NULL", [user_id])?;
+    Ok(RevokedCredentials { devices, api_tokens, pairings, password_resets })
+}
+
 /// Outcome of a successful reset.
 #[derive(Debug)]
 pub struct ResetDone {
@@ -614,19 +648,9 @@ pub fn confirm_reset_sync(conn: &mut Connection, email: &str, token: &str, new_h
     let now = now_ms();
     tx.execute("UPDATE users SET password_hash = ?1, updated_at = ?2 WHERE id = ?3", params![new_hash, now, &user_id])?;
     tx.execute("UPDATE password_resets SET used_at = ?1 WHERE token_hash = ?2", params![now, reset_token_hash(token)])?;
-    tx.execute("DELETE FROM password_resets WHERE user_id = ?1 AND used_at IS NULL", [&user_id])?;
-    let revoked_devices = tx.execute(
-        "UPDATE devices SET revoked_at = ?1 WHERE user_id = ?2 AND revoked_at IS NULL",
-        params![now, &user_id],
-    )?;
-    // Also revoke scoped PATs and cancel any in-flight device pairings on password reset.
-    tx.execute(
-        "UPDATE api_tokens SET revoked_at = ?1 WHERE user_id = ?2 AND revoked_at IS NULL",
-        params![now, &user_id],
-    )?;
-    tx.execute("DELETE FROM device_pairings WHERE user_id = ?1", [&user_id])?;
+    let revoked = revoke_all_user_credentials(&tx, &user_id, now)?;
     tx.commit()?;
-    Ok(ResetDone { user_id, revoked_devices })
+    Ok(ResetDone { user_id, revoked_devices: revoked.devices })
 }
 
 // ---------------------------------------------------------------------------

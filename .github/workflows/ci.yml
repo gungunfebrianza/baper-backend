@@ -1,9 +1,8 @@
 name: CI
 
 on:
-  push:
-    branches: [main]
   pull_request:
+  workflow_call:
 
 permissions:
   contents: read
@@ -31,6 +30,16 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
+
+  audit:
+    name: Cargo security audit
+    runs-on: ubuntu-24.04
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
 
   scripts:
     name: Deploy scripts (shellcheck, compose config)
@@ -66,17 +75,27 @@ jobs:
       - name: Smoke test
         run: |
           docker run --rm baper-backend:ci --version
-          docker run -d --name smoke -e BAPER_BIND=0.0.0.0:4100 -p 127.0.0.1:4100:4100 baper-backend:ci
+          docker run -d --name smoke \
+            -e BAPER_BIND=0.0.0.0:4100 \
+            -e BAPER_RP_ID=smoke.example.com \
+            -e BAPER_VIRTUAL_COMPOSE=true \
+            -e BAPER_SECRET_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef \
+            -e BAPER_ADMIN_TOKEN=ci-smoke-admin-token-12345 \
+            -p 127.0.0.1:4100:4100 baper-backend:ci
           for i in $(seq 1 30); do
             if curl -fsS http://127.0.0.1:4100/healthz; then echo; break; fi
             sleep 1
           done
           curl -fsS http://127.0.0.1:4100/healthz | grep -q '"status":"ok"'
           curl -fsS http://127.0.0.1:4100/readyz | grep -q '"status":"ok"'
+          curl -fsS -H 'Authorization: Bearer ci-smoke-admin-token-12345' http://127.0.0.1:4100/v1/admin/status | grep -q '"version"'
           curl -fsS -D - -H 'X-Request-Id: ci-smoke-1' http://127.0.0.1:4100/v1/sync-rules | grep -qi '^x-request-id: ci-smoke-1'
           curl -sS -H 'X-Request-Id: ci-404-1' http://127.0.0.1:4100/v1/does-not-exist | grep -q '"code":"not_found"'
           docker exec smoke baper-backend doctor --json | grep -q '"ok": true'
           docker exec smoke baper-backend status --json | grep -q '"version"'
+          docker exec smoke baper-backend rekey-secrets --dry-run --json | grep -q '"target_kid"'
+          docker exec smoke baper-backend blobs materialize-virtual --dry-run --json | grep -q '"virtual_blobs"'
+          docker exec smoke test -f /usr/local/share/baper/deploy/deploy.sh
           docker exec smoke baper-backend backup --out /backups --keep 2
           docker exec smoke baper-backend restore-drill --from /backups --verify-blobs
       - if: failure()

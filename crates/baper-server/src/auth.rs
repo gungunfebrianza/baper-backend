@@ -241,9 +241,24 @@ impl AuthContext {
 
 /// Extractor for endpoints that permit BOTH full device sessions (`bpa_...`) AND
 /// scoped Personal Access Tokens (`bpt_...`). Handlers using [`ScopedAuth`] MUST call
-/// `auth.check_scope(...)` or `auth.check_inbox_scope(...)`.
+/// [`ScopedAuth::require_vault_access`], `auth.check_scope(...)`, or `auth.check_inbox_scope(...)`.
 #[derive(Debug, Clone)]
 pub struct ScopedAuth(pub AuthContext);
+
+impl ScopedAuth {
+    /// Enforce BOTH PAT scope restrictions (vault, role, path prefix) AND database vault
+    /// membership RBAC in a single call, returning the caller's effective [`VaultRole`].
+    pub fn require_vault_access(
+        &self,
+        conn: &rusqlite::Connection,
+        vault_id: &str,
+        min_role: baper_sync_proto::VaultRole,
+        path: Option<&str>,
+    ) -> AppResult<baper_sync_proto::VaultRole> {
+        self.0.check_scope(vault_id, min_role, path)?;
+        verify_vault_role(conn, vault_id, &self.0.user_id, min_role)
+    }
+}
 
 impl std::ops::Deref for ScopedAuth {
     type Target = AuthContext;

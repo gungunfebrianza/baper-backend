@@ -39,7 +39,18 @@ if [ -z "$TO" ]; then
 fi
 
 echo "[rollback] target image: $TO"
-echo "[rollback] if it predates sync protocol 2, run 'blobs downgrade-raw --apply' first (RUNBOOK.md)"
+echo "[rollback] if rolling back across major versions, check BRAW ('blobs downgrade-raw') and BVIR/inline ('blobs materialize-virtual') first (RUNBOOK.md)"
+if cid="$(docker compose --project-directory "$DIR" -f "$DIR/$COMPOSE_FILE" ps -q baper-backend 2>/dev/null)" && [ -n "$cid" ]; then
+    if mat="$(docker exec "$cid" baper-backend blobs materialize-virtual --dry-run --json 2>/dev/null)"; then
+        v_cnt="$(printf '%s\n' "$mat" | sed -n 's/.*"virtual_blobs":[[:space:]]*\([0-9]*\).*/\1/p' | head -1)"
+        i_cnt="$(printf '%s\n' "$mat" | sed -n 's/.*"inline_blobs":[[:space:]]*\([0-9]*\).*/\1/p' | head -1)"
+        s_cnt="$(printf '%s\n' "$mat" | sed -n 's/.*"s3_only_blobs":[[:space:]]*\([0-9]*\).*/\1/p' | head -1)"
+        if [ "${v_cnt:-0}" -gt 0 ] || [ "${i_cnt:-0}" -gt 0 ] || [ "${s_cnt:-0}" -gt 0 ]; then
+            echo "[rollback] WARNING: blob store has ${v_cnt:-0} BVIR virtual, ${i_cnt:-0} SQLite inline, and ${s_cnt:-0} S3-only blob(s)." >&2
+            echo "[rollback] WARNING: binaries predating those formats cannot read them; run 'baper-backend blobs materialize-virtual --apply' before rolling back to older versions." >&2
+        fi
+    fi
+fi
 PULL=(--no-pull)
 # A registry reference not present locally is pulled.
 if ! docker image inspect "$TO" >/dev/null 2>&1; then

@@ -196,6 +196,17 @@ impl Db {
         .unwrap_or(false)
     }
 
+    /// Truncate the SQLite WAL file back into the main database file (non-fatal if readers
+    /// are busy; returns `(busy, log_frames, checkpointed_frames)`).
+    pub fn checkpoint_truncate(&self) -> AppResult<(i64, i64, i64)> {
+        self.with_conn(|conn| {
+            let row = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
+            })?;
+            Ok(row)
+        })
+    }
+
     /// Perform an online SQLite backup to `dest` using SQLite's native backup API.
     ///
     /// The source is a dedicated read-only connection, copied in a single step: in WAL mode
@@ -258,6 +269,10 @@ mod tests {
         assert_eq!(b.unwrap(), 4);
 
         let bak = dir.path().join("backup.db");
+        db.backup_to(&bak).unwrap();
+        assert!(bak.is_file());
+        let (busy, _log, _ckpt) = db.checkpoint_truncate().unwrap();
+        assert_eq!(busy, 0);
         db.backup_to(&bak).unwrap();
         assert!(bak.is_file());
     }
