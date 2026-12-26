@@ -148,7 +148,21 @@ if [ "$BUILD" = 1 ]; then
 fi
 [ -f "$ENV_PATH" ] || { [ "$DRY_RUN" = 1 ] || touch "$ENV_PATH"; }
 
-# 1. What runs now (kept under an immutable local tag for rollback).
+# 1. Obtain the new image first (before touching backups or rollback tags, so a failed
+#    pull/build leaves zero side effects and the backup is taken right before the swap).
+if [ "$BUILD" = 1 ]; then
+    IMAGE="baper-backend:build-$STAMP"
+    log "building $IMAGE from $DIR/src (slow on a small VPS)"
+    export BAPER_IMAGE="$IMAGE"
+    run compose build "$SERVICE"
+elif [ "$PULL" = 1 ]; then
+    log "pulling $IMAGE"
+    run docker pull "$IMAGE"
+else
+    [ "$DRY_RUN" = 1 ] || docker image inspect "$IMAGE" >/dev/null || die "image $IMAGE not in the local store"
+fi
+
+# 2. What runs now (kept under an immutable local tag for rollback).
 PREVIOUS=""
 CID="$(compose ps -q "$SERVICE" 2>/dev/null || true)"
 if [ -n "$CID" ]; then
@@ -160,7 +174,7 @@ else
     log "no running $SERVICE container: first deployment, no automatic rollback target"
 fi
 
-# 2. Backup before anything changes (fails the deployment when it fails).
+# 3. Backup immediately before swapping (fails the deployment when it fails).
 if [ "$SKIP_BACKUP" = 1 ]; then
     log "skipping backup (--skip-backup)"
 elif [ -n "$CID" ]; then
@@ -169,19 +183,6 @@ elif [ -n "$CID" ]; then
         || die "backup failed; nothing deployed"
 else
     log "no running container to back up from; skipping backup"
-fi
-
-# 3. The new image.
-if [ "$BUILD" = 1 ]; then
-    IMAGE="baper-backend:build-$STAMP"
-    log "building $IMAGE from $DIR/src (slow on a small VPS)"
-    export BAPER_IMAGE="$IMAGE"
-    run compose build "$SERVICE"
-elif [ "$PULL" = 1 ]; then
-    log "pulling $IMAGE"
-    run docker pull "$IMAGE"
-else
-    [ "$DRY_RUN" = 1 ] || docker image inspect "$IMAGE" >/dev/null || die "image $IMAGE not in the local store"
 fi
 
 # 4. Swap and check.
