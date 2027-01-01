@@ -146,17 +146,17 @@ pub async fn get_manifest(
 
             let pref_like = prefix.as_deref().map(|p| format!("{}%", p.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")));
             let (files, has_more, next_cursor) = if let Some(ref sp) = scope_prefix {
-                let (exact, like) = sql_prefix_bounds(sp);
+                let (exact, dir) = sql_prefix_bounds(sp);
                 let sql = if include_deleted {
                     "SELECT path, rev, hash, size, mtime_ms, deleted, updated_by, updated_at, meta
-                     FROM files WHERE vault_id = ?1 AND path > ?2 AND (path = ?3 OR path LIKE ?4 ESCAPE '\\') ORDER BY path ASC"
+                     FROM files WHERE vault_id = ?1 AND path > ?2 AND (path = ?3 OR substr(path, 1, length(?4)) = ?4) ORDER BY path ASC"
                 } else {
                     "SELECT path, rev, hash, size, mtime_ms, deleted, updated_by, updated_at, meta
-                     FROM files WHERE vault_id = ?1 AND deleted = 0 AND path > ?2 AND (path = ?3 OR path LIKE ?4 ESCAPE '\\') ORDER BY path ASC"
+                     FROM files WHERE vault_id = ?1 AND deleted = 0 AND path > ?2 AND (path = ?3 OR substr(path, 1, length(?4)) = ?4) ORDER BY path ASC"
                 };
                 let mut stmt = conn.prepare_cached(sql)?;
                 let mut rows = stmt
-                    .query_map(params![&vault_id, &after, exact, like], map_row)?
+                    .query_map(params![&vault_id, &after, exact, dir], map_row)?
                     .collect::<Result<Vec<_>, _>>()?;
                 if let Some(ref pref) = prefix {
                     rows.retain(|f| f.path.starts_with(pref.as_str()));

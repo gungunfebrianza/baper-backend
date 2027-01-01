@@ -582,7 +582,8 @@ async fn register_inner(state: &AppState, email: String, req: RegisterInviteRequ
         .await
 }
 
-/// `POST /v1/auth/password` — rotate the authenticated user's password after verifying current password.
+/// `POST /v1/auth/password` — rotate the authenticated user's password after verifying the
+/// current one, and sign out every other device.
 pub async fn change_password(
     State(state): State<AppState>,
     ClientIp(ip): ClientIp,
@@ -596,7 +597,7 @@ pub async fn change_password(
     let db = state.db.clone();
     let user_id = auth.user_id.clone();
     let res = state
-        .run_argon2(move || -> AppResult<()> {
+        .run_argon2(move || -> AppResult<Vec<String>> {
             let cur_hash: String = db.with_read_conn(|conn| {
                 conn.query_row("SELECT password_hash FROM users WHERE id = ?1", [&auth.user_id], |r| r.get(0))
                     .map_err(AppError::from)
@@ -607,18 +608,24 @@ pub async fn change_password(
             let next_hash = hash_password(&req.new_password)?;
             let now = now_ms();
             db.with_conn(|conn| {
-                conn.execute(
+                let tx = conn.transaction()?;
+                tx.execute(
                     "UPDATE users SET password_hash = ?1, updated_at = ?2 WHERE id = ?3",
                     params![next_hash, now, &auth.user_id],
                 )?;
-                Ok(())
-            })?;
-            Ok(())
+                let revoked = security::revoke_other_sessions(&tx, &auth.user_id, &auth.device_id, now)?;
+                tx.commit()?;
+                Ok(revoked)
+            })
         })
         .await;
     guard_record(&state, &email, &ip, &ctx, &res, credential_failure).await;
-    res?;
+    let revoked = res?;
+    // Event first, so the other devices can tell the user why they were signed out.
     security::record_event(&state, &user_id, kind::PASSWORD_CHANGED, ctx).await;
+    for device_id in &revoked {
+        state.ws.disconnect_device(&user_id, device_id, WS_CLOSE_SESSION_REVOKED, "password_changed");
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 

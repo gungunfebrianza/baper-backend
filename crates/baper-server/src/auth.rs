@@ -135,12 +135,13 @@ pub fn path_matches_prefix(path: &str, prefix: &str) -> bool {
     p == pref || p.starts_with(&format!("{pref}/"))
 }
 
-/// Escape SQLite `LIKE` wildcards (`\`, `%`, `_`) and produce `(exact, like_prefix)` for
-/// boundary-safe `(path = ?1 OR path LIKE ?2 ESCAPE '\')` queries.
+/// SQL counterpart of [`path_matches_prefix`]: `(exact, dir)` for
+/// `(path = ?1 OR substr(path, 1, length(?2)) = ?2)`. Not `LIKE`, which ignores ASCII case
+/// and would let a token for `Notes` read `notes/`.
 pub fn sql_prefix_bounds(prefix: &str) -> (String, String) {
     let pref = prefix.trim().trim_matches('/').to_string();
-    let escaped = pref.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
-    (pref, format!("{escaped}/%"))
+    let dir = format!("{pref}/");
+    (pref, dir)
 }
 
 /// Scope restriction for a Personal Access Token (`bpt_...`). Regular device sessions

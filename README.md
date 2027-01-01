@@ -152,10 +152,17 @@ Every setting can be given in the TOML file (see `config.example.toml`); these e
 - **Password reset**: `POST /v1/auth/password-reset/request {"email"}` always answers `202`. With
   `BAPER_MAIL_COMMAND` set it emails a one-time code (30 min); without it nothing is sent and the
   admin uses `user reset-password`. `POST /v1/auth/password-reset/confirm
-  {"email","token","new_password"}` sets the password and revokes every session. 2FA stays on.
+  {"email","token","new_password"}` sets the password, revokes every session, API token and
+  share link of the account, and removes all passkeys. 2FA stays on. `user passwd` on the server does the same.
+- **Password change**: `POST /v1/auth/password {"current_password","new_password"}` signs out every
+  other device (WebSocket close `4001`); the current one stays signed in. API tokens, passkeys
+  and share links stay.
+- **Passkeys**: `POST /v1/auth/passkeys/register/start {"current_password"}` requires the account
+  password; wrong ones count toward the sign-in lockout.
 - **Security log**: `GET /v1/auth/security-events?limit=50` lists sign-ins (`login`,
   `login_new_device`), `password_changed`, `password_reset`, `totp_enabled`, `totp_disabled`,
-  `device_revoked` and `login_locked` with device name, IP and time (newest 500 kept per user).
+  `device_revoked`, `login_locked`, `token_theft_suspected`, `passkey_added`, `passkey_removed` and
+  `api_token_created` with device name, IP and time (newest 500 kept per user).
   Each event is also pushed to the user's devices over WebSocket as
   `{"type":"security_event","kind",...}`; a sign-in from a new device name is emailed when mail
   is configured.

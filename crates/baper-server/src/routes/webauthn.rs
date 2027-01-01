@@ -5,11 +5,11 @@
 //! RP ID hash, User Present (`UP`) flag, `clientDataJSON` `type` & `challenge`, enforces
 //! monotonic `sign_count` clone detection, and applies `LoginGuard` brute-force protection.
 
-use crate::auth::{issue_device_sync, AuthContext};
+use crate::auth::{issue_device_sync, verify_password, AuthContext};
 use crate::db::{now_ms, now_secs};
 use crate::error::{AppError, AppResult, ErrorCode};
 use crate::rate_limit::ClientIp;
-use crate::routes::auth::{guard_check, guard_record};
+use crate::routes::auth::{credential_failure, guard_check, guard_record};
 use crate::security::{self, kind, EventCtx};
 use crate::state::AppState;
 use axum::extract::{Path, State};
@@ -17,7 +17,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use baper_sync_proto::{
     AuthTokensResponse, PasskeyInfo, PasskeyLoginFinishRequest, PasskeyLoginStartRequest, PasskeyLoginStartResponse,
-    PasskeyRegisterFinishRequest, PasskeyRegisterStartResponse,
+    PasskeyRegisterFinishRequest, PasskeyRegisterStartRequest, PasskeyRegisterStartResponse,
 };
 use base64::engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD};
 use base64::Engine;
@@ -147,11 +147,34 @@ fn verify_assertion_signature(alg: &str, key_b64: &str, signed_msg: &[u8], sig_b
     }
 }
 
-/// `POST /v1/auth/passkeys/register/start` — generate a WebAuthn registration challenge.
+/// `POST /v1/auth/passkeys/register/start` — verify the current password and generate a
+/// WebAuthn registration challenge.
 pub async fn register_start(
     State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
     auth: AuthContext,
+    Json(req): Json<PasskeyRegisterStartRequest>,
 ) -> AppResult<Json<PasskeyRegisterStartResponse>> {
+    let guard_email = auth.email.trim().to_lowercase();
+    let ctx = EventCtx::from_request(&headers, &ip).device(Some(&auth.device_id), Some(&auth.device_name));
+    guard_check(&state, &guard_email, &ip)?;
+    let db = state.db.clone();
+    let user_id = auth.user_id.clone();
+    let res = state
+        .run_argon2(move || -> AppResult<()> {
+            let hash: String = db.with_read_conn(|conn| {
+                Ok(conn.query_row("SELECT password_hash FROM users WHERE id = ?1", [&user_id], |r| r.get(0))?)
+            })?;
+            if !verify_password(&req.current_password, &hash) {
+                return Err(AppError::unauthorized("current password is incorrect"));
+            }
+            Ok(())
+        })
+        .await;
+    guard_record(&state, &guard_email, &ip, &ctx, &res, credential_failure).await;
+    res?;
+
     let challenge_id = uuid::Uuid::new_v4().to_string();
     let challenge = random_challenge();
     let now_s = now_secs();
@@ -186,6 +209,8 @@ pub async fn register_start(
 /// `POST /v1/auth/passkeys/register/finish` — validate public key + `clientDataJSON` and store credential.
 pub async fn register_finish(
     State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
     auth: AuthContext,
     Json(req): Json<PasskeyRegisterFinishRequest>,
 ) -> AppResult<(StatusCode, Json<PasskeyInfo>)> {
@@ -211,6 +236,8 @@ pub async fn register_finish(
     let now_s = now_secs();
     let now_m = now_ms();
     let id = uuid::Uuid::new_v4().to_string();
+    let user_id = auth.user_id.clone();
+    let ctx = EventCtx::from_request(&headers, &ip).device(Some(&auth.device_id), Some(&auth.device_name));
 
     let info = state
         .db
@@ -254,6 +281,7 @@ pub async fn register_finish(
         })
         .await?;
 
+    security::record_event(&state, &user_id, kind::PASSKEY_ADDED, ctx).await;
     Ok((StatusCode::CREATED, Json(info)))
 }
 
@@ -288,9 +316,13 @@ pub async fn list_passkeys(State(state): State<AppState>, auth: AuthContext) -> 
 /// `DELETE /v1/auth/passkeys/{id}` — remove a registered passkey.
 pub async fn delete_passkey(
     State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
     auth: AuthContext,
     Path(id): Path<String>,
 ) -> AppResult<StatusCode> {
+    let user_id = auth.user_id.clone();
+    let ctx = EventCtx::from_request(&headers, &ip).device(Some(&auth.device_id), Some(&auth.device_name));
     state
         .db
         .run(move |conn| {
@@ -304,6 +336,7 @@ pub async fn delete_passkey(
             Ok(())
         })
         .await?;
+    security::record_event(&state, &user_id, kind::PASSKEY_REMOVED, ctx).await;
     Ok(StatusCode::NO_CONTENT)
 }
 

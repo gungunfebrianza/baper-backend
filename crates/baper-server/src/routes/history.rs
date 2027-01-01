@@ -106,16 +106,16 @@ pub async fn list_history(
                     collected
                 }
             } else if let Some(ref sp) = scope_prefix {
-                let (exact, like) = sql_prefix_bounds(sp);
+                let (exact, dir) = sql_prefix_bounds(sp);
                 let mut stmt = conn.prepare_cached(
                     "SELECT id, path, rev, hash, size, mtime_ms, deleted, device_id, created_at, meta, prev_path
                      FROM revisions
-                     WHERE vault_id = ?1 AND (path = ?2 OR path LIKE ?3 ESCAPE '\\')
+                     WHERE vault_id = ?1 AND (path = ?2 OR substr(path, 1, length(?3)) = ?3)
                      ORDER BY id DESC
                      LIMIT ?4",
                 )?;
                 let rows =
-                    stmt.query_map(params![&vault_id, exact, like, limit], map_rev)?.collect::<Result<Vec<_>, _>>()?;
+                    stmt.query_map(params![&vault_id, exact, dir, limit], map_rev)?.collect::<Result<Vec<_>, _>>()?;
                 rows
             } else {
                 let mut stmt = conn.prepare_cached(
@@ -728,18 +728,6 @@ fn compute_unified_diff(path: &str, from_rev: i64, to_rev: i64, old: &str, new: 
     let a: Vec<&str> = old.lines().collect();
     let b: Vec<&str> = new.lines().collect();
     let (m, n) = (a.len(), b.len());
-    let mut dp = vec![0u32; (m + 1) * (n + 1)];
-    if m.saturating_mul(n) <= 4_000_000 {
-        for i in (0..m).rev() {
-            for j in (0..n).rev() {
-                dp[i * (n + 1) + j] = if a[i] == b[j] {
-                    dp[(i + 1) * (n + 1) + (j + 1)] + 1
-                } else {
-                    dp[(i + 1) * (n + 1) + j].max(dp[i * (n + 1) + (j + 1)])
-                };
-            }
-        }
-    }
     let mut out = format!("--- a/{path} (rev {from_rev})\n+++ b/{path} (rev {to_rev})\n");
     let (mut i, mut j) = (0usize, 0usize);
     let (mut added, mut removed) = (0usize, 0usize);
@@ -757,6 +745,17 @@ fn compute_unified_diff(path: &str, from_rev: i64, to_rev: i64, old: &str, new: 
             added += 1;
         }
         return (out, added, removed);
+    }
+    // Allocate only past the size guard: two 1 MiB files of newlines would ask for 4 TiB.
+    let mut dp = vec![0u32; (m + 1) * (n + 1)];
+    for i in (0..m).rev() {
+        for j in (0..n).rev() {
+            dp[i * (n + 1) + j] = if a[i] == b[j] {
+                dp[(i + 1) * (n + 1) + (j + 1)] + 1
+            } else {
+                dp[(i + 1) * (n + 1) + j].max(dp[i * (n + 1) + (j + 1)])
+            };
+        }
     }
     while i < m && j < n {
         if a[i] == b[j] {

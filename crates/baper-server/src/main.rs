@@ -598,16 +598,27 @@ async fn run(command: Command, cfg: ServerConfig) -> anyhow::Result<()> {
                     let email_norm = email.trim().to_lowercase();
                     let hash = hash_password(&password)?;
                     let now = now_ms();
-                    let updated = state.db.with_conn(|conn| {
-                        Ok(conn.execute(
-                            "UPDATE users SET password_hash = ?1, updated_at = ?2 WHERE email = ?3",
+                    let revoked = state.db.with_conn(|conn| {
+                        let tx = conn.transaction()?;
+                        let uid: Option<String> = rusqlite::OptionalExtension::optional(tx.query_row(
+                            "UPDATE users SET password_hash = ?1, updated_at = ?2 WHERE email = ?3 RETURNING id",
                             params![hash, now, email_norm],
-                        )?)
+                            |r| r.get(0),
+                        ))?;
+                        let Some(uid) = uid else { return Ok(None) };
+                        let r = security::revoke_all_user_credentials(&tx, &uid, now)?;
+                        let passkeys = security::remove_passkeys(&tx, &uid)?;
+                        let shares = security::revoke_share_links(&tx, &uid, now)?;
+                        tx.commit()?;
+                        Ok(Some((r, passkeys, shares)))
                     })?;
-                    if updated == 0 {
+                    let Some((r, passkeys, shares)) = revoked else {
                         return Err(anyhow!("user {email_norm} not found"));
-                    }
-                    println!("Updated password for {email_norm}");
+                    };
+                    println!(
+                        "Updated password for {email_norm}; revoked {} device(s), {} API token(s) and {shares} share link(s), removed {passkeys} passkey(s)",
+                        r.devices, r.api_tokens
+                    );
                 }
                 UserAction::Revoke { email } => {
                     let email_norm = email.trim().to_lowercase();

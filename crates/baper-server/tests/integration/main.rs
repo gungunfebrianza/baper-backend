@@ -8,6 +8,7 @@ mod error_management;
 mod hardening;
 mod nextgen_platform;
 mod protocol2;
+mod regressions;
 mod resilience_e2e;
 mod security;
 mod wire_fixtures;

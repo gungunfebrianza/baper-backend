@@ -957,7 +957,8 @@ pub struct PasswordResetConfirmRequest {
 /// One entry of `GET /v1/auth/security-events` (newest first).
 ///
 /// `kind`: `login_new_device`, `login`, `password_changed`, `password_reset`,
-/// `totp_enabled`, `totp_disabled`, `device_revoked`, `login_locked`.
+/// `totp_enabled`, `totp_disabled`, `device_revoked`, `login_locked`, `token_theft_suspected`,
+/// `passkey_added`, `passkey_removed`, `api_token_created`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SecurityEvent {
     pub id: i64,
@@ -1323,6 +1324,13 @@ pub struct PairingStatusResponse {
     pub encrypted_bundle: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tokens: Option<AuthTokensResponse>,
+}
+
+/// `POST /v1/auth/passkeys/register/start` body. A passkey signs in without the password, so
+/// adding one requires it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PasskeyRegisterStartRequest {
+    pub current_password: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

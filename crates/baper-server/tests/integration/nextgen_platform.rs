@@ -891,7 +891,14 @@ async fn phase4_s3_presign_shares_e2ee_snapshots_export_webhooks_pairing_passkey
     let es_spki_b64 =
         base64::engine::general_purpose::STANDARD.encode(es_sk.verifying_key().to_public_key_der().unwrap().as_bytes());
 
-    let (st, rs) = send_json(&ctx.app, Method::POST, "/v1/auth/passkeys/register/start", Some(&ctx.token), None).await;
+    let (st, rs) = send_json(
+        &ctx.app,
+        Method::POST,
+        "/v1/auth/passkeys/register/start",
+        Some(&ctx.token),
+        Some(json!({"current_password": "correct horse battery"})),
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
     let (st, _) = send_json(
         &ctx.app,
@@ -1100,8 +1107,14 @@ async fn phase4_s3_presign_shares_e2ee_snapshots_export_webhooks_pairing_passkey
     let ed_sk = ed25519_dalek::SigningKey::from_bytes(&[0x42u8; 32]);
     let ed_spki_b64 =
         base64::engine::general_purpose::STANDARD.encode(ed_sk.verifying_key().to_public_key_der().unwrap().as_bytes());
-    let (st, rs_ed) =
-        send_json(&ctx.app, Method::POST, "/v1/auth/passkeys/register/start", Some(&ctx.token), None).await;
+    let (st, rs_ed) = send_json(
+        &ctx.app,
+        Method::POST,
+        "/v1/auth/passkeys/register/start",
+        Some(&ctx.token),
+        Some(json!({"current_password": "correct horse battery"})),
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
     let (st, _) = send_json(
         &ctx.app,
@@ -1757,7 +1770,14 @@ async fn hardening_round2_pat_prefix_isolation_inline_heal_s3_config_export_dos_
     let sk = p256::ecdsa::SigningKey::random(&mut rand::rngs::OsRng);
     let spki =
         base64::engine::general_purpose::STANDARD.encode(sk.verifying_key().to_public_key_der().unwrap().as_bytes());
-    let (_, rs1) = send_json(&ctx.app, Method::POST, "/v1/auth/passkeys/register/start", Some(&ctx.token), None).await;
+    let (_, rs1) = send_json(
+        &ctx.app,
+        Method::POST,
+        "/v1/auth/passkeys/register/start",
+        Some(&ctx.token),
+        Some(json!({"current_password": "correct horse battery"})),
+    )
+    .await;
     let (st, _) = send_json(
         &ctx.app,
         Method::POST,
@@ -2001,8 +2021,14 @@ async fn hardening_round3_pat_endpoints_changes_pagination_inbox_hardening_inlin
     let sk = p256::ecdsa::SigningKey::random(&mut rand::rngs::OsRng);
     let spki =
         base64::engine::general_purpose::STANDARD.encode(sk.verifying_key().to_public_key_der().unwrap().as_bytes());
-    let (_, rs_ip) =
-        send_json(&ctx.app, Method::POST, "/v1/auth/passkeys/register/start", Some(&ctx.token), None).await;
+    let (_, rs_ip) = send_json(
+        &ctx.app,
+        Method::POST,
+        "/v1/auth/passkeys/register/start",
+        Some(&ctx.token),
+        Some(json!({"current_password": "correct horse battery"})),
+    )
+    .await;
     let (st, _) = send_json(
         &ctx.app,
         Method::POST,

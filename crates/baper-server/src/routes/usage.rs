@@ -1,5 +1,6 @@
 use crate::auth::{verify_vault_role, AuthContext, ScopedAuth};
 use crate::error::{AppError, AppResult};
+use crate::routes::blobs::uncommitted_blob_bytes;
 use crate::state::AppState;
 use axum::extract::{Path, State};
 use axum::Json;
@@ -99,13 +100,7 @@ pub async fn get_vault_breakdown(
                 conn.query_row("SELECT COALESCE(SUM(size), 0) FROM uploads WHERE vault_id = ?1", [&vault_id], |r| {
                     r.get(0)
                 })?;
-            let uncommitted_blobs: i64 = conn.query_row(
-                "SELECT COALESCE(SUM(b.raw_size), 0)
-                 FROM vault_blobs vb JOIN blobs b ON b.hash = vb.hash
-                 WHERE vb.vault_id = ?1 AND vb.committed = 0",
-                [&vault_id],
-                |r| r.get(0),
-            )?;
+            let uncommitted_blobs = uncommitted_blob_bytes(conn, &vault_id)?;
             let pending_bytes = pending_uploads.saturating_add(uncommitted_blobs);
             let savings_ratio_pct = if live_bytes > 0 {
                 (((live_bytes - stored_bytes).max(0) * 100) / live_bytes).clamp(0, 100)

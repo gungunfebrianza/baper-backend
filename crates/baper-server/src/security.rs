@@ -34,6 +34,9 @@ pub mod kind {
     pub const DEVICE_REVOKED: &str = "device_revoked";
     pub const LOGIN_LOCKED: &str = "login_locked";
     pub const TOKEN_THEFT_SUSPECTED: &str = "token_theft_suspected";
+    pub const PASSKEY_ADDED: &str = "passkey_added";
+    pub const PASSKEY_REMOVED: &str = "passkey_removed";
+    pub const API_TOKEN_CREATED: &str = "api_token_created";
 }
 
 const SECRET_ENC_V1_PREFIX: &str = "enc1:";
@@ -614,6 +617,35 @@ pub fn revoke_all_user_credentials(
     Ok(RevokedCredentials { devices, api_tokens, pairings, password_resets })
 }
 
+/// After the user changed their own password: sign out every device but `keep_device`, and drop
+/// pending pairings, reset tokens and passkey registrations that could open a new session.
+/// Registered passkeys and API tokens stay. Returns the ids of the revoked devices.
+pub fn revoke_other_sessions(
+    tx: &rusqlite::Transaction<'_>,
+    user_id: &str,
+    keep_device: &str,
+    now_ms: i64,
+) -> AppResult<Vec<String>> {
+    let revoked = tx
+        .prepare(
+            "UPDATE devices SET revoked_at = ?1 WHERE user_id = ?2 AND id != ?3 AND revoked_at IS NULL RETURNING id",
+        )?
+        .query_map(params![now_ms, user_id, keep_device], |r| r.get(0))?
+        .collect::<Result<Vec<String>, _>>()?;
+    tx.execute("DELETE FROM device_pairings WHERE user_id = ?1", [user_id])?;
+    tx.execute("DELETE FROM password_resets WHERE user_id = ?1 AND used_at IS NULL", [user_id])?;
+    tx.execute("DELETE FROM webauthn_challenges WHERE user_id = ?1", [user_id])?;
+    Ok(revoked)
+}
+
+/// Delete the user's passkeys and pending passkey challenges. For account recovery only
+/// (password reset): a passkey signs in without the password, so one planted by an intruder
+/// would outlive the reset. Suspension keeps passkeys, which are blocked while it lasts.
+pub fn remove_passkeys(tx: &rusqlite::Transaction<'_>, user_id: &str) -> AppResult<usize> {
+    tx.execute("DELETE FROM webauthn_challenges WHERE user_id = ?1", [user_id])?;
+    Ok(tx.execute("DELETE FROM webauthn_credentials WHERE user_id = ?1", [user_id])?)
+}
+
 /// Outcome of a successful reset.
 #[derive(Debug)]
 pub struct ResetDone {
@@ -621,8 +653,17 @@ pub struct ResetDone {
     pub revoked_devices: usize,
 }
 
+/// Revoke the public share links the user created, in any vault. For account recovery only:
+/// an intruder could have created links that outlive the reset. Other members' links stay.
+pub fn revoke_share_links(tx: &rusqlite::Transaction<'_>, user_id: &str, now_ms: i64) -> AppResult<usize> {
+    Ok(tx.execute(
+        "UPDATE vault_shares SET revoked_at = ?1 WHERE created_by = ?2 AND revoked_at IS NULL",
+        params![now_ms, user_id],
+    )?)
+}
+
 /// Consume `token` for `email`, set the new password hash and revoke every active session,
-/// scoped API token, and in-flight device pairing for the account.
+/// scoped API token, passkey, share link, and in-flight device pairing for the account.
 pub fn confirm_reset_sync(conn: &mut Connection, email: &str, token: &str, new_hash: &str) -> AppResult<ResetDone> {
     let invalid = || AppError::unauthorized("invalid or expired password reset token");
     let tx = conn.transaction()?;
@@ -649,6 +690,8 @@ pub fn confirm_reset_sync(conn: &mut Connection, email: &str, token: &str, new_h
     tx.execute("UPDATE users SET password_hash = ?1, updated_at = ?2 WHERE id = ?3", params![new_hash, now, &user_id])?;
     tx.execute("UPDATE password_resets SET used_at = ?1 WHERE token_hash = ?2", params![now, reset_token_hash(token)])?;
     let revoked = revoke_all_user_credentials(&tx, &user_id, now)?;
+    remove_passkeys(&tx, &user_id)?;
+    revoke_share_links(&tx, &user_id, now)?;
     tx.commit()?;
     Ok(ResetDone { user_id, revoked_devices: revoked.devices })
 }

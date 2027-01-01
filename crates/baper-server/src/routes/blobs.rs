@@ -33,14 +33,14 @@ fn s3_replication_semaphore() -> &'static Arc<Semaphore> {
 }
 
 pub(crate) fn blob_in_prefix(conn: &Connection, vault_id: &str, hash: &str, prefix: &str) -> AppResult<bool> {
-    let (exact, like) = sql_prefix_bounds(prefix);
+    let (exact, dir) = sql_prefix_bounds(prefix);
     Ok(conn.query_row(
         "SELECT EXISTS(
-            SELECT 1 FROM files WHERE vault_id = ?1 AND hash = ?2 AND (path = ?3 OR path LIKE ?4 ESCAPE '\\')
+            SELECT 1 FROM files WHERE vault_id = ?1 AND hash = ?2 AND (path = ?3 OR substr(path, 1, length(?4)) = ?4)
             UNION ALL
-            SELECT 1 FROM revisions WHERE vault_id = ?1 AND hash = ?2 AND (path = ?3 OR path LIKE ?4 ESCAPE '\\')
+            SELECT 1 FROM revisions WHERE vault_id = ?1 AND hash = ?2 AND (path = ?3 OR substr(path, 1, length(?4)) = ?4)
         )",
-        params![vault_id, hash, exact, like],
+        params![vault_id, hash, exact, dir],
         |r| r.get(0),
     )?)
 }
@@ -248,6 +248,23 @@ pub async fn check_missing_blobs(
     Ok(Json(MissingBlobsResponse { missing }))
 }
 
+/// Bytes of blobs the vault uploaded but has not committed. Chunks of a committed composed
+/// blob are in use, not pending: only the composed hash itself is ever marked `committed`.
+pub(crate) fn uncommitted_blob_bytes(conn: &Connection, vault_id: &str) -> AppResult<i64> {
+    Ok(conn.query_row(
+        "SELECT COALESCE(SUM(b.raw_size), 0)
+         FROM vault_blobs vb
+         JOIN blobs b ON b.hash = vb.hash
+         WHERE vb.vault_id = ?1 AND vb.committed = 0
+           AND NOT EXISTS (
+               SELECT 1 FROM blob_chunks bc
+               JOIN vault_blobs parent ON parent.vault_id = bc.vault_id AND parent.hash = bc.hash
+               WHERE bc.vault_id = vb.vault_id AND bc.chunk_hash = vb.hash AND parent.committed = 1)",
+        [vault_id],
+        |r| r.get(0),
+    )?)
+}
+
 /// Enforce `max_pending_blob_bytes` (active partial uploads + uncommitted vault blobs).
 pub(crate) fn check_pending_upload_quota(
     conn: &Connection,
@@ -260,14 +277,7 @@ pub(crate) fn check_pending_upload_quota(
     }
     let active_uploads: i64 =
         conn.query_row("SELECT COALESCE(SUM(size), 0) FROM uploads WHERE vault_id = ?1", [vault_id], |r| r.get(0))?;
-    let uncommitted_blobs: i64 = conn.query_row(
-        "SELECT COALESCE(SUM(b.raw_size), 0)
-         FROM vault_blobs vb
-         JOIN blobs b ON b.hash = vb.hash
-         WHERE vb.vault_id = ?1 AND vb.committed = 0",
-        [vault_id],
-        |r| r.get(0),
-    )?;
+    let uncommitted_blobs = uncommitted_blob_bytes(conn, vault_id)?;
     let used = active_uploads.saturating_add(uncommitted_blobs);
     let needed = incoming_bytes.max(0);
     if used.saturating_add(needed) > limit as i64 {

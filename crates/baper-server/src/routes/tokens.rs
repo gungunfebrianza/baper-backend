@@ -3,16 +3,18 @@
 use crate::auth::{generate_token, hash_token, vault_member_user_ids, verify_vault_role, AuthContext, ScopedAuth};
 use crate::db::{now_ms, now_secs};
 use crate::error::{AppError, AppResult};
+use crate::rate_limit::ClientIp;
 use crate::routes::blobs::{
     check_pending_upload_quota, load_blob_bytes, maybe_replicate_to_s3, record_blob, record_inline_blob,
 };
 use crate::routes::sync::{
     check_case_collision, fetch_file_or_purged, validate_meta, validate_write_path, vault_is_e2ee,
 };
+use crate::security::{self, kind, EventCtx};
 use crate::state::AppState;
 use crate::state_hash;
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use baper_sync_proto::paths::case_fold_key;
 use baper_sync_proto::{
@@ -24,6 +26,8 @@ use rusqlite::{params, OptionalExtension};
 /// `POST /v1/auth/tokens` — create a scoped Personal Access Token (`bpt_...`).
 pub async fn create_token(
     State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
     auth: AuthContext,
     Json(req): Json<CreateApiTokenRequest>,
 ) -> AppResult<(StatusCode, Json<CreateApiTokenResponse>)> {
@@ -43,6 +47,8 @@ pub async fn create_token(
     let token_hash = hash_token(&token);
     let id = uuid::Uuid::new_v4().to_string();
     let now = now_ms();
+    let user_id = auth.user_id.clone();
+    let ctx = EventCtx::from_request(&headers, &ip).device(Some(&auth.device_id), Some(&auth.device_name));
 
     let info = state
         .db
@@ -69,6 +75,7 @@ pub async fn create_token(
         })
         .await?;
 
+    security::record_event(&state, &user_id, kind::API_TOKEN_CREATED, ctx).await;
     Ok((StatusCode::CREATED, Json(CreateApiTokenResponse { token, info })))
 }
 

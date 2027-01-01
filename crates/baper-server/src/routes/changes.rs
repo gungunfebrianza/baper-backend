@@ -111,7 +111,7 @@ pub async fn list_changes(
             };
 
             let mut rows = if let Some(ref sp) = scope_prefix {
-                let (exact, like) = sql_prefix_bounds(sp);
+                let (exact, dir) = sql_prefix_bounds(sp);
                 if let Some(ref pref) = prefix {
                     let pref_like =
                         format!("{}%", pref.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
@@ -119,25 +119,25 @@ pub async fn list_changes(
                         "SELECT seq, path, rev, hash, size, mtime_ms, deleted, device_id, created_at, meta, prev_path, op
                          FROM changes
                          WHERE vault_id = ?1 AND seq > ?2
-                           AND (path = ?3 OR path LIKE ?4 ESCAPE '\\')
+                           AND (path = ?3 OR substr(path, 1, length(?4)) = ?4)
                            AND path LIKE ?5 ESCAPE '\\'
                          ORDER BY seq ASC
                          LIMIT ?6",
                     )?;
                     let rows = stmt
-                        .query_map(params![&vault_id, since, exact, like, pref_like, limit + 1], map_row)?
+                        .query_map(params![&vault_id, since, exact, dir, pref_like, limit + 1], map_row)?
                         .collect::<Result<Vec<_>, _>>()?;
                     rows
                 } else {
                     let mut stmt = conn.prepare_cached(
                         "SELECT seq, path, rev, hash, size, mtime_ms, deleted, device_id, created_at, meta, prev_path, op
                          FROM changes
-                         WHERE vault_id = ?1 AND seq > ?2 AND (path = ?3 OR path LIKE ?4 ESCAPE '\\')
+                         WHERE vault_id = ?1 AND seq > ?2 AND (path = ?3 OR substr(path, 1, length(?4)) = ?4)
                          ORDER BY seq ASC
                          LIMIT ?5",
                     )?;
                     let rows = stmt
-                        .query_map(params![&vault_id, since, exact, like, limit + 1], map_row)?
+                        .query_map(params![&vault_id, since, exact, dir, limit + 1], map_row)?
                         .collect::<Result<Vec<_>, _>>()?;
                     rows
                 }

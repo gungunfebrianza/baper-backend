@@ -206,19 +206,19 @@ pub async fn vault_activity(
                 })
             };
             let list = if let Some(ref sp) = scope_prefix {
-                let (exact, like) = sql_prefix_bounds(sp);
+                let (exact, dir) = sql_prefix_bounds(sp);
                 let mut stmt = conn.prepare_cached(
                     "SELECT c.seq, c.path, c.rev, c.deleted, c.device_id, c.created_at,
                             d.name, u.email, c.op, c.prev_path
                      FROM changes c
                      LEFT JOIN devices d ON d.id = c.device_id
                      LEFT JOIN users u ON u.id = d.user_id
-                     WHERE c.vault_id = ?1 AND (c.path = ?2 OR c.path LIKE ?3 ESCAPE '\\')
+                     WHERE c.vault_id = ?1 AND (c.path = ?2 OR substr(c.path, 1, length(?3)) = ?3)
                      ORDER BY c.seq DESC
                      LIMIT ?4",
                 )?;
                 let mut rows =
-                    stmt.query_map(params![&vault_id, exact, like, limit], map_row)?.collect::<Result<Vec<_>, _>>()?;
+                    stmt.query_map(params![&vault_id, exact, dir, limit], map_row)?.collect::<Result<Vec<_>, _>>()?;
                 for entry in &mut rows {
                     if let Some(ref pp) = entry.prev_path {
                         if !path_matches_prefix(pp, sp) {
