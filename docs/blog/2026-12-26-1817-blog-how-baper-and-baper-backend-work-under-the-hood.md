@@ -9,6 +9,8 @@
 > - **Part 2:** [5-Tier CAS Storage (`BZST`/`BRAW`/`BVIR`/Inline/S3), Zero-Knowledge E2EE, and Conflict-Free Merging](./2026-12-26-1818-blog-cas-storage-zero-knowledge-e2ee-and-conflict-free-merging.md)
 > - **Part 3:** [Realtime WebSockets, Defense-in-Depth Security, and Running on a 512 MB VPS](./2026-12-26-1819-blog-realtime-websockets-security-and-running-on-a-512mb-vps.md)
 
+> **Checked against the desktop app on 2027-01-02.** The server offers more than the app uses. This article now says so wherever the two differ; earlier versions described some server features as if the app already used them.
+
 ---
 
 ## Why We Built Both Sides of the Wire
@@ -32,7 +34,7 @@ So we built **`baper-backend`**: a single-binary Rust sync server (Axum + Tokio 
 ![Baper Desktop Application with Live Cloud Sync Inspector](./assets/baper-desktop-sync-ui.png)
 *Architectural UI mockup illustrating Baper's 3-pane Layout v2 workspace, synced PDF highlight callout, and live Cloud Sync Inspector.*
 
-In this first deep dive, we want to open the hood and walk you—as engineers talking to the community—through **how the Baper client application and `baper-backend` actually talk to each other, why they are connected the way they are, and what happens to every byte from the moment you hit `Cmd+S` until it lands on your other machine milliseconds later.**
+In this first deep dive, we want to open the hood and walk you—as engineers talking to the community—through **how the Baper client application and `baper-backend` actually talk to each other, why they are connected the way they are, and what happens to every byte from the moment you hit `Cmd+S` until it lands on your other machine.**
 
 ---
 
@@ -123,7 +125,7 @@ Inside a Baper project folder on disk, files fall into three tiers enforced by `
    - `.baper/state/*` (`pdf-highlights.json`, `bookmarks.json`, `flashcards.json`, `memory.json`, `learn.json`)
    - `.baper/templates/` and `.baper/packs/`
 2. **Opt-In Sync (`SyncRules::include_ai`)**
-   - `.baper/ai/`, `.baper/chats`, `.baper/prompts.jsonl`, `.baper/landings.jsonl`, `.baper/ai-templates.json` — off by default because AI chat logs can grow quickly, toggleable per vault in Baper settings.
+   - `.baper/ai/`, `.baper/chats`, `.baper/prompts.jsonl`, `.baper/landings.jsonl`, `.baper/ai-templates.json` — off by default because AI chat logs can grow quickly, toggleable per project in Baper settings.
    - Plus user-defined `.baperignore` rules using familiar `.gitignore` semantics (including `!negation` and anchored `/patterns`).
 3. **Hard-Excluded Everywhere (`is_always_excluded`) — Enforced on BOTH Client AND Server**
    - VCS & build directories: `.git/`, `.svn/`, `.hg/`, `node_modules/`, `target/`
@@ -131,13 +133,13 @@ Inside a Baper project folder on disk, files fall into three tiers enforced by `
    - Atomic-write temp files: `.tmp*`, `.baper-rename-*`
    - Machine-local Baper internals: `.baper/cache/`, `.baper/legacy-*`, or a bare `.baper` file
 
-Why enforce hard exclusions on the **server** too? Because if an older client or third-party script ever tries to commit `.git/HEAD` or `.baper/cache/index.db` into a non-E2EE vault, `baper-backend` rejects it immediately with `400 {"code": "path_excluded", "path": "..."}` rather than polluting every other device's vault. Clients can even query `GET /v1/sync-rules` at connect time to verify their local filter matches the server's `SyncRulesDocument` version.
+Why enforce hard exclusions on the **server** too? Because if an older client or third-party script ever tries to commit `.git/HEAD` or `.baper/cache/index.db` into a non-E2EE vault, `baper-backend` rejects it immediately with `400 {"code": "path_excluded", "path": "..."}` rather than polluting every other device's vault. A client can also query `GET /v1/sync-rules` to compare its filter with the server's `SyncRulesDocument`. The desktop app does not do this at run time; its tests use a copy of the server's rule cases instead.
 
 ---
 
 ## How Both Systems Connect: From "Sign In" to First Sync
 
-When a user opens **Baper → Settings → Cloud Sync**, types `https://sync.example.com`, and clicks **Sign In**, here is the exact wire dance that establishes a trusted, self-healing link between the app and `baper-backend`:
+When a user opens **Baper → Settings → Cloud Sync**, types `https://sync.example.com`, and clicks **Sign In**, here is the exact wire dance that establishes the link between the app and `baper-backend`:
 
 ### Step 1: Capability Discovery (`GET /healthz`)
 
@@ -162,15 +164,15 @@ Before sending credentials or assuming protocol features, Baper calls `GET /heal
 }
 ```
 
-Why is this feature-flag list so important? Because **we ship desktop updates and server updates independently**. By inspecting `features` once on connect:
-- If `zstd_wire` is advertised, Baper sends `Accept-Encoding: zstd` on JSON endpoints (`/manifest`, `/changes`, `/history`) and saves 70–85% bandwidth on large metadata pulls.
-- If `virtual_compose` and `chunked_blobs` are advertised, Baper slices large PDFs/videos into content-defined chunks and uploads only changed chunks.
-- If `blob_batch` is advertised, Baper bundles dozens of tiny Markdown notes into a single `POST /blobs/batch-put` / `batch-get` HTTP round-trip instead of firing 80 individual `PUT`s.
-- If `password_reset_email` is present, Baper shows *"Email me a reset code"* in the login dialog; if absent (server has no SMTP relay), Baper shows *"Ask your server admin for a reset token"*.
+Why is this feature-flag list so important? Because **we ship desktop updates and server updates independently**. A client can inspect `features` and adapt. The desktop app does this for some of them:
+- If `chunked_blobs` is advertised, Baper cuts files of 4 MB and more into content-defined chunks and uploads only the chunks the vault lacks. Encrypted vaults do this only when **Send large files in pieces** is on.
+- If `client_meta` is advertised, Baper attaches a keyed fingerprint to revisions in encrypted vaults, so other devices can skip needless downloads.
+- `zstd_wire` (compressed JSON answers) and `blob_batch` (many small blobs in one request) are available to other clients; the desktop app does not use them yet.
+- If `password_reset_email` is present, Baper shows *"Email me a reset code"* in the login dialog; if absent (the server cannot send email), the server's administrator creates a reset code instead.
 
 ### Step 2: Authentication & Device Registration
 
-Baper supports **four** authentication paths depending on how the user signs in:
+The server supports **four** ways to sign in. The desktop app uses the first two; passkeys and pairing are ready on the server but not in the app yet:
 1. **Email + Password (+ optional TOTP / Recovery Code):** `POST /v1/auth/login` (Argon2id verification, bounded by a dedicated `argon2_sem` concurrency semaphore so a login burst can never starve SQLite).
 2. **One-Time Invite Registration:** `POST /v1/auth/register` with an invite token generated by CLI (`baper-backend invite create`) or Admin API (`POST /v1/admin/invites`).
 3. **Passkeys (WebAuthn ES256 / EdDSA):** `POST /v1/auth/passkeys/login/start` → `finish`.
@@ -182,14 +184,14 @@ Every successful sign-in creates a row in the `devices` table and issues:
 
 ### Step 3: Linking a Local Folder to a Cloud Vault
 
-Once signed in, Baper lists vaults (`GET /v1/vaults`) or creates a new one (`POST /v1/vaults` with `Idempotency-Key`, choosing plaintext or `e2ee: true` with salt + check token + wrapped DEK).
+Once signed in, Baper lists vaults (`GET /v1/vaults`) or creates a new one (`POST /v1/vaults`, either standard or `e2ee: true` with a salt and a key check token).
 
-Baper stores the binding in its local sync state database:
-- `server_url`, `vault_id`, `device_id`
+Baper stores the binding in a local file, `sync.json` in the project's cache folder (account details are kept separately):
+- The linked vault and the project's sync settings
 - `last_seq`: the highest vault sequence number this device has fully applied locally
 - A local per-file sync index mapping every normalized relative `path` → `(rev, hash, size, mtime_ms)` representing the **base state** at the last clean sync.
 
-That local base-state table is what makes 3-way merging, offline edits, rename detection, and conflict-free convergence possible.
+That local base state is what makes 3-way merging, offline edits, rename detection, and conflict-free convergence possible.
 
 ---
 
@@ -216,11 +218,11 @@ sequenceDiagram
     App->>API: HEAD /v1/vaults/{id}/seq
     API-->>App: 204 X-Vault-Seq: 418, X-Vault-State-Hash: 9f4a...
     alt local last_seq < 418
-        App->>API: GET /v1/vaults/{id}/changes?since=415&limit=500 (Accept-Encoding: zstd)
+        App->>API: GET /v1/vaults/{id}/changes?since=415
         API->>DB: Read changes > 415 from WAL reader pool
         API-->>App: 200 { changes: [...], latest_seq: 418, state_hash: "9f4a..." }
-        App->>API: POST /v1/vaults/{id}/blobs/batch-get (or GET /blobs/{hash})
-        API-->>App: Decompressed / E2EE blob bytes
+        App->>API: GET /v1/vaults/{id}/blobs/{hash}
+        API-->>App: Blob bytes (encrypted in an E2EE vault)
         App->>FS: Atomic write (or 3-way Markdown / JSON state merge if locally dirty)
     end
     end
@@ -234,9 +236,7 @@ sequenceDiagram
 
     rect rgb(20, 45, 45)
     Note over App,DB: Phase 3 — Upload Missing Blobs (Adaptive Transport)
-    alt Small batch of notes
-        App->>API: POST /v1/vaults/{id}/blobs/batch-put
-    else Normal file
+    alt Normal file
         App->>API: PUT /v1/vaults/{id}/blobs/{h_new}
     else Large file (> threshold)
         App->>API: Resumable /uploads OR Chunked /blobs/compose (BVIR)
@@ -247,11 +247,11 @@ sequenceDiagram
 
     rect rgb(49, 28, 66)
     Note over App,DB: Phase 4 — Atomic Optimistic-Concurrency Commit
-    App->>API: POST /v1/vaults/{id}/commit (Idempotency-Key: uuid)<br/>{ ops: [{ op: "put", path: "notes/architecture.md", base_rev: 12, hash: h_new, size, mtime_ms }] }
+    App->>API: POST /v1/vaults/{id}/commit<br/>{ ops: [{ op: "put", path: "notes/architecture.md", base_rev: 12, hash: h_new, size, mtime_ms }] }
     API->>DB: BEGIN IMMEDIATE -> verify base_rev, authoritative size, quota -> bump seq=419 -> update rolling XOR state_hash -> COMMIT
     API-->>App: 200 { latest_seq: 419, state_hash: "c21e...", committed: [{ path, rev: 13, seq: 419 }] }
     API->>WS: Broadcast VaultChanged { vault_id, seq: 419, origin_device_id }
-    WS-->>App: (Ignored by origin device; wakes all other devices in <10ms!)
+    WS-->>App: (Ignored by origin device, other devices start a sync)
     end
 ```
 
@@ -266,11 +266,11 @@ If the sequence number matches the last one the client has seen, nothing new is 
 
 ### 2. Why Blobs Are Always Uploaded *Before* Committing Metadata
 In `baper-backend`, **metadata commits never carry file bytes** (except tiny RFC 6902 JSON patches and `/inbox` quick captures). Instead:
-1. Client checks `POST /v1/vaults/{id}/blobs/missing` with up to 1,000 SHA-256 hashes at once.
+1. Client checks `POST /v1/vaults/{id}/blobs/missing` with many SHA-256 hashes at once (the app sends up to 4,000).
 2. Only hashes not yet visible to that vault are uploaded.
 3. Because blobs are **content-addressed by SHA-256**:
-   - **Renaming or moving a 50 MB PDF uploads 0 bytes.** The `rename` op in `POST /commit` simply atomically tombstones `old_path` and creates `new_path` pointing at the existing `hash` (while recording `renamed_from` lineage so history follows the file across renames!).
-   - **Duplicating a template or reverting a file uploads 0 bytes.**
+   - **In a standard vault, renaming or moving a 50 MB PDF uploads 0 bytes.** (In an encrypted vault the contents are tied to the path, so the file is encrypted and uploaded again.) The `rename` op in `POST /commit` simply atomically tombstones `old_path` and creates `new_path` pointing at the existing `hash` (while recording `renamed_from` lineage so history follows the file across renames!).
+   - **Duplicating a template or reverting a file uploads 0 bytes** in a standard vault, as long as the server still has that content.
    - **Interrupted uploads never corrupt the vault.** Until `POST /commit` succeeds, uncommitted blobs sit invisible to other devices and are bounded by `max_pending_blob_bytes` (512 MiB default) and swept by GC if abandoned.
 
 ### 3. Why `POST /commit` Uses Optimistic Concurrency (`base_rev`) + `Idempotency-Key`
@@ -281,9 +281,9 @@ Inside a single SQLite `BEGIN IMMEDIATE` transaction, `baper-backend`:
 2. Verifies every op's `base_rev` matches the current DB revision. If **even one** op has a stale `base_rev`, the **entire transaction rolls back** and returns `409 Conflict` with exact `ConflictDetail` structs (current `server_rev`, `server_hash`, `server_deleted`, `server_mtime_ms`) so the client knows *precisely* what changed remotely.
 3. Verifies the **authoritative stored blob size** from the `blobs` table matches the client's declared `size` (preventing quota spoofing!).
 4. Checks both per-vault and per-account storage quotas (`507 quota_exceeded` with exact `QuotaInfo` numbers if exceeded).
-5. Atomically updates `files`, appends to `changes` and `revisions`, updates `vaults.latest_seq`, `live_files`, `live_bytes`, and the rolling XOR `state_hash`, and stores the serialized response in `idempotency_keys` (so if the Wi-Fi drops right as the `200 OK` response is in flight, the client's retry with the same `Idempotency-Key` receives an exact replay with `Idempotency-Replayed: true` instead of a false `409 Conflict`!).
+5. Atomically updates `files`, appends to `changes` and `revisions`, updates `vaults.latest_seq`, `live_files`, `live_bytes`, and the rolling XOR `state_hash`, and stores the serialized response in `idempotency_keys` (so if the Wi-Fi drops right as the `200 OK` response is in flight, the client's retry with the same `Idempotency-Key` receives an exact replay with `Idempotency-Replayed: true` instead of a false `409 Conflict`!). The desktop app does not send this key yet. It sends a commit again after a dropped connection or a `429`, `502`, `503`, or `504`, but not after a `500`, because that commit may already have been applied. Without the key, a repeat of a commit that did succeed is checked against `base_rev` like any other commit.
 
-Want to check before uploading gigabytes? Calling `POST /v1/vaults/{id}/commit?dry_run=true` runs that exact same validation inside a transaction and rolls it back, returning a `CommitPreflightResponse` listing any conflicts, missing blobs, or quota shortfalls before a single byte of blob upload starts!
+Want to check before uploading gigabytes? Calling `POST /v1/vaults/{id}/commit?dry_run=true` runs that exact same validation inside a transaction and rolls it back, returning a `CommitPreflightResponse` listing any conflicts, missing blobs, or quota shortfalls before a single byte of blob upload starts! The desktop app does not use it; its link preview compares the folder with the vault itself.
 
 ---
 
@@ -337,9 +337,9 @@ stateDiagram-v2
 
 ## Sparse Sync, Quick Capture, and Beyond Desktop
 
-Because the sync protocol separates **metadata** (`manifest` / `changes`), **blobs** (`CAS`), and **auth scopes** (`bpa_` vs `bpt_`), Baper clients aren't limited to full-vault desktop mirrors:
+Because the sync protocol separates **metadata** (`manifest` / `changes`), **blobs** (`CAS`), and **auth scopes** (`bpa_` vs `bpt_`), the server API can serve more than full-vault desktop mirrors. Scripts and other clients can use sparse sync and the inbox today; the desktop app itself syncs whole vaults:
 
-- **Sparse Sync (`?prefix=notes/work/`):** A mobile client or work laptop can pass `?prefix=...` to `GET /manifest`, `GET /changes`, `GET /export`, and `POST /restore-batch` to sync only a specific subfolder of a huge multi-gigabyte vault.
+- **Sparse Sync (`?prefix=notes/work/`):** A client can pass `?prefix=...` to `GET /manifest`, `GET /changes`, `GET /export`, and `POST /restore-batch` to sync only a specific subfolder of a huge multi-gigabyte vault.
 - **Quick-Capture Inbox (`POST /v1/vaults/{id}/inbox`):** An iOS Shortcut, Raycast extension, or CLI script holding an `inbox`-scoped Personal Access Token (`bpt_...`) restricted to `path_prefix: "inbox"` can send plain UTF-8 Markdown straight to `POST /inbox` (with optional `append: true` + `expected_rev` CAS!). The server hashes, stores (even disklessly in `blob_inline` for tiny notes!), commits, updates `state_hash`, fires webhooks, and pushes a WebSocket event so the note pops up inside Baper on your desktop in milliseconds.
 - **Multi-User Shared Vaults:** Vaults have a `vault_members` RBAC table (`owner`, `editor`, `viewer`), so teams or study groups can share a single vault with real-time WebSocket updates and activity feeds (`GET /activity`). The server can also store a wrapped E2EE key per member, although the desktop app does not use this yet.
 
@@ -347,9 +347,9 @@ Because the sync protocol separates **metadata** (`manifest` / `changes`), **blo
 
 ## Coming Up in Part 2
 
-In Part 1, we walked through how Baper and `baper-backend` connect, negotiate features, follow the `baper-sync-proto` contract, and stay converged via `seq`, `base_rev`, `Idempotency-Key`, and how the server's rolling XOR `state_hash` can reveal drift.
+In Part 1, we walked through how Baper and `baper-backend` connect, negotiate features, follow the `baper-sync-proto` contract, and stay converged via `seq` and `base_rev`, and how the server's rolling XOR `state_hash` can reveal drift.
 
 In **[Part 2: Under the Hood of Baper Sync — 5-Tier CAS Storage, Zero-Knowledge E2EE, and Conflict-Free Merging](./2026-12-26-1818-blog-cas-storage-zero-knowledge-e2ee-and-conflict-free-merging.md)**, we go even deeper into the storage and cryptography engine:
 - How our **5-tier blob engine** (`BZST`, `BRAW`, `BVIR` virtual chunk recipes with `O(log K)` range seeks, SQLite `blob_inline`, and S3 cold tier) works under the hood
 - How **Zero-Knowledge E2EE** (`BPRE2EE2` streaming AEAD) keeps file contents and names from the server, and what the server can still see
-- How **conflict-free JSON state mergers** (with tombstone dominance) and **3-way Markdown merging** eliminate conflicted copies for good.
+- How **JSON state merging** and **3-way Markdown merging** avoid most conflict copies.

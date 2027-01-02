@@ -9,6 +9,8 @@
 > - **Part 2 (You are here):** 5-Tier CAS Storage (`BZST`/`BRAW`/`BVIR`/Inline/S3), Zero-Knowledge E2EE, and Conflict-Free Merging
 > - **Part 3:** [Realtime WebSockets, Defense-in-Depth Security, and Running on a 512 MB VPS](./2026-12-26-1819-blog-realtime-websockets-security-and-running-on-a-512mb-vps.md)
 
+> **Checked against the desktop app on 2027-01-02.** The server offers more than the app uses. This article now says so wherever the two differ; earlier versions described some server features as if the app already used them.
+
 ---
 
 ## Why Storage, Cryptography, and Merging Are One Problem
@@ -68,7 +70,7 @@ And before any blob file is renamed into `<root>/<aa>/<hash>.zst`:
 3. An RAII `TempFileGuard` wraps every `.tmp/` path—if the client disconnects mid-upload or hits a timeout, dropping the async future deletes the temp file immediately.
 
 ### 2. Virtual Composed Blobs (`BVIR`) with `O(log K)` Range Seeks
-When a Baper client edits 1 page inside a 40 MB PDF, it doesn't re-upload 40 MB. Using `chunked_blobs`, the client splits the PDF into chunks (up to 4,096 chunks, max 8 MiB each), uploads only the 1 or 2 changed chunks via `PUT /blobs/{chunk_hash}`, and calls:
+When you change a small part of a 40 MB file, Baper doesn't have to re-upload 40 MB. Using `chunked_blobs`, the client splits the file into chunks (the server accepts up to 4,096 chunks of at most 8 MiB each), uploads only the chunks the vault lacks via `PUT /blobs/{chunk_hash}`, and calls:
 
 ```http
 POST /v1/vaults/{id}/blobs/compose
@@ -93,7 +95,7 @@ With `BAPER_VIRTUAL_COMPOSE=true` (on by default), `baper-backend` streams the c
 
 And records the chunk edges in `virtual_blob_chunks` so GC and `status` know those constituent chunks are pinned by any live vault referencing the composed blob!
 
-When another Baper device requests `GET /v1/vaults/{id}/blobs/{hash}` with `Range: bytes=25000000-25065535` (for example, jumping straight to page 140 of a PDF!), `VirtualReader::open_at` runs a **binary search (`O(log K)`)** over the cumulative chunk offsets, opens *only* chunk #5 at its exact intra-chunk offset, and streams the exact 64 KiB slice immediately!
+When a client requests `GET /v1/vaults/{id}/blobs/{hash}` with `Range: bytes=25000000-25065535`, `VirtualReader::open_at` runs a **binary search (`O(log K)`)** over the cumulative chunk offsets, opens *only* chunk #5 at its exact intra-chunk offset, and streams the exact 64 KiB slice immediately!
 
 ### 3. Vault-Scoped Visibility (`vault_blobs`) — Preventing Cross-Tenant Existence Oracles
 Global CAS deduplication is awesome for disk space, but naive global deduplication has a famous security flaw: if Alice uploads a confidential PDF with hash `H`, and Bob sends `POST /blobs/missing { hashes: [H] }` and gets back `missing: []`, Bob just proved that *someone on the server owns that exact confidential document*!
@@ -102,13 +104,13 @@ We close that oracle cleanly with the **`vault_blobs(vault_id, hash, created_at)
 - `POST /blobs/missing` and `GET /blobs/{hash}` ONLY answer "exists" if `(vault_id, hash)` is present in `vault_blobs`!
 - If Bob uploads `H` himself via `PUT /blobs/{H}`, the server hashes his upload stream to **prove possession** (`Sink::Discard`), verifies the digest matches `H`, stores zero duplicate bytes on disk, and only then grants `(bob_vault_id, H)` visibility in `vault_blobs`!
 
-### 4. Background Scrubber + Self-Healing `ws_repair`
+### 4. Background Scrubber and Repair Requests (`ws_repair`)
 Bit rot happens. Every 5 minutes, `baper-backend` runs a rotating slice of the blob store through `scrub::scrub_batch` (`BAPER_SCRUB_BLOBS_PER_HOUR = 360`), decompressing each blob and verifying both its SHA-256 digest and recorded `raw_size`.
 
 If a blob fails verification:
 1. It is atomically moved out of the live store into `<blobs>/.quarantine/<hash>.<timestamp>.zst`.
 2. An alert webhook (`blob_corrupt`) fires to the operator.
-3. Most importantly, **`broadcast_repair_requests`** pushes a **`WsEvent::RepairBlob { vault_id, hash }`** over WebSocket to every connected Baper client that belongs to a vault referencing that hash! Any desktop client that still holds a healthy local copy on disk automatically re-uploads it, healing the server store with zero human intervention.
+3. **`broadcast_repair_requests`** pushes a **`WsEvent::RepairBlob { vault_id, hash }`** over WebSocket to every connected Baper client that belongs to a vault referencing that hash! A client that understands this message can upload its healthy copy again. **The desktop app does not do this yet**, so for now the operator restores a damaged blob from a backup.
 
 ---
 
@@ -205,38 +207,35 @@ Plain XChaCha20-Poly1305 requires authenticating the whole buffer before releasi
 
 What happens when two offline laptops *both* edit the same file and Device B gets `409 Conflict` from `POST /v1/vaults/{id}/commit`?
 
-Instead of blindly creating `note (Conflict Copy 2026-12-26).md`, Baper pulls the remote revision and merges it with your local version on your device. The **`baper_sync_proto::merge`** module describes the approach; the desktop app has its own implementation:
+Baper pulls the remote revision and merges it with your local version **on your device**. The `baper_sync_proto::merge` module contains one version of these rules; the desktop app has its own, which works like this:
 
 ```mermaid
 flowchart TD
-    CONF["409 Conflict on Path P\n(Have: Base rev N, Local edits, Remote rev N+1)"] --> T{"What kind of file is P?"}
-    T -->|".baper/state/*.json\n(pdf-highlights, bookmarks,\nflashcards, memory, learn)"| JSON["LWW-Element-Set JSON Merger\nMerge objects/arrays by stable ID\nCompare updatedAt / deletedAt"]
-    JSON --> TOMB["Tombstone Dominance Rule:\nHigher timestamp wins;\non tie, deleted:true WINS\n(zero zombie resurrections!)"]
-    TOMB --> CLEAN["Auto-merged cleanly!\nRe-commit with base_rev = N+1"]
-
-    T -->|"Markdown / Plain Text\n(*.md, *.txt)"| MD["3-Way Line Merger\nmerge_text_three_way(base, local, remote)"]
-    MD --> MDQ{"Non-overlapping sections?"}
-    MDQ -->|"Yes (e.g. Section A vs Section B)"| CLEAN
-    MDQ -->|"No (same lines edited both sides)"| MARK["Insert explicit conflict markers\n<<<<<<< Local / ======= / >>>>>>> Remote\nSurface in Baper Conflict UI"]
-
-    T -->|"Binary file (PDF / PNG)"| BIN["Preserve both revisions\nKeep remote + save conflict copy\n(or let user pick via History UI)"]
+    CONF["Path P changed here<br/>and on another device"] --> T{"What kind of file is P?"}
+    T -->|"Known .baper state file<br/>(highlights, bookmarks, flashcards...)"| JSON["Merge item by item<br/>the newer item wins"]
+    JSON --> CLEAN["Write the merged file<br/>and commit it"]
+    T -->|"Note (.md, .txt, up to 2 MB)"| MD["3-way merge against<br/>the last synced version"]
+    MD --> MDQ{"Did everything merge?"}
+    MDQ -->|"Yes"| CLEAN
+    MDQ -->|"No, the same lines changed"| COPY["Keep both: cloud lines in the note,<br/>your full text in a conflict copy,<br/>with a review bar in the app"]
+    T -->|"Anything else (PDF, PNG...)"| BIN["Keep the cloud version in place<br/>and save yours as a conflict copy"]
 ```
 
-### Why Tombstone Dominance Matters for `.baper/state/*`
-Imagine you have 200 PDF highlights in `.baper/state/pdf-highlights.json`. On your MacBook, you delete highlight `#42` (recording `{ "id": "42", "deleted": true, "deletedAt": 1735200000000 }`). Meanwhile, your offline Linux laptop adds highlight `#201`.
+Nothing you wrote is discarded: when Baper cannot merge, your whole version is saved next to the note as `name (conflict from <computer> <date>).md`. It never writes `<<<<<<<` markers into your notes.
 
-A naive set-union merge would see `#42` still present on Linux and resurrect it as a **zombie highlight**! Our `merge_baper_state_json` implements **LWW-Element-Set semantics with tombstone dominance**:
-- Each highlight, bookmark, or spaced-repetition card is merged by its stable `id`.
-- For each `id`, the highest timestamp across `deletedAt`, `updatedAt`, `lastReview`, `reviewedAt`, `createdAt`, `ts` wins.
-- On an exact timestamp tie, **a tombstone (`deleted: true` / `deletedAt > 0`) always wins** so deletions never resurrect.
-- For `pdf-highlights.json`, non-empty `citekey` fields and notes are preserved across devices without losing edits.
+### Deletions in `.baper/state/*`
+Imagine 200 PDF highlights in `.baper/state/pdf-highlights.json`. You delete highlight `#42` on one laptop while another, offline, adds highlight `#201`. A merge that simply combines both lists sees `#42` on one side and brings it back.
+
+The protocol crate solves this with **tombstones**: a deleted item stays in the file marked `deleted: true` with a `deletedAt` time. The highest timestamp wins, and on an exact tie the deletion wins.
+
+**The desktop app's own merge does not handle tombstones yet.** It merges highlights by `id`, keeps the newer one, and preserves a note that only one side has. If both devices changed the file before syncing, an item deleted on one of them can come back.
 
 ### Server-Side Delta Patching (`CommitOp::Patch`), Time Machine & Portable Exports
-For non-E2EE vaults, `baper-backend` also exposes four power-user capabilities built directly on top of the revision log and unified blob store:
+The server API offers four more capabilities on top of the revision log and blob store. The desktop app uses file history, rename detection, and restoring from the cloud trash. Patch commits, server-side diff, point-in-time restore, and exports are available through the API only. Patches and diffs need a vault without E2EE:
 1. **RFC 6902 JSON Patch Commits (`CommitOp::Patch`):** Instead of re-uploading a 2 MB JSON state file after changing one field, clients can send a 150-byte `json_patch` op inside `POST /commit`! The server loads `base_hash`, applies the RFC 6902 patch, verifies the resulting SHA-256 matches `hash` and `size`, stores the resulting blob, and commits atomically (and `?dry_run=true` validates without writing any stray blob to disk!).
 2. **Server-Side Diff & Time Machine (`GET /diff`, `GET /manifest?at=<ms>`, `POST /restore-batch`):** Clients can ask the server for a line diff between any two revisions of a Markdown note, browse the exact vault snapshot at any Unix millisecond within `retention_days`, or atomically rewind an entire folder (`prefix`) back to a point in time with `dry_run: true` preview!
 3. **Rename Lineage (`renamed_from`):** When you rename `drafts/idea.md` → `published/post.md`, `GET /history?path=published/post.md` follows the `renamed_from` chain back through earlier revisions automatically.
-4. **True O(1)-RAM Portable Exports (`GET /v1/vaults/{id}/export?format=zip|tar.zst`):** Every user can export their entire vault (or a point-in-time snapshot `?at=<ms>` or subfolder `?prefix=...`) as a standard **ZIP64** archive (streaming Data Descriptors `flag 0x0808` + incremental CRC-32) or **POSIX ustar + PAX `.tar.zst`** stream—using constant memory even for multi-gigabyte vaults, hydrating cold S3 blobs and `BVIR` chunks on the fly, and failing fast if a blob is missing rather than silently producing a truncated archive!
+4. **True O(1)-RAM Portable Exports (`GET /v1/vaults/{id}/export?format=zip|tar.zst`):** Through the API, a user can export an entire vault (or a point-in-time snapshot `?at=<ms>` or subfolder `?prefix=...`) as a standard **ZIP64** archive (streaming Data Descriptors `flag 0x0808` + incremental CRC-32) or **POSIX ustar + PAX `.tar.zst`** stream—using constant memory even for multi-gigabyte vaults, hydrating cold S3 blobs and `BVIR` chunks on the fly, and failing fast if a blob is missing rather than silently producing a truncated archive!
 
 ---
 

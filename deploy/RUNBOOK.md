@@ -170,7 +170,7 @@ Put it on another disk if the VPS has one; it is on the same disk by default, wh
 against mistakes and corruption, not against losing the disk. That is what the offsite copy is
 for.
 
-### Offsite copy (set up once; nothing is configured on production yet)
+### Offsite copy (set up once)
 
 The image ships no rclone/restic, so run the upload **on the host** from cron, after the daily
 backup. `deploy/offsite-backup.sh` uploads `blobs/` first and then the databases, so an
@@ -229,7 +229,8 @@ problem.
 
 Quarterly, drill the **offsite** copy too: `rclone copy offsite:baper-backups/db /var/tmp/x`
 and `rclone copy offsite:baper-backups/blobs /var/tmp/x/blobs` (or `restic restore latest
---target /var/tmp/x`), then `restore-drill.sh --from /var/tmp/x[/opt/baper/backups]`.
+--target /var/tmp/x`), then `restore-drill.sh --from /var/tmp/x[/opt/baper/backups]`. With an rclone `crypt`
+remote, copy from `offsite-crypt:db` and `offsite-crypt:blobs` instead, and delete the decrypted copy afterwards.
 
 Restoring for real (server stopped, data volume replaced):
 

@@ -515,7 +515,7 @@ Findings are ordered by ID, not by rank. Severity, confidence, exposure and the 
 | Disposition | COMPLETE INTEGRATION |
 | Effort and reversibility | Medium; High |
 
-- **Description:** By default backups are written below the data directory on the same host. An offsite script and a post-backup hook exist but must be configured by hand. A failing hook is logged as an error without calling the alert webhook. The runbook records that no offsite copy was configured on production when it was written.
+- **Description:** By default backups are written below the data directory on the same host. An offsite script and a post-backup hook exist but must be configured by hand. A failing hook is logged as an error without calling the alert webhook. Each operator has to set this up; `docs/blog/` has a guide for Google Drive with rclone encryption.
 - **Paths and symbols:** `deploy/offsite-backup.sh`, `deploy/RUNBOOK.md`; `crates/baper-server/src/main.rs` (scheduled hook); `crates/baper-server/src/ops.rs`: `run_backup_hook`, `alert_if_configured`
 - **Evidence:** Hook error branch read: log only. Runbook text read.
 - **Counterevidence:** The present state of production is UNKNOWN; the runbook may be out of date. The CLI `backup --hook` path does return a distinct exit code.

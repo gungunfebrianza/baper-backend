@@ -9,6 +9,8 @@
 > - **Part 2:** [5-Tier CAS Storage (`BZST`/`BRAW`/`BVIR`/Inline/S3), Zero-Knowledge E2EE, and Conflict-Free Merging](./2026-12-26-1818-blog-cas-storage-zero-knowledge-e2ee-and-conflict-free-merging.md)
 > - **Part 3 (You are here):** Realtime WebSockets, Defense-in-Depth Security, and Running on a 512 MB VPS
 
+> **Checked against the desktop app on 2027-01-02.** The server offers more than the app uses. This article now says so wherever the two differ; earlier versions described some server features as if the app already used them.
+
 ---
 
 ## Turning Sync Into an Instant, Worry-Free Experience
@@ -17,7 +19,7 @@ A sync engine that works only on a 60-second polling timer feels sluggish. You h
 
 In this final part of our engineering series, we cover the three layers that make Baper + `baper-backend` feel **instant, trustworthy, and boringly reliable** on a small Linux VPS:
 
-1. **The Realtime Layer (`/v1/ws`):** Instant sync triggers, live presence, self-healing blob repair, cross-device handoff, webhooks, and deterministic reconnect semantics.
+1. **The Realtime Layer (`/v1/ws`):** Instant sync triggers, security notices, cross-device handoff, webhooks, and clear reconnect rules.
 2. **Defense-in-Depth Security:** Compile-time Axum auth boundaries, Passkeys & TOTP, versioned at-rest secret encryption (`enc2:<kid>`) with zero-downtime key rotation, SSRF-pinned webhooks, and persistent multi-layer brute-force lockouts.
 3. **Production Engineering on a 512 MB VPS:** SQLite WAL concurrency, `mimalloc` memory control (~14 MB RSS in production!), read-only hardened containers, 7-second zero-compilation GHCR deploys, and automated monitoring + restore drills.
 
@@ -31,44 +33,43 @@ Instead of pushing full file payloads over WebSockets (which bloats memory and c
 
 | Event Type | Direction | Purpose |
 |---|---|---|
-| `hello` | Server → Client | Sent immediately on connect with `[{"vault_id", "seq"}, ...]` and `server_time` so the client instantly knows if it missed anything while offline. |
-| `vault_changed` | Server → Client | Broadcast to all vault members after every atomic commit/restore/inbox write (`vault_id`, `seq`, `origin_device_id`). The originating device ignores its own echo; peer devices pull `GET /changes?since=N` within milliseconds. |
-| `presence` | Client ↔ Server | Lightweight ephemeral presence (`ws_presence`): shows which device/member is actively editing which note in a shared vault, with zero SQLite writes. |
+| `hello` | Server → Client | Sent immediately on connect with `[{"vault_id", "seq"}, ...]` and `server_time` so a client knows at once if it missed anything. The desktop app does not read this message; it runs a catch-up sync after every connect instead. |
+| `vault_changed` | Server → Client | Broadcast to all vault members after every atomic commit/restore/inbox write (`vault_id`, `seq`, `origin_device_id`). The originating device ignores its own echo; the other devices start a sync. |
+| `presence` | Client ↔ Server | Lightweight ephemeral presence (`ws_presence`): which device or member is editing which note, with zero SQLite writes. The desktop app does not send or show it yet. |
 | `security_event` | Server → Client | Real-time push for new device sign-ins, password changes, 2FA toggles, or token revocations. |
-| `repair_blob` | Server → Client | Triggered by the background blob scrubber (`ws_repair`) when a corrupt or missing blob is quarantined; any connected client holding a healthy copy automatically heals the server. |
-| `resync` | Server → Client | Sent if a slow client's bounded broadcast channel lags and drops frames, telling the client to do a clean `GET /changes` catch-up rather than silently missing an event. |
+| `repair_blob` | Server → Client | Triggered by the background blob scrubber (`ws_repair`) when a corrupt or missing blob is quarantined; a client with a healthy copy can upload it again. The desktop app does not respond to it yet. |
+| `resync` | Server → Client | Sent if a slow client's bounded broadcast channel lags and drops frames, telling the client to catch up with `GET /changes`. The desktop app does not act on it; its regular sync, every five minutes while connected, catches up. |
 
 ### Deterministic Heartbeats & Close Codes
 
-Half-open TCP sockets are the #1 silent killer of desktop WebSocket clients (especially when laptops sleep or switch Wi-Fi networks). `baper-backend` enforces strict liveness and gives Baper clients **machine-readable close codes** defined in `baper-sync-proto`:
+Half-open TCP sockets are the #1 silent killer of desktop WebSocket clients (especially when laptops sleep or switch Wi-Fi networks). `baper-backend` enforces strict liveness and sends **machine-readable close codes** defined in `baper-sync-proto`. The desktop app does not read the codes. It reconnects after any close, and learns from the server's answer whether to refresh its token or sign out. The result is the same:
 
 ```mermaid
 stateDiagram-v2
     [*] --> Connecting: Connect WSS /v1/ws (Bearer bpa_...)
     Connecting --> Connected: 101 Switching Protocols
-    Connected --> Synced: Recv {"type":"hello", vaults:[{vault_id, seq}]}
+    Connected --> Synced: Catch-up sync after connecting
     Synced --> Synced: Server Ping (every 30s) <-> Pong (< 75s)
     Synced --> PullDelta: Recv vault_changed (origin != self)
     PullDelta --> Synced: GET /changes + blobs applied
-    Synced --> HealBlob: Recv repair_blob { hash }
-    HealBlob --> Synced: PUT /blobs/{hash} (self-healed!)
 
     Synced --> BackoffReconnect: Close 1001 Going Away (server deploy drain)\nor network drop / 75s timeout
-    Synced --> RefreshAndReconnect: Close 4002 Token Expired
-    Synced --> SignOut: Close 4001 Session Revoked\n(remote revoke / password reset / suspend)
+    Synced --> BackoffReconnect: Close 4001 Revoked or 4002 Token Expired
+    Connecting --> RefreshAndReconnect: 401 Unauthorized
+    RefreshAndReconnect --> SignOut: Refresh refused\n(remote revoke / password reset / suspend)
 
-    BackoffReconnect --> Connecting: Jittered RetryPolicy backoff
+    BackoffReconnect --> Connecting: Jittered backoff (1 s, up to 60 s)
     RefreshAndReconnect --> Connecting: POST /v1/auth/refresh -> new bpa_...
     SignOut --> [*]: Clear local tokens & notify user
 ```
 
 Notice how clean a production deployment feels to users:
 1. When the container receives `SIGTERM`, `main.rs` immediately flips `shutting_down = true` (so `/readyz` returns `503` to load balancers) and calls `ws.disconnect_all(1001, "server_restarting")`.
-2. Every connected Baper desktop client receives `1001 Going Away`, applies `baper_sync_proto::retry::RetryPolicy` jittered backoff (preventing a thundering herd), reconnects ~1–2 seconds later to the newly booted container, receives `hello`, and resumes seamlessly—without ever showing an error dialog.
+2. Every connected desktop app sees the connection close, waits a short random time (so that they do not all return at once), reconnects to the new container, and runs a catch-up sync.
 3. Conversely, if you click **Revoke Device** on your lost laptop from Baper Settings (or reset your password), `baper-backend` immediately fires `4001 Session Revoked` to that device's open sockets, cutting it off in real time instead of waiting for token expiry.
 
 ### Ecosystem Connectors Built on the Same Backbone
-Beyond desktop-to-desktop sync, `baper-backend` provides four high-leverage collaboration and automation primitives:
+Beyond desktop-to-desktop sync, `baper-backend` provides four collaboration and automation features. The desktop app uses handoff; share links, access tokens, and webhooks are available through the API:
 - **Multi-Device Reading/Editing Handoff (`GET/PUT /v1/vaults/{id}/handoff`, `GET /handoff/devices`):** Track your exact active document, cursor line, and scroll position per device so you can pick up reading a paper on your laptop right where your desktop left off.
 - **Public Read-Only Shares (`POST /v1/vaults/{id}/shares`, `GET /v1/shares/{token}`):** Publish a single note or folder via an unguessable share token with optional expiry and optional Argon2-protected password (`X-Share-Password`), plus scoped blob streaming (`/v1/shares/{token}/blobs/{hash}`).
 - **Scoped Personal Access Tokens (`bpt_...`):** Issue fine-grained API tokens locked to a single `vault_id`, a `role` (`viewer`, `editor`, or `inbox`), a `path_prefix` (e.g. `inbox`), and an expiration date—ideal for mobile quick-capture shortcuts, CI docs publishing, or automated research pipelines.
