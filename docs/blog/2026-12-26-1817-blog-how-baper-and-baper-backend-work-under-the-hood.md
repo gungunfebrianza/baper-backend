@@ -32,7 +32,7 @@ Early on, we tested every off-the-shelf file sync tool the community usually rea
 So we built **`baper-backend`**: a single-binary Rust sync server (Axum + Tokio + SQLite WAL + Content-Addressed Storage) designed to run comfortably inside a **512 MB Linux VPS**, speaking a purpose-built protocol designed together with the Baper app.
 
 ![Baper Desktop Application with Live Cloud Sync Inspector](./assets/baper-desktop-sync-ui.png)
-*Architectural UI mockup illustrating Baper's 3-pane Layout v2 workspace, synced PDF highlight callout, and live Cloud Sync Inspector.*
+*Architectural UI mockup illustrating Baper's 3-pane Layout v2 workspace, synced PDF highlight callout, and live Cloud Sync Inspector. It is not a screenshot: the app does not use the `Idempotency-Key`, compressed JSON answers, or tombstone merging shown here yet.*
 
 In this first deep dive, we want to open the hood and walk you—as engineers talking to the community—through **how the Baper client application and `baper-backend` actually talk to each other, why they are connected the way they are, and what happens to every byte from the moment you hit `Cmd+S` until it lands on your other machine.**
 

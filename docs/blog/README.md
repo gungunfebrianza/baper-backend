@@ -22,6 +22,6 @@ Deep-dive technical articles written by the Baper developers explaining how the 
 ## Visual Assets
 
 - [Baper + `baper-backend` Architecture Hero](./assets/baper-architecture-hero.png)
-- [Baper Desktop App with Live Cloud Sync Inspector](./assets/baper-desktop-sync-ui.png)
-- [5-Tier CAS Storage, Zero-Knowledge E2EE & Conflict-Free Merging](./assets/baper-cas-e2ee-merge.png)
+- [Baper Desktop App Mockup with Cloud Sync Inspector](./assets/baper-desktop-sync-ui.png)
+- [5-Tier CAS Storage, Zero-Knowledge E2EE & Conflict-Free Merging (protocol and server features)](./assets/baper-cas-e2ee-merge.png)
 - [Production VPS Terminal: GHCR Deploy, `doctor`, `monitor.sh` & `restore-drill.sh`](./assets/baper-vps-terminal-ops.png)

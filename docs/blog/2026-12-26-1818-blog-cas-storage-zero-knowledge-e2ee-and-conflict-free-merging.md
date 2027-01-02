@@ -3,6 +3,7 @@
 *Published: 2026-12-26 · Engineering Deep Dive (Part 2 of 3) · By the Baper Team*
 
 ![5-Tier CAS Storage, Zero-Knowledge E2EE, and Conflict-Free Merging](./assets/baper-cas-e2ee-merge.png)
+*The merging column shows the rules in the protocol crate. The desktop app has its own merge, described below, which does not handle tombstones yet.*
 
 > **Series Navigation**
 > - **Part 1:** [Architecture, the `baper-sync-proto` contract, Baper Layout v2, and the end-to-end sync handshake](./2026-12-26-1817-blog-how-baper-and-baper-backend-work-under-the-hood.md)
