@@ -652,7 +652,7 @@ Findings are ordered by ID, not by rank. Severity, confidence, exposure and the 
 - **Risk of modification:** Low.
 - **Risk of removal:** Not applicable.
 - **Required verification:** CI check comparing both lists; compose validation for all three files.
-- **Remediation (2027-01-02):** The three templates pass their whole env file to the container with `env_file`, so a new setting needs no template edit. Literal copies of defaults were removed or made overridable. Fixed on purpose: bind address, data and backup folders, and the mail relay in `vps-nginx.compose.yml`. Test `compose_templates_pass_every_setting`; CI validates all three files and checks that a value in the env file arrives. Needs Docker Compose 2.24. Both CI steps passed. Remaining: the live production compose file is unchanged.
+- **Remediation (2027-01-02):** The three templates pass their whole env file to the container with `env_file`, so a new setting needs no template edit. Literal copies of defaults were removed or made overridable. Fixed on purpose: bind address, data and backup folders. Test `compose_templates_pass_every_setting`; CI validates all three files and checks that a value in the env file arrives. Needs Docker Compose 2.24. Both CI steps passed. Remaining: the live production compose file is unchanged.
 
 ### EXT-017
 
@@ -1277,6 +1277,7 @@ Findings are ordered by ID, not by rank. Severity, confidence, exposure and the 
 - **Risk of modification:** Low: move values into the untracked environment file.
 - **Risk of removal:** Not applicable.
 - **Required verification:** Render the compose file with an example environment.
+- **Remediation (2027-01-02):** The production template takes its host name, mail settings and mail network from the untracked environment file; the blog and its pictures use an example address. Remaining: Git history still holds the old names, and the live production compose file is unchanged.
 
 ### EXT-037
 

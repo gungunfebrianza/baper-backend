@@ -262,7 +262,7 @@ When a laptop wakes from sleep or polls after a brief offline drop, it doesn't n
 - `X-Vault-Seq: 418`
 - `X-Vault-State-Hash: 9f4a...`
 
-If `X-Vault-Seq == local_last_seq` AND `X-Vault-State-Hash == local_state_hash`, the client knows with **cryptographic certainty** (256-bit digest) that its entire vault matches the server down to every single path, revision number, and content hash—in a single ~1 ms HTTP round-trip!
+If the sequence number matches the last one the client has seen, nothing new is waiting on the server, and a sync with no local changes ends there. The desktop app uses only the sequence number today. A client could also compare the state hash, as described below.
 
 ### 2. Why Blobs Are Always Uploaded *Before* Committing Metadata
 In `baper-backend`, **metadata commits never carry file bytes** (except tiny RFC 6902 JSON patches and `/inbox` quick captures). Instead:
@@ -287,7 +287,9 @@ Want to check before uploading gigabytes? Calling `POST /v1/vaults/{id}/commit?d
 
 ---
 
-## Self-Healing Convergence with Rolling XOR `vault_state_hash`
+## Detecting Silent Drift with Rolling XOR `vault_state_hash`
+
+> **Corrected 2027-01-02.** An earlier version of this section said that the desktop app compares this hash and repairs differences by itself. The server provides the hash, but the desktop app does not use it yet.
 
 One of our favorite engineering details in `baper-backend` is **`vault_state_hash`** (defined in `crates/baper-sync-proto/src/state_hash.rs` and persisted by `crates/baper-server/src/state_hash.rs`).
 
@@ -309,7 +311,7 @@ Because XOR is **commutative, associative, and its own inverse (`A ^ A = 0`)**:
 - Adding a file is O(1): `new_root = old_root ^ new_leaf`
 - Every `HEAD /seq`, `GET /manifest`, `GET /changes`, and `POST /commit` returns `state_hash`.
 
-If a Baper client's locally computed XOR digest ever disagrees with `X-Vault-State-Hash` while `local_seq == server_seq`, Baper immediately detects silent divergence in **O(1)** and triggers a targeted manifest reconciliation (`GET /manifest` with `ETag` + cursor pagination) to heal itself automatically—before the user ever notices!
+A client that keeps the same digest for its own copy can compare it with `X-Vault-State-Hash`. If the sequence numbers match but the hashes do not, something has drifted, and the client can fetch the full manifest (`GET /manifest`) to find out what. **The desktop app does not do this yet.** The diagram shows a sync cycle for a client that does:
 
 ```mermaid
 stateDiagram-v2
@@ -345,7 +347,7 @@ Because the sync protocol separates **metadata** (`manifest` / `changes`), **blo
 
 ## Coming Up in Part 2
 
-In Part 1, we walked through how Baper and `baper-backend` connect, negotiate features, follow the `baper-sync-proto` contract, and stay converged via `seq`, `base_rev`, `Idempotency-Key`, and rolling XOR `state_hash`.
+In Part 1, we walked through how Baper and `baper-backend` connect, negotiate features, follow the `baper-sync-proto` contract, and stay converged via `seq`, `base_rev`, `Idempotency-Key`, and how the server's rolling XOR `state_hash` can reveal drift.
 
 In **[Part 2: Under the Hood of Baper Sync — 5-Tier CAS Storage, Zero-Knowledge E2EE, and Conflict-Free Merging](./2026-12-26-1818-blog-cas-storage-zero-knowledge-e2ee-and-conflict-free-merging.md)**, we go even deeper into the storage and cryptography engine:
 - How our **5-tier blob engine** (`BZST`, `BRAW`, `BVIR` virtual chunk recipes with `O(log K)` range seeks, SQLite `blob_inline`, and S3 cold tier) works under the hood

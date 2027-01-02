@@ -34,6 +34,8 @@ cd /opt/baper
 diff docker-compose.yml src/deploy/vps-nginx.compose.yml
 cp docker-compose.yml docker-compose.yml.manual-$(date +%F)
 cp src/deploy/vps-nginx.compose.yml docker-compose.yml
+#    The template takes the host name and mail settings from .env. Before replacing the file, put
+#    BAPER_RP_ID, BAPER_MAIL_FROM, BAPER_MAIL_COMMAND and MAIL_NETWORK there (examples at its top).
 # 3. a private GHCR package needs a login (token with read:packages only)
 docker login ghcr.io -u <github-user>
 ```

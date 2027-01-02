@@ -1,5 +1,11 @@
 # Production stack on a VPS whose host nginx terminates TLS (see nginx/baper-backend.conf.example).
-# Mirrors the live /opt/baper/docker-compose.yml on laporin.sivad.web.id.
+#
+# Values that belong to one server live in /opt/baper/.env (chmod 600), not here:
+#   BAPER_RP_ID=sync.example.com          public HTTPS host name; passkeys fail without it
+#   BAPER_MAIL_FROM='Baper <noreply@example.com>'
+#   BAPER_MAIL_COMMAND='curl -sS --max-time 30 --url smtp://postfix:587 --mail-from noreply@example.com --mail-rcpt "$BAPER_MAIL_TO" --upload-file -'
+#   MAIL_NETWORK=mail_default             existing Docker network of the mail relay
+# Keep the single quotes: `$BAPER_MAIL_TO` must stay as written (the server sets it per message).
 #
 # Install as /opt/baper/docker-compose.yml with the server source (git archive) in /opt/baper/src.
 # The project name is pinned to "baper", so the data volume is `baper_baper_data` whatever the
@@ -20,7 +26,7 @@ services:
       dockerfile: deploy/Dockerfile
     container_name: baper-backend
     restart: unless-stopped
-    # Only the host nginx reaches the server (it proxies laporin.sivad.web.id -> 127.0.0.1:4100).
+    # Only the host nginx reaches the server (it proxies the public host name to 127.0.0.1:4100).
     ports:
       - "127.0.0.1:4100:8787"
     # Every BAPER_* setting in .env reaches the server (list: README.md). The entries below win
@@ -44,8 +50,6 @@ services:
       # JSON POST when a backup / integrity check fails (Slack/Discord/ntfy-compatible text).
       BAPER_ALERT_WEBHOOK: "${BAPER_ALERT_WEBHOOK:-}"
       BAPER_METRICS_TOKEN: "${BAPER_METRICS_TOKEN:-}"
-      # WebAuthn Relying Party ID for Passkeys (must match the public HTTPS host).
-      BAPER_RP_ID: "${BAPER_RP_ID:-laporin.sivad.web.id}"
       # 32-byte hex master key in /opt/baper/.env (chmod 600) for TOTP & webhook secrets at rest.
       # Keep an offline backup of this key alongside DB backups; use BAPER_PREVIOUS_SECRET_KEYS
       # + `baper-backend rekey-secrets` for zero-downtime rotation (see RUNBOOK.md).
@@ -58,12 +62,6 @@ services:
       BAPER_ADMIN_ALLOW: "${BAPER_ADMIN_ALLOW:-}"
       BAPER_INLINE_BLOB_MAX_BYTES: "${BAPER_INLINE_BLOB_MAX_BYTES:-0}"
       MALLOC_ARENA_MAX: "2"
-      # Mail (password reset codes, new-device notices) through the postfix relay of the
-      # sivad-messenger stack (network alias "postfix"; it relays for sender domain sivad.web.id).
-      # Edit the mail settings here; the env file does not override them.
-      # `$$` is compose's escape for `$`: the server sets BAPER_MAIL_TO for each message.
-      BAPER_MAIL_COMMAND: 'curl -sS --max-time 30 --url smtp://postfix:587 --mail-from noreply@sivad.web.id --mail-rcpt "$$BAPER_MAIL_TO" --upload-file -'
-      BAPER_MAIL_FROM: "Baper <noreply@sivad.web.id>"
     volumes:
       - baper_data:/var/lib/baper-backend
       # Must be writable by the container user (uid 999): sudo chown 999 /opt/baper/backups
@@ -83,11 +81,11 @@ services:
 
 networks:
   default: {}
-  # Joined only to reach the postfix relay; the network belongs to the sivad-messenger stack
+  # Joined only to reach the mail relay; the network belongs to another stack
   # (if that stack is recreated, re-run `docker compose up -d` here).
   mail:
     external: true
-    name: sivad-messenger_default
+    name: "${MAIL_NETWORK:-mail_default}"
 
 volumes:
   # -> docker volume "baper_baper_data" (project "baper"); holds baper.db and blobs/.

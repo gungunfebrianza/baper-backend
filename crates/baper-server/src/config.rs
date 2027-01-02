@@ -494,12 +494,10 @@ mod tests {
     fn compose_templates_pass_every_setting() {
         // Fixed by the template itself: they belong to its ports and volumes.
         let fixed = ["BAPER_BIND", "BAPER_DATA_DIR", "BAPER_BACKUP_DIR"];
-        // The mail relay is part of the network set up in this template.
-        let mail = ["BAPER_MAIL_COMMAND", "BAPER_MAIL_FROM"];
-        for (file, env_file, also_fixed) in [
-            ("deploy/docker-compose.yml", ".env", &[][..]),
-            ("deploy/vps-nginx.compose.yml", ".env", &mail[..]),
-            ("deploy/staging.compose.yml", ".env.staging", &[][..]),
+        for (file, env_file) in [
+            ("deploy/docker-compose.yml", ".env"),
+            ("deploy/vps-nginx.compose.yml", ".env"),
+            ("deploy/staging.compose.yml", ".env.staging"),
         ] {
             let text = repo_file(file);
             let lines: Vec<&str> = text.lines().map(str::trim).collect();
@@ -512,10 +510,7 @@ mod tests {
                 let known = ServerConfig::env_names().iter().any(|n| n == name);
                 assert!(known, "{file}: {name} is not a setting");
                 let reads_variable = value.contains(&format!("${{{name}:-"));
-                assert!(
-                    fixed.contains(&name) || also_fixed.contains(&name) || reads_variable,
-                    "{file}: {name} ignores the env file"
-                );
+                assert!(fixed.contains(&name) || reads_variable, "{file}: {name} ignores the env file");
             }
         }
     }
