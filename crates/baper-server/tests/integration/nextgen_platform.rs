@@ -1,4 +1,5 @@
-//! End-to-end integration tests covering all Next-Gen Platform improvements across Phases 1-4:
+//! Integration tests for the platform features, one test per behaviour; `*_setup` functions hold
+//! shared state. Features by original development phase:
 //! - Phase 1: authoritative blob sizes, hardened restore (quota/case/CAS), encrypted TOTP at rest,
 //!   refresh token theft detection, persisted LoginGuard, lock-free dry_run preflight.
 //! - Phase 2: virtual BVIR composed blobs + O(log K) range seek, zstd wire passthrough & JSON
@@ -113,14 +114,18 @@ async fn put_blob(ctx: &Ctx, vid: &str, data: &[u8]) -> String {
     h
 }
 
-#[tokio::test]
-async fn phase1_authoritative_sizes_hardened_restore_encrypted_totp_and_refresh_theft() {
+async fn integrity_setup() -> (Ctx, VaultInfo) {
     let ctx = setup_with(|c| {
         c.secret_key = Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into());
         c.default_vault_quota_bytes = Some(100);
     });
     let v = create_vault(&ctx, "Integrity", false).await;
+    (ctx, v)
+}
 
+#[tokio::test]
+async fn commit_rejects_size_that_differs_from_stored_blob() {
+    let (ctx, v) = integrity_setup().await;
     // 1. Authoritative blob size check prevents quota bypass via spoofed `size: 1`.
     let big = vec![b'A'; 120];
     let h_big = put_blob(&ctx, &v.id, &big).await;
@@ -134,7 +139,11 @@ async fn phase1_authoritative_sizes_hardened_restore_encrypted_totp_and_refresh_
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST, "{err}");
     assert!(err["error"].as_str().unwrap().contains("does not match stored blob size"));
+}
 
+#[tokio::test]
+async fn restore_enforces_case_collision_and_base_rev() {
+    let (ctx, v) = integrity_setup().await;
     // 2. Restore enforces case-collision, quota, and optional `base_rev` CAS.
     let small1 = b"hello world v1";
     let small2 = b"hello world v2";
@@ -195,7 +204,11 @@ async fn phase1_authoritative_sizes_hardened_restore_encrypted_totp_and_refresh_
     )
     .await;
     assert_eq!(st, StatusCode::CONFLICT, "{err}");
+}
 
+#[tokio::test]
+async fn totp_secret_is_encrypted_at_rest_and_still_verifies() {
+    let (ctx, _v) = integrity_setup().await;
     // 3. TOTP secret is stored encrypted (`enc2:<kid>:...`) in SQLite and still verifies on login!
     let (st, setup) = send_json(&ctx.app, Method::POST, "/v1/auth/2fa/setup", Some(&ctx.token), None).await;
     assert_eq!(st, StatusCode::OK);
@@ -213,7 +226,11 @@ async fn phase1_authoritative_sizes_hardened_restore_encrypted_totp_and_refresh_
     let (st, _) =
         send_json(&ctx.app, Method::POST, "/v1/auth/2fa/enable", Some(&ctx.token), Some(json!({"code": code}))).await;
     assert_eq!(st, StatusCode::OK);
+}
 
+#[tokio::test]
+async fn replayed_refresh_token_revokes_the_device() {
+    let (ctx, _v) = integrity_setup().await;
     // 4. Refresh token theft detection: replaying an older refresh token outside the 30s grace revokes the device.
     let old_refresh = ctx.refresh_token.clone();
     let (st, r1) =
@@ -235,7 +252,11 @@ async fn phase1_authoritative_sizes_hardened_restore_encrypted_totp_and_refresh_
     // The attacker's rotated access token is now dead too!
     let (st, _) = send_json(&ctx.app, Method::GET, "/v1/vaults", Some(&new_access), None).await;
     assert_eq!(st, StatusCode::UNAUTHORIZED);
+}
 
+#[tokio::test]
+async fn login_lockout_survives_restart() {
+    let (ctx, _v) = integrity_setup().await;
     // 5. LoginGuard persists lockouts across restarts.
     for _ in 0..5 {
         ctx.state.login_guard.record_failure("lock@baper.app", "203.0.113.55");
@@ -247,14 +268,18 @@ async fn phase1_authoritative_sizes_hardened_restore_encrypted_totp_and_refresh_
     assert!(fresh_guard.check("lock@baper.app", "203.0.113.55").is_err());
 }
 
-#[tokio::test]
-async fn phase2_virtual_compose_zstd_passthrough_batch_blobs_and_inline_tier() {
+async fn speed_setup() -> (Ctx, VaultInfo) {
     let ctx = setup_with(|c| {
         c.virtual_compose = true;
         c.inline_blob_max_bytes = 256;
     });
     let v = create_vault(&ctx, "Speed", false).await;
+    (ctx, v)
+}
 
+#[tokio::test]
+async fn virtual_compose_serves_ranges_without_duplicating_storage() {
+    let (ctx, v) = speed_setup().await;
     // 1. Virtual BVIR compose: zero storage duplication + O(log K) multi-chunk Range seek!
     let c1 = b"chunk-one-".repeat(1000); // 10,000 bytes
     let c2 = b"chunk-two-".repeat(1000); // 10,000 bytes
@@ -297,7 +322,11 @@ async fn phase2_virtual_compose_zstd_passthrough_batch_blobs_and_inline_tier() {
     .await;
     assert_eq!(st, StatusCode::PARTIAL_CONTENT);
     assert_eq!(slice, whole[9990..=20010]);
+}
 
+#[tokio::test]
+async fn zstd_upload_and_download_passthrough() {
+    let (ctx, v) = speed_setup().await;
     // 2. Zero-copy `Accept-Encoding: zstd` download passthrough & `Content-Encoding: zstd` upload!
     let compressible = b"# Large Repetitive Markdown Note\n".repeat(400);
     let h_comp = sha256_hex(&compressible);
@@ -326,7 +355,11 @@ async fn phase2_virtual_compose_zstd_passthrough_batch_blobs_and_inline_tier() {
     assert_eq!(hdrs.get(CONTENT_ENCODING).and_then(|v| v.to_str().ok()), Some("zstd"));
     assert!(wire_bytes.len() < compressible.len() / 2);
     assert_eq!(zstd::stream::decode_all(&wire_bytes[..]).unwrap(), compressible);
+}
 
+#[tokio::test]
+async fn small_blobs_are_stored_inline() {
+    let (ctx, v) = speed_setup().await;
     // 3. Inline micro-blob tier (<= 256 bytes) stored in `blob_inline` and served cleanly.
     let tiny = b"tiny inline note";
     let h_tiny = put_blob(&ctx, &v.id, tiny).await;
@@ -347,7 +380,11 @@ async fn phase2_virtual_compose_zstd_passthrough_batch_blobs_and_inline_tier() {
     .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(got_tiny, tiny);
+}
 
+#[tokio::test]
+async fn batch_blob_put_and_get() {
+    let (ctx, v) = speed_setup().await;
     // 4. Multiplexed `blobs/batch-put` and `blobs/batch-get` + JSON response zstd compression.
     let n1 = b"note one";
     let n2 = b"note two";
@@ -382,8 +419,7 @@ async fn phase2_virtual_compose_zstd_passthrough_batch_blobs_and_inline_tier() {
     assert_eq!(bg["missing"].as_array().unwrap().len(), 1);
 }
 
-#[tokio::test]
-async fn phase3_state_hash_self_heal_conflict_ux_rename_lineage_batch_restore_diff_handoff_pat_inbox() {
+async fn doc_history_setup() -> (Ctx, VaultInfo, &'static [u8], &'static [u8], String, String) {
     let ctx = setup_with(|_| {});
     let v = create_vault(&ctx, "UXVault", false).await;
 
@@ -411,7 +447,12 @@ async fn phase3_state_hash_self_heal_conflict_ux_rename_lineage_batch_restore_di
     )
     .await;
     assert_eq!(st, StatusCode::OK);
+    (ctx, v, v1, v2, h1, h2)
+}
 
+#[tokio::test]
+async fn seq_reports_vault_state_hash() {
+    let (ctx, v, _v1, _v2, _h1, _h2) = doc_history_setup().await;
     // HEAD /seq returns rolling `X-Vault-State-Hash` matching recomputed root!
     let (st, hdrs, _) =
         send(&ctx.app, Method::HEAD, &format!("/v1/vaults/{}/seq", v.id), Some(&ctx.token), &[], Body::empty()).await;
@@ -420,7 +461,11 @@ async fn phase3_state_hash_self_heal_conflict_ux_rename_lineage_batch_restore_di
     let recomputed =
         ctx.state.db.with_read_conn(|c| baper_server::state_hash::recompute_vault_state_hash(c, &v.id)).unwrap();
     assert_eq!(wire_sh, recomputed);
+}
 
+#[tokio::test]
+async fn commit_conflict_reports_current_version() {
+    let (ctx, v, v1, _v2, h1, _h2) = doc_history_setup().await;
     // Conflicting commit from base_rev=1 returns enriched ConflictDetail.
     let (st, conf) = send_json(
         &ctx.app,
@@ -434,7 +479,11 @@ async fn phase3_state_hash_self_heal_conflict_ux_rename_lineage_batch_restore_di
     assert_eq!(conf["conflicts"][0]["base_hash"], h1);
     assert_eq!(conf["conflicts"][0]["current_device_name"], "MacBook-Pro");
     assert_eq!(conf["conflicts"][0]["current_meta"], "m2");
+}
 
+#[tokio::test]
+async fn text_diff_between_revisions() {
+    let (ctx, v, _v1, _v2, _h1, _h2) = doc_history_setup().await;
     // Server-side unified diff between rev 1 and rev 2.
     let (st, diff) = send_json(
         &ctx.app,
@@ -448,7 +497,11 @@ async fn phase3_state_hash_self_heal_conflict_ux_rename_lineage_batch_restore_di
     assert_eq!(diff["added_lines"], 2);
     assert_eq!(diff["removed_lines"], 1);
     assert!(diff["unified"].as_str().unwrap().contains("+Line 1 edited"));
+}
 
+#[tokio::test]
+async fn rename_history_activity_trash_usage_and_handoff_scenario() {
+    let (ctx, v, _v1, v2, _h1, h2) = doc_history_setup().await;
     // Rename lineage (`follow_renames=true`) traces history across renames!
     let (st, _) = send_json(
         &ctx.app,
@@ -529,7 +582,11 @@ async fn phase3_state_hash_self_heal_conflict_ux_rename_lineage_batch_restore_di
     assert_eq!(st, StatusCode::NO_CONTENT);
     let (_, devs) = send_json(&ctx.app, Method::GET, "/v1/auth/devices", Some(&ctx.token), None).await;
     assert_eq!(devs[0]["synced_seqs"][&v.id], 4);
+}
 
+#[tokio::test]
+async fn missing_blob_repair_request_is_broadcast() {
+    let (ctx, v, _v1, _v2, _h1, h2) = doc_history_setup().await;
     // Active WS RepairRequested broadcast on bit-rot detection!
     let mut sub = ctx.state.ws.subscribe(&ctx.user_id);
     let notified =
@@ -542,7 +599,11 @@ async fn phase3_state_hash_self_heal_conflict_ux_rename_lineage_batch_restore_di
         }
         other => panic!("expected RepairRequested, got {other:?}"),
     }
+}
 
+#[tokio::test]
+async fn inbox_token_captures_only_into_its_folder() {
+    let (ctx, v, _v1, _v2, _h1, _h2) = doc_history_setup().await;
     // Scoped Personal Access Token (`inbox` role restricted to `inbox/`) + `/inbox` capture!
     let (st, pat) = send_json(
         &ctx.app,
@@ -579,8 +640,7 @@ async fn phase3_state_hash_self_heal_conflict_ux_rename_lineage_batch_restore_di
     assert_eq!(cap["path"], "inbox/clip.md");
 }
 
-#[tokio::test]
-async fn phase4_s3_presign_shares_e2ee_snapshots_export_webhooks_pairing_passkeys_delta_patch_and_admin() {
+async fn platform_setup() -> (Ctx, VaultInfo) {
     let ctx = setup_with(|c| {
         c.admin_token = Some("super-secret-admin-token".into());
         c.s3_endpoint = Some("https://acct.r2.cloudflarestorage.com".into());
@@ -589,7 +649,12 @@ async fn phase4_s3_presign_shares_e2ee_snapshots_export_webhooks_pairing_passkey
         c.s3_secret_key = Some("SECRETTEST".into());
     });
     let v = create_vault(&ctx, "Platform", false).await;
+    (ctx, v)
+}
 
+#[tokio::test]
+async fn presigned_download_waits_for_s3_replication() {
+    let (ctx, v) = platform_setup().await;
     // 1. S3/R2 SigV4 presigned redirect is gated on `s3_synced = 1`:
     // Before S3 replication finishes (`s3_synced = 0`), `?redirect=presigned` serves 200 OK locally.
     let doc_bytes = br#"{"title":"v1","count":1}"#.to_vec();
@@ -626,6 +691,13 @@ async fn phase4_s3_presign_shares_e2ee_snapshots_export_webhooks_pairing_passkey
     assert_eq!(st, StatusCode::TEMPORARY_REDIRECT);
     let loc = hdrs.get(LOCATION).unwrap().to_str().unwrap();
     assert!(loc.contains("X-Amz-Signature=") && loc.contains("baper-cold") && loc.contains("blobs-raw/"), "{loc}");
+}
+
+#[tokio::test]
+async fn delta_patch_commits() {
+    let (ctx, v) = platform_setup().await;
+    let doc_bytes = br#"{"title":"v1","count":1}"#.to_vec();
+    let h_doc = put_blob(&ctx, &v.id, &doc_bytes).await;
 
     // 2. Delta-patch commits: `json_patch` AND `zstd_dict`!
     let (st, _) = send_json(
@@ -701,6 +773,22 @@ async fn phase4_s3_presign_shares_e2ee_snapshots_export_webhooks_pairing_passkey
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{zp_res}");
+}
+
+#[tokio::test]
+async fn vault_export_zip_and_tar() {
+    let (ctx, v) = platform_setup().await;
+    let thesis = b"thesis content";
+    let h_thesis = put_blob(&ctx, &v.id, thesis).await;
+    let (st, _) = send_json(
+        &ctx.app,
+        Method::POST,
+        &format!("/v1/vaults/{}/commit", v.id),
+        Some(&ctx.token),
+        Some(json!({"ops": [{"op":"put","path":"thesis.md","base_rev":0,"hash":h_thesis,"size":thesis.len(),"mtime_ms":1}]})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
 
     // 3. Streaming ZIP & tar.zst export!
     let (st, _, zip_bytes) = send(
@@ -728,6 +816,22 @@ async fn phase4_s3_presign_shares_e2ee_snapshots_export_webhooks_pairing_passkey
     assert_eq!(st, StatusCode::OK);
     let tar = zstd::stream::decode_all(&tar_zst[..]).unwrap();
     assert!(tar.windows(b"thesis.md".len()).any(|w| w == b"thesis.md"));
+}
+
+#[tokio::test]
+async fn share_link_password_and_view_limit() {
+    let (ctx, v) = platform_setup().await;
+    let thesis = b"thesis content";
+    let h_thesis = put_blob(&ctx, &v.id, thesis).await;
+    let (st, _) = send_json(
+        &ctx.app,
+        Method::POST,
+        &format!("/v1/vaults/{}/commit", v.id),
+        Some(&ctx.token),
+        Some(json!({"ops": [{"op":"put","path":"thesis.md","base_rev":0,"hash":h_thesis,"size":thesis.len(),"mtime_ms":1}]})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
 
     // 4. Capability Share Links (password-protected + view limit + public blob download).
     let (st, sh) = send_json(
@@ -767,7 +871,11 @@ async fn phase4_s3_presign_shares_e2ee_snapshots_export_webhooks_pairing_passkey
     )
     .await;
     assert_eq!(st, StatusCode::NOT_FOUND);
+}
 
+#[tokio::test]
+async fn encrypted_snapshots_and_key_rotation() {
+    let (ctx, _v) = platform_setup().await;
     // 5. Encrypted E2EE snapshots + O(1) KEK/DEK passphrase rotation!
     let ev = create_vault(&ctx, "ZeroKnowledge", true).await;
     let enc_snap = b"ciphertext-embedding-index";
@@ -804,7 +912,11 @@ async fn phase4_s3_presign_shares_e2ee_snapshots_export_webhooks_pairing_passkey
     .await;
     assert_eq!(st, StatusCode::OK, "{rot}");
     assert_eq!(rot["e2ee_key_version"], 2);
+}
 
+#[tokio::test]
+async fn webhooks_reject_private_targets() {
+    let (ctx, v) = platform_setup().await;
     // 6. SSRF-protected Vault Webhooks.
     let (st, _) = send_json(
         &ctx.app,
@@ -825,7 +937,11 @@ async fn phase4_s3_presign_shares_e2ee_snapshots_export_webhooks_pairing_passkey
     .await;
     assert_eq!(st, StatusCode::CREATED, "{wh}");
     assert!(wh["secret"].as_str().unwrap().starts_with("whsec_"));
+}
 
+#[tokio::test]
+async fn device_pairing_claims_tokens_once() {
+    let (ctx, _v) = platform_setup().await;
     // 7. Zero-knowledge QR Device Pairing (lookup + token-at-claim, no plaintext tokens in DB).
     let (st, ps) = send_json(
         &ctx.app,
@@ -874,7 +990,11 @@ async fn phase4_s3_presign_shares_e2ee_snapshots_export_webhooks_pairing_passkey
     // Second claim is gone (one-time wipe)!
     let (st, _) = send_json(&ctx.app, Method::GET, &format!("/v1/auth/pair/{pid}?code={code}"), None, None).await;
     assert_eq!(st, StatusCode::NOT_FOUND);
+}
 
+#[tokio::test]
+async fn passkey_registration_login_forgery_and_replay() {
+    let (ctx, _v) = platform_setup().await;
     // 8. Real Asymmetric Passkeys / WebAuthn (ES256 P-256 & EdDSA Ed25519) + replay & forgery rejection.
     let make_auth_data = |rp_id: &str, flags: u8, sign_count: u32| -> Vec<u8> {
         let mut ad = Vec::with_capacity(37);
@@ -1164,7 +1284,11 @@ async fn phase4_s3_presign_shares_e2ee_snapshots_export_webhooks_pairing_passkey
     .await;
     assert_eq!(st, StatusCode::OK, "{ed_tok}");
     assert!(ed_tok["access_token"].as_str().unwrap().starts_with("bpa_"));
+}
 
+#[tokio::test]
+async fn admin_api_status_users_invites_and_audit() {
+    let (ctx, _v) = platform_setup().await;
     // 9. Admin HTTP API: status, doctor, dynamic quota update, suspend/unsuspend, invites, audit log.
     let admin = Some("super-secret-admin-token");
     let (st, _) = send_json(&ctx.app, Method::GET, "/v1/admin/status", Some("wrong"), None).await;
@@ -1204,8 +1328,7 @@ async fn phase4_s3_presign_shares_e2ee_snapshots_export_webhooks_pairing_passkey
     assert!(actions.contains(&"create_invite") && actions.contains(&"update_user"), "{actions:?}");
 }
 
-#[tokio::test]
-async fn hardening_fixes_bvir_gc_pat_scoping_inline_diskless_export_pax_patch_dry_run_shares_backup_and_admin_cidr() {
+async fn two_vault_setup() -> (Ctx, VaultInfo, VaultInfo) {
     let ctx = setup_with(|c| {
         c.virtual_compose = true;
         c.inline_blob_max_bytes = 256;
@@ -1215,7 +1338,12 @@ async fn hardening_fixes_bvir_gc_pat_scoping_inline_diskless_export_pax_patch_dr
     });
     let va = create_vault(&ctx, "VaultA", false).await;
     let vb = create_vault(&ctx, "VaultB", false).await;
+    (ctx, va, vb)
+}
 
+#[tokio::test]
+async fn gc_keeps_virtual_chunks_used_by_another_vault() {
+    let (ctx, va, vb) = two_vault_setup().await;
     // --- Fix #1: Cross-vault BVIR virtual blob GC protection + downgrade_raw_blobs ---
     let c1 = b"virtual-chunk-A-".repeat(200);
     let c2 = b"virtual-chunk-B-".repeat(200);
@@ -1268,7 +1396,11 @@ async fn hardening_fixes_bvir_gc_pat_scoping_inline_diskless_export_pax_patch_dr
     assert!(dg.rewritten >= 1, "expected BVIR blob to be rewritten: {dg:?}");
     assert!(!baper_server::blobs::blob_file_is_virtual(&ctx.state.blobs.blob_path(&hw).unwrap()).unwrap());
     assert_eq!(ctx.state.blobs.get_bytes(&hw).await.unwrap(), whole);
+}
 
+#[tokio::test]
+async fn inline_blobs_pass_scrub_diff_export_and_restore_drill() {
+    let (ctx, _va, vb) = two_vault_setup().await;
     // --- Fix #12: Diskless inline micro-blobs pass scrub, diff, export, batch-get, and restore_drill ---
     let tiny1 = b"inline line 1\ninline line 2\n";
     let tiny2 = b"inline line 1\ninline line 2 edited\n";
@@ -1324,6 +1456,13 @@ async fn hardening_fixes_bvir_gc_pat_scoping_inline_diskless_export_pax_patch_dr
     )
     .unwrap();
     assert!(drill.ok, "restore drill failed: {:?}", drill.problems);
+}
+
+#[tokio::test]
+async fn export_handles_long_paths_and_inline_blobs() {
+    let (ctx, _va, vb) = two_vault_setup().await;
+    let tiny2 = b"inline line 1\ninline line 2 edited\n";
+    let ht2 = put_blob(&ctx, &vb.id, tiny2).await;
 
     // --- Fix #7: Export tar.zst with >110-byte path uses POSIX PAX header & zip streams inline blobs ---
     let long_path =
@@ -1362,6 +1501,13 @@ async fn hardening_fixes_bvir_gc_pat_scoping_inline_diskless_export_pax_patch_dr
     assert_eq!(st, StatusCode::OK);
     assert_eq!(&zip_raw[..4], b"PK\x03\x04");
     assert!(zip_raw.windows(tiny2.len()).any(|w| w == tiny2), "ZIP export missing diskless inline blob content");
+}
+
+#[tokio::test]
+async fn api_tokens_are_rejected_on_account_routes() {
+    let (ctx, _va, vb) = two_vault_setup().await;
+    let tiny2 = b"inline line 1\ninline line 2 edited\n";
+    let ht2 = put_blob(&ctx, &vb.id, tiny2).await;
 
     // --- Fix #3: Centralized PAT enforcement blocks PAT on all non-data routes ---
     let (st, pat_res) = send_json(
@@ -1386,6 +1532,19 @@ async fn hardening_fixes_bvir_gc_pat_scoping_inline_diskless_export_pax_patch_dr
         let (st, _) = send_json(&ctx.app, method, &uri, Some(&pat), body).await;
         assert_eq!(st, StatusCode::FORBIDDEN, "PAT should be forbidden on {uri}");
     }
+}
+
+#[tokio::test]
+async fn json_responses_are_zstd_compressed() {
+    let (ctx, _va, vb) = two_vault_setup().await;
+    let data = b"any content";
+    let h = put_blob(&ctx, &vb.id, data).await;
+    let ops: Vec<_> = (0..10)
+        .map(|i| json!({"op":"put","path":format!("{i}.md"),"base_rev":0,"hash":h,"size":data.len(),"mtime_ms":1}))
+        .collect();
+    let uri = format!("/v1/vaults/{}/commit", vb.id);
+    let (st, _) = send_json(&ctx.app, Method::POST, &uri, Some(&ctx.token), Some(json!({ "ops": ops }))).await;
+    assert_eq!(st, StatusCode::OK);
 
     // --- Fix #4: Zstd response compression on >= 1 KiB JSON responses ---
     let (st, hdrs, comp_body) = send(
@@ -1398,12 +1557,15 @@ async fn hardening_fixes_bvir_gc_pat_scoping_inline_diskless_export_pax_patch_dr
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    if hdrs.get(CONTENT_ENCODING).and_then(|v| v.to_str().ok()) == Some("zstd") {
-        let decoded = zstd::stream::decode_all(&comp_body[..]).unwrap();
-        let parsed: Value = serde_json::from_slice(&decoded).unwrap();
-        assert_eq!(parsed["vault_id"], vb.id);
-    }
+    assert_eq!(hdrs.get(CONTENT_ENCODING).and_then(|v| v.to_str().ok()), Some("zstd"));
+    let decoded = zstd::stream::decode_all(&comp_body[..]).unwrap();
+    let parsed: Value = serde_json::from_slice(&decoded).unwrap();
+    assert_eq!(parsed["vault_id"], vb.id);
+}
 
+#[tokio::test]
+async fn webhook_secret_is_encrypted_at_rest() {
+    let (ctx, _va, vb) = two_vault_setup().await;
     // --- Fix #8: Webhook secret is encrypted at rest (`enc2:<kid>:...`) when secret_key is set ---
     let (st, wh) = send_json(
         &ctx.app,
@@ -1421,7 +1583,11 @@ async fn hardening_fixes_bvir_gc_pat_scoping_inline_diskless_export_pax_patch_dr
         .with_read_conn(|c| Ok(c.query_row("SELECT secret FROM vault_webhooks WHERE id = ?1", [wh_id], |r| r.get(0))?))
         .unwrap();
     assert!(stored_sec.starts_with("enc2:"), "webhook secret should be encrypted at rest: {stored_sec}");
+}
 
+#[tokio::test]
+async fn patch_dry_run_and_stale_patch_write_no_blob() {
+    let (ctx, _va, vb) = two_vault_setup().await;
     // --- Fix #9: CommitOp::Patch dry_run validates without disk writes; stale base_rev writes no stray blob ---
     let j1 = br#"{"k":1}"#.to_vec();
     let j2 = br#"{"k":2}"#.to_vec();
@@ -1460,6 +1626,22 @@ async fn hardening_fixes_bvir_gc_pat_scoping_inline_diskless_export_pax_patch_dr
     .await;
     assert_eq!(st, StatusCode::CONFLICT);
     assert!(!ctx.state.blobs.exists(&hj2), "conflicting patch must NOT write stray blob to disk");
+}
+
+#[tokio::test]
+async fn shared_blob_range_etag_and_password_lockout() {
+    let (ctx, _va, vb) = two_vault_setup().await;
+    let tiny2 = b"inline line 1\ninline line 2 edited\n";
+    let ht2 = put_blob(&ctx, &vb.id, tiny2).await;
+    let (st, _) = send_json(
+        &ctx.app,
+        Method::POST,
+        &format!("/v1/vaults/{}/commit", vb.id),
+        Some(&ctx.token),
+        Some(json!({"ops": [{"op":"put","path":"notes/tiny.md","base_rev":0,"hash":ht2,"size":tiny2.len(),"mtime_ms":1}]})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
 
     // --- Fix #10: Shared blob Range + If-None-Match 304 + inline support + password brute-force lockout ---
     let (st, sh) = send_json(
@@ -1517,7 +1699,11 @@ async fn hardening_fixes_bvir_gc_pat_scoping_inline_diskless_export_pax_patch_dr
     )
     .await;
     assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
+}
 
+#[tokio::test]
+async fn admin_api_enforces_ip_allowlist() {
+    let (ctx, _va, _vb) = two_vault_setup().await;
     // --- Fix #14: Admin CIDR allowlist blocks disallowed IPs and allows configured CIDR ---
     let (st, _, _) = send(
         &ctx.app,
@@ -1536,6 +1722,22 @@ async fn hardening_fixes_bvir_gc_pat_scoping_inline_diskless_export_pax_patch_dr
         Some("adm-tok-123"),
         &[("x-forwarded-for", "198.51.100.42")],
         Body::empty(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn backup_fails_cleanly_on_missing_blob() {
+    let (ctx, va, _vb) = two_vault_setup().await;
+    let whole = b"stored on disk ".repeat(40);
+    let hw = put_blob(&ctx, &va.id, &whole).await;
+    let (st, _) = send_json(
+        &ctx.app,
+        Method::POST,
+        &format!("/v1/vaults/{}/commit", va.id),
+        Some(&ctx.token),
+        Some(json!({"ops": [{"op":"put","path":"big.bin","base_rev":0,"hash":hw,"size":whole.len(),"mtime_ms":1}]})),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
@@ -1558,8 +1760,7 @@ async fn hardening_fixes_bvir_gc_pat_scoping_inline_diskless_export_pax_patch_dr
     assert!(leaked_dbs.is_empty(), "incomplete backup must NOT publish an orphaned .db file: {leaked_dbs:?}");
 }
 
-#[tokio::test]
-async fn hardening_round2_pat_prefix_isolation_inline_heal_s3_config_export_dos_time_and_webhook_userinfo() {
+async fn scoped_folder_setup() -> (Ctx, VaultInfo, &'static [u8], String, String) {
     let ctx = setup_with(|c| {
         c.inline_blob_max_bytes = 256;
         c.admin_token = Some("adm-r2-tok".into());
@@ -1592,7 +1793,12 @@ async fn hardening_round2_pat_prefix_isolation_inline_heal_s3_config_export_dos_
     )
     .await;
     assert_eq!(st, StatusCode::OK);
+    (ctx, v, b_ok, h_ok, h_sib)
+}
 
+#[tokio::test]
+async fn scoped_token_does_not_match_sibling_folder() {
+    let (ctx, v, b_ok, h_ok, h_sib) = scoped_folder_setup().await;
     // --- Fix #1: Viewer PAT scoped to `path_prefix = "inbox"` (NO trailing slash) ---
     let (st, pat_res) = send_json(
         &ctx.app,
@@ -1671,7 +1877,11 @@ async fn hardening_round2_pat_prefix_isolation_inline_heal_s3_config_export_dos_
         })
         .unwrap();
     assert!(last_used.is_some());
+}
 
+#[tokio::test]
+async fn quarantined_blob_heals_on_zstd_upload() {
+    let (ctx, v, b_ok, h_ok, _h_sib) = scoped_folder_setup().await;
     // --- Fix #3: Quarantined inline blob heals cleanly when re-uploaded via Content-Encoding: zstd (disk path) ---
     ctx.state
         .db
@@ -1705,7 +1915,11 @@ async fn hardening_round2_pat_prefix_isolation_inline_heal_s3_config_export_dos_
             .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(healed, b_ok);
+}
 
+#[tokio::test]
+async fn scrub_skips_blobs_kept_only_in_s3() {
+    let (ctx, _v, _b_ok, h_ok, _h_sib) = scoped_folder_setup().await;
     // --- Fix #6: `scrub_batch` skips locally evicted blobs that are `s3_synced = 1` ---
     ctx.state.blobs.delete(&h_ok).unwrap();
     ctx.state
@@ -1718,7 +1932,11 @@ async fn hardening_round2_pat_prefix_isolation_inline_heal_s3_config_export_dos_
     let mut cur2 = String::new();
     let sc2 = baper_server::scrub::scrub_batch(&ctx.state.db, &ctx.state.blobs, &mut cur2, 100, false).unwrap();
     assert!(!sc2.missing.contains(&h_ok), "s3_synced blob must not be flagged missing: {sc2:?}");
+}
 
+#[tokio::test]
+async fn admin_lockout_is_per_ip() {
+    let (ctx, _v, _b_ok, _h_ok, _h_sib) = scoped_folder_setup().await;
     // --- Fix #7: Per-IP admin lockout does NOT lock out real admin on another IP ---
     for _ in 0..5 {
         let (st, _, _) = send(
@@ -1753,7 +1971,11 @@ async fn hardening_round2_pat_prefix_isolation_inline_heal_s3_config_export_dos_
     )
     .await;
     assert_eq!(st, StatusCode::OK);
+}
 
+#[tokio::test]
+async fn webhook_rejects_userinfo_in_url() {
+    let (ctx, v, _b_ok, _h_ok, _h_sib) = scoped_folder_setup().await;
     // --- Fix #10: Webhook rejects embedded userinfo credentials ---
     let (st, _) = send_json(
         &ctx.app,
@@ -1764,7 +1986,11 @@ async fn hardening_round2_pat_prefix_isolation_inline_heal_s3_config_export_dos_
     )
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
+}
 
+#[tokio::test]
+async fn passkey_registration_checks_type_and_origin() {
+    let (ctx, _v, _b_ok, _h_ok, _h_sib) = scoped_folder_setup().await;
     // --- Fix #2: WebAuthn registration rejects missing `type` and mismatched `origin` ---
     use p256::pkcs8::EncodePublicKey as _;
     let sk = p256::ecdsa::SigningKey::random(&mut rand::rngs::OsRng);
@@ -1810,8 +2036,7 @@ async fn hardening_round2_pat_prefix_isolation_inline_heal_s3_config_export_dos_
     assert_eq!(st, StatusCode::UNAUTHORIZED);
 }
 
-#[tokio::test]
-async fn hardening_round3_pat_endpoints_changes_pagination_inbox_hardening_inline_disk_heal_and_webauthn_ip() {
+async fn scoped_tokens_setup() -> (Ctx, VaultInfo, &'static [u8], String, String, i64, String, String) {
     let ctx = setup_with(|c| {
         c.inline_blob_max_bytes = 256;
         c.rp_id = "127.0.0.1".into();
@@ -1877,7 +2102,12 @@ async fn hardening_round3_pat_endpoints_changes_pagination_inbox_hardening_inlin
     )
     .await;
     let vw_pat = vw_pat_res["token"].as_str().unwrap().to_string();
+    (ctx, v, d1, h1, h_out, ts_after_v1, ed_pat, vw_pat)
+}
 
+#[tokio::test]
+async fn scoped_token_isolation_on_activity_usage_handoff_and_chunks() {
+    let (ctx, v, d1, h1, h_out, _ts_after_v1, ed_pat, vw_pat) = scoped_tokens_setup().await;
     // --- Fix #1: PAT isolation across activity, usage breakdown, handoff, snapshots, chunks ---
     let (st, act) =
         send_json(&ctx.app, Method::GET, &format!("/v1/vaults/{}/activity", v.id), Some(&ed_pat), None).await;
@@ -1911,7 +2141,11 @@ async fn hardening_round3_pat_endpoints_changes_pagination_inbox_hardening_inlin
     )
     .await;
     assert_eq!(st, StatusCode::FORBIDDEN);
+}
 
+#[tokio::test]
+async fn scoped_changes_paginate_with_prefix() {
+    let (ctx, v, _d1, _h1, _h_out, _ts_after_v1, ed_pat, _vw_pat) = scoped_tokens_setup().await;
     // --- Fix #3: GET /changes with BOTH scope_prefix="inbox" AND ?prefix=inbox/sub/&limit=1 ---
     let (st, ch) = send_json(
         &ctx.app,
@@ -1928,7 +2162,11 @@ async fn hardening_round3_pat_endpoints_changes_pagination_inbox_hardening_inlin
         "SQL pagination must apply both prefixes before LIMIT: {ch}"
     );
     assert_eq!(ch["changes"][0]["path"], "inbox/sub/target.md");
+}
 
+#[tokio::test]
+async fn scoped_batch_restore_stays_in_its_folder() {
+    let (ctx, v, _d1, _h1, _h_out, ts_after_v1, ed_pat, _vw_pat) = scoped_tokens_setup().await;
     // --- Fix #7: Point-in-time `restore-batch` without `prefix` scopes cleanly to PAT `path_prefix` ---
     let (st, br) = send_json(
         &ctx.app,
@@ -1942,7 +2180,11 @@ async fn hardening_round3_pat_endpoints_changes_pagination_inbox_hardening_inlin
     let restored_paths: Vec<&str> =
         br["restored"].as_array().unwrap().iter().map(|c| c["path"].as_str().unwrap()).collect();
     assert_eq!(restored_paths, vec!["inbox/a1.md"]);
+}
 
+#[tokio::test]
+async fn inbox_validates_meta_and_stores_inline() {
+    let (ctx, v, _d1, _h1, _h_out, _ts_after_v1, ed_pat, _vw_pat) = scoped_tokens_setup().await;
     // --- Fix #2: `/inbox` validates `meta` size and stores tiny notes disklessly in inline tier ---
     let huge_meta = "x".repeat(5000);
     let (st, _) = send_json(
@@ -1968,7 +2210,11 @@ async fn hardening_round3_pat_endpoints_changes_pagination_inbox_hardening_inlin
         !ctx.state.blobs.exists(h_clip),
         "tiny inbox capture should be diskless inline when inline_blob_max_bytes > 0"
     );
+}
 
+#[tokio::test]
+async fn inline_upload_heals_missing_blob_file() {
+    let (ctx, v, _d1, _h1, _h_out, _ts_after_v1, _ed_pat, _vw_pat) = scoped_tokens_setup().await;
     // --- Fix #4: `record_inline_blob` heals a missing/quarantined `'file'` blob into `blob_inline` ---
     let broken_bytes = b"was on disk, then lost";
     let h_broken = sha256_hex(broken_bytes);
@@ -1996,7 +2242,11 @@ async fn hardening_round3_pat_endpoints_changes_pagination_inbox_hardening_inlin
     .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(healed_bytes, broken_bytes);
+}
 
+#[tokio::test]
+async fn invalid_zstd_upload_leaves_no_temp_files() {
+    let (ctx, v, _d1, _h1, _h_out, _ts_after_v1, _ed_pat, _vw_pat) = scoped_tokens_setup().await;
     // --- Fix #5: Invalid `Content-Encoding: zstd` upload returns 400 and leaves zero `.zstin` temp files ---
     let bogus_hash = sha256_hex(b"never-decoded");
     let (st, _, _) = send(
@@ -2015,7 +2265,11 @@ async fn hardening_round3_pat_endpoints_changes_pagination_inbox_hardening_inlin
         .filter(|e| e.file_name().to_string_lossy().ends_with(".zstin"))
         .collect();
     assert!(leaked_zstin.is_empty(), "TempFileGuard must clean up .zstin on error: {leaked_zstin:?}");
+}
 
+#[tokio::test]
+async fn passkey_rp_id_ip_rejects_lookalike_origin() {
+    let (ctx, _v, _d1, _h1, _h_out, _ts_after_v1, _ed_pat, _vw_pat) = scoped_tokens_setup().await;
     // --- Fix #6: WebAuthn IP `rp_id = 127.0.0.1` rejects `evil.127.0.0.1` & burns mismatched register challenge ---
     use p256::pkcs8::EncodePublicKey as _;
     let sk = p256::ecdsa::SigningKey::random(&mut rand::rngs::OsRng);
@@ -2078,12 +2332,15 @@ async fn hardening_round3_pat_endpoints_changes_pagination_inbox_hardening_inlin
     assert_eq!(st, StatusCode::UNAUTHORIZED);
 }
 
-#[tokio::test]
-async fn hardening_round4_member_e2ee_key_atomic_vault_update_purge_state_hash_bvir_status_and_export_abort() {
-    let ctx = setup_with(|c| {
+fn virtual_compose_setup() -> Ctx {
+    setup_with(|c| {
         c.virtual_compose = true;
-    });
+    })
+}
 
+#[tokio::test]
+async fn member_reads_own_wrapped_vault_key() {
+    let ctx = virtual_compose_setup();
     // --- Fix #1a: Collaborator gets their own per-member `e2ee_wrapped_key` on GET /v1/vaults/{id} ---
     let collab_uid = create_user_sync(&ctx.state.db, "collab@baper.app", "correct horse battery", None).unwrap();
     let collab_dev = issue_device_sync(&ctx.state.db, &collab_uid, "Collab-PC", "linux", 3600, 7200).unwrap();
@@ -2115,7 +2372,11 @@ async fn hardening_round4_member_e2ee_key_atomic_vault_update_purge_state_hash_b
         send_json(&ctx.app, Method::GET, &format!("/v1/vaults/{ev_id}"), Some(&collab_dev.access_token), None).await;
     assert_eq!(st, StatusCode::OK, "{got_v}");
     assert_eq!(got_v["e2ee_wrapped_key"], "COLLAB_WRAPPED_KEY");
+}
 
+#[tokio::test]
+async fn vault_update_rolls_back_as_a_whole() {
+    let ctx = virtual_compose_setup();
     // --- Fix #1b: PATCH /v1/vaults/{id} rolls back `name`/`archived` when `e2ee_*` fails on plain vault ---
     let pv = create_vault(&ctx, "PlainOriginal", false).await;
     let (st, _) = send_json(
@@ -2132,6 +2393,12 @@ async fn hardening_round4_member_e2ee_key_atomic_vault_update_purge_state_hash_b
     assert_eq!(st, StatusCode::OK);
     assert_eq!(pv_after["name"], "PlainOriginal");
     assert_eq!(pv_after["archived"], false);
+}
+
+#[tokio::test]
+async fn purge_excluded_keeps_state_hash_exact() {
+    let ctx = virtual_compose_setup();
+    let pv = create_vault(&ctx, "PlainOriginal", false).await;
 
     // --- Fix #2: `ops::purge_excluded` keeps `vaults.state_hash` exact ---
     let keep_b = b"keep me";
@@ -2173,7 +2440,11 @@ async fn hardening_round4_member_e2ee_key_atomic_vault_update_purge_state_hash_b
         })
         .unwrap();
     assert_eq!(stored_sh, recomputed_sh, "purge_excluded must update vaults.state_hash");
+}
 
+#[tokio::test]
+async fn status_does_not_count_virtual_chunks_as_orphans() {
+    let ctx = virtual_compose_setup();
     // --- Fix #4: `ops::run_status` does NOT miscount cross-vault BVIR chunks as orphans ---
     let va = create_vault(&ctx, "BvirOrigin", false).await;
     let vb = create_vault(&ctx, "BvirConsumer", false).await;
@@ -2212,6 +2483,23 @@ async fn hardening_round4_member_e2ee_key_atomic_vault_update_purge_state_hash_b
         status.orphan_blobs, 0,
         "BVIR chunks referenced by live vault must NOT be counted as orphans: {status:?}"
     );
+}
+
+#[tokio::test]
+async fn export_aborts_when_a_blob_is_missing() {
+    let ctx = virtual_compose_setup();
+    let pv = create_vault(&ctx, "PlainOriginal", false).await;
+    let keep_b = b"keep me";
+    let h_keep = put_blob(&ctx, &pv.id, keep_b).await;
+    let (st, _) = send_json(
+        &ctx.app,
+        Method::POST,
+        &format!("/v1/vaults/{}/commit", pv.id),
+        Some(&ctx.token),
+        Some(json!({"ops": [{"op":"put","path":"notes/keep.md","base_rev":0,"hash":h_keep,"size":keep_b.len(),"mtime_ms":1}]})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
 
     // --- Fix #3: Streaming export aborts with stream error when a blob is missing instead of silently omitting ---
     ctx.state.blobs.delete(&h_keep).unwrap();
@@ -2248,6 +2536,12 @@ async fn hardening_round4_member_e2ee_key_atomic_vault_update_purge_state_hash_b
         resp_tar.into_body().collect().await.is_err(),
         "tar.zst export must fail stream when a referenced blob is missing"
     );
+}
+
+#[tokio::test]
+async fn password_reset_revokes_tokens_and_pairings() {
+    let ctx = virtual_compose_setup();
+    let vb = create_vault(&ctx, "VaultB", false).await;
 
     // --- Password reset revokes active PATs and in-flight device pairings, and rejects suspended accounts ---
     let (st, pat_r) = send_json(
@@ -2407,14 +2701,18 @@ async fn secret_key_versioning_and_rekey_rotation() {
     assert_eq!(ring2_only.decrypt(&wh_db).unwrap(), wh_plain);
 }
 
-#[tokio::test]
-async fn security_matrix_materialize_virtual_wal_checkpoint_and_migration_upgrade() {
-    // 1. AdminAuth + centralized credential revocation on suspend (revokes devices, PATs, and pairings).
-    let ctx = setup_with(|c| {
+fn admin_virtual_setup() -> Ctx {
+    setup_with(|c| {
         c.admin_token = Some("super-secret-admin-token-12345".into());
         c.virtual_compose = true;
         c.inline_blob_max_bytes = 256;
-    });
+    })
+}
+
+#[tokio::test]
+async fn suspending_a_user_revokes_all_credentials() {
+    let ctx = admin_virtual_setup();
+    // 1. AdminAuth + centralized credential revocation on suspend (revokes devices, PATs, and pairings).
     let v = create_vault(&ctx, "MatrixVault", false).await;
 
     // Issue a PAT and an in-flight pairing before suspending.
@@ -2475,6 +2773,12 @@ async fn security_matrix_materialize_virtual_wal_checkpoint_and_migration_upgrad
     assert_eq!(st, StatusCode::UNAUTHORIZED, "PAT must stay revoked after suspend+unsuspend");
     let (st, _) = send_json(&ctx.app, Method::GET, &format!("/v1/auth/pair/{p_id}?code={p_code}"), None, None).await;
     assert_eq!(st, StatusCode::NOT_FOUND, "pairing must be wiped on suspend");
+}
+
+#[tokio::test]
+async fn other_users_cannot_reach_a_vault() {
+    let ctx = admin_virtual_setup();
+    let v = create_vault(&ctx, "MatrixVault", false).await;
 
     // 2. Cross-user IDOR matrix: User B cannot touch User A's vault on any endpoint.
     let bob_id =
@@ -2496,6 +2800,12 @@ async fn security_matrix_materialize_virtual_wal_checkpoint_and_migration_upgrad
             "cross-user IDOR expected 403/404 on {uri}, got {st}"
         );
     }
+}
+
+#[tokio::test]
+async fn materialize_virtual_rewrites_virtual_and_inline_blobs() {
+    let ctx = admin_virtual_setup();
+    let v = create_vault(&ctx, "MatrixVault", false).await;
 
     // 3. `blobs materialize-virtual` rewrites both BVIR virtual blobs AND SQLite inline blobs to plain zstd.
     let fresh_owner =
@@ -2564,11 +2874,19 @@ async fn security_matrix_materialize_virtual_wal_checkpoint_and_migration_upgrad
     assert!(ctx.state.blobs.exists(&h_inline));
     assert_eq!(ctx.state.blobs.get_bytes(&h_vir).await.unwrap(), composed);
     assert_eq!(ctx.state.blobs.get_bytes(&h_inline).await.unwrap(), b"tiny inline content\n");
+}
 
+#[tokio::test]
+async fn wal_checkpoint_truncates() {
+    let ctx = admin_virtual_setup();
     // 4. WAL checkpoint truncate succeeds cleanly.
     let (busy, _, _) = ctx.state.db.checkpoint_truncate().unwrap();
     assert_eq!(busy, 0);
+}
 
+#[tokio::test]
+async fn old_database_upgrades_to_latest_schema() {
+    let _ctx = admin_virtual_setup();
     // 5. Schema migration upgrade test: pre-nextgen DB (001..009) upgrades cleanly to 011 and passes `doctor`.
     let up_dir = tempfile::tempdir().unwrap();
     let up_db_path = up_dir.path().join("baper.db");
@@ -2610,6 +2928,25 @@ async fn security_matrix_materialize_virtual_wal_checkpoint_and_migration_upgrad
     assert!(doc.ok, "doctor failed after 009->011 upgrade: {doc:?}");
     assert_eq!(doc.foreign_key_violations, 0);
     assert!(doc.migrations.iter().any(|m| m == "011_hardening_fixes"));
+}
+
+#[tokio::test]
+async fn encrypted_vault_rejects_patch_and_client_state_hash_matches() {
+    let ctx = admin_virtual_setup();
+    let v = create_vault(&ctx, "MatrixVault", false).await;
+    let fresh_owner =
+        baper_server::auth::issue_device_sync(&ctx.state.db, &ctx.user_id, "Owner2", "linux", 3600, 7200).unwrap();
+    let content = b"tiny inline content\n";
+    let h_inline = put_blob(&ctx, &v.id, content).await;
+    let (st, _) = send_json(
+        &ctx.app,
+        Method::POST,
+        &format!("/v1/vaults/{}/commit", v.id),
+        Some(&ctx.token),
+        Some(json!({"ops": [{"op":"put","path":"inbox/tiny.md","base_rev":0,"hash":h_inline,"size":content.len(),"mtime_ms":1}]})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
 
     // 6. E2EE vaults reject server-side `CommitOp::Patch` upfront with 400 Bad Request, and
     //    `baper_sync_proto::state_hash` matches the server's rolling XOR root.

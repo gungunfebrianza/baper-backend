@@ -1,4 +1,6 @@
-use crate::auth::{generate_token, hash_password, hash_token, issue_device_sync, verify_password, AuthContext};
+use crate::auth::{
+    dummy_password_hash, generate_token, hash_password, hash_token, issue_device_sync, verify_password, AuthContext,
+};
 use crate::db::{now_ms, now_secs};
 use crate::error::{AppError, AppResult, ErrorCode};
 use crate::rate_limit::{login_locked_error, ClientIp};
@@ -120,13 +122,16 @@ async fn login_inner(state: &AppState, email: String, req: LoginRequest) -> AppR
             })?;
 
             let Some((user_id, email_db, pw_hash, totp_secret, suspended_at)) = user else {
+                // Same work as for a real account, so response time does not reveal which exist.
+                verify_password(&password, dummy_password_hash());
                 return Err(AppError::unauthorized("invalid email or password"));
             };
-            if suspended_at.is_some() {
-                return Err(AppError::forbidden("account has been suspended"));
-            }
             if !verify_password(&password, &pw_hash) {
                 return Err(AppError::unauthorized("invalid email or password"));
+            }
+            // Only someone who knows the password learns that the account is suspended.
+            if suspended_at.is_some() {
+                return Err(AppError::forbidden("account has been suspended"));
             }
             if let Some(stored_secret) = totp_secret {
                 let Some(code) = totp_code else {

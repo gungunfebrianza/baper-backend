@@ -368,3 +368,120 @@ async fn credential_changes_record_security_events() {
     let kinds: Vec<_> = ev.as_array().unwrap().iter().map(|e| e["kind"].as_str().unwrap()).collect();
     assert_eq!(kinds, ["passkey_removed", "passkey_added", "api_token_created"]);
 }
+
+/// EXT-005: migration 010 left `state_hash` empty, and the next commit folded into an empty root.
+#[tokio::test]
+async fn state_hash_is_rebuilt_on_first_start_after_upgrade() {
+    let ctx = setup_with(|_| {});
+    let vid = create_vault(&ctx).await;
+    add_file(&ctx, &vid, "a.md", b"one").await;
+    ctx.state.db.with_conn(|c| Ok(c.execute("UPDATE vaults SET state_hash = ''", [])?)).unwrap();
+
+    let state = AppState::open((*ctx.state.config).clone()).unwrap();
+    let hashes = || {
+        state
+            .db
+            .with_read_conn(|c| {
+                let stored: String =
+                    c.query_row("SELECT state_hash FROM vaults WHERE id = ?1", [&vid], |r| r.get(0))?;
+                Ok((stored, baper_server::state_hash::recompute_vault_state_hash(c, &vid)?))
+            })
+            .unwrap()
+    };
+    let (stored, actual) = hashes();
+    assert_eq!(stored, actual, "after reopening");
+    add_file(&ctx, &vid, "b.md", b"two").await;
+    let (stored, actual) = hashes();
+    assert_eq!(stored, actual, "after the next commit");
+}
+
+/// EXT-006: opening a share used up its last view, so the file it listed could not be downloaded.
+#[tokio::test]
+async fn limited_share_allows_downloading_what_its_last_view_listed() {
+    for max_views in [1, 2] {
+        let ctx = setup_with(|_| {});
+        let vid = create_vault(&ctx).await;
+        let hash = add_file(&ctx, &vid, "a.md", b"shared").await;
+        let body = json!({"path": "a.md", "max_views": max_views});
+        let (st, v) = post(&ctx.app, &format!("/v1/vaults/{vid}/shares"), &ctx.token, body).await;
+        assert_eq!(st, StatusCode::CREATED, "{v}");
+        let uri = format!("/v1/shares/{}", v["token"].as_str().unwrap());
+        for _ in 0..max_views {
+            assert_eq!(get(&ctx.app, &uri, "").await.0, StatusCode::OK);
+            let (st, data) = send(&ctx.app, Method::GET, &format!("{uri}/blobs/{hash}"), "", false, vec![]).await;
+            assert_eq!((st, data.as_slice()), (StatusCode::OK, &b"shared"[..]), "max_views={max_views}");
+        }
+        assert_eq!(get(&ctx.app, &uri, "").await.0, StatusCode::NOT_FOUND, "views are used up");
+        // Expiry still ends downloads.
+        ctx.state.db.with_conn(|c| Ok(c.execute("UPDATE vault_shares SET expires_at = 1", [])?)).unwrap();
+        let (st, _) = send(&ctx.app, Method::GET, &format!("{uri}/blobs/{hash}"), "", false, vec![]).await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+    }
+}
+
+/// EXT-007: `"quota_bytes": null` answered 204 and changed nothing.
+#[tokio::test]
+async fn admin_can_set_keep_and_clear_a_user_quota() {
+    let ctx = setup_with(|c| c.admin_token = Some("adm-token-for-tests".into()));
+    let uri = format!("/v1/admin/users/{}", ctx.user_id);
+    let steps = [
+        (json!({"quota_bytes": 1000}), Some(1000)),
+        (json!({"suspended": false}), Some(1000)),
+        (json!({"quota_bytes": null}), None),
+    ];
+    for (body, expected) in steps {
+        let bytes = body.to_string().into_bytes();
+        let (st, _) = send(&ctx.app, Method::PATCH, &uri, "adm-token-for-tests", true, bytes).await;
+        assert_eq!(st, StatusCode::NO_CONTENT);
+        let quota: Option<i64> = ctx
+            .state
+            .db
+            .with_read_conn(|c| Ok(c.query_row("SELECT quota_bytes FROM users", [], |r| r.get(0))?))
+            .unwrap();
+        assert_eq!(quota, expected, "{body}");
+    }
+}
+
+/// EXT-034: a failed sign-in must not tell whether the account exists or is suspended.
+#[tokio::test]
+async fn failed_login_does_not_reveal_account_state() {
+    let ctx = setup_with(|_| {});
+    create_user_sync(&ctx.state.db, "suspended@baper.app", PASSWORD, None).unwrap();
+    ctx.state
+        .db
+        .with_conn(|c| Ok(c.execute("UPDATE users SET suspended_at = 1 WHERE email = 'suspended@baper.app'", [])?))
+        .unwrap();
+    let mut seen = Vec::new();
+    for email in [EMAIL, "nobody@baper.app", "suspended@baper.app"] {
+        let mut fastest = std::time::Duration::MAX;
+        for _ in 0..3 {
+            let body = json!({"email": email, "password": "wrong password", "device_name": "d", "platform": "p"});
+            let start = std::time::Instant::now();
+            let (st, v) = post(&ctx.app, "/v1/auth/login", "", body).await;
+            fastest = fastest.min(start.elapsed());
+            assert_eq!((st, &v["error"]), (StatusCode::UNAUTHORIZED, &json!("invalid email or password")), "{email}");
+        }
+        seen.push(fastest);
+    }
+    // Every case must pay for a password hash; skipping it is orders of magnitude faster.
+    assert!(seen[1] * 4 > seen[0] && seen[2] * 4 > seen[0], "{seen:?}");
+    // The owner of a suspended account still learns why sign-in fails.
+    let body = json!({"email": "suspended@baper.app", "password": PASSWORD, "device_name": "d", "platform": "p"});
+    assert_eq!(post(&ctx.app, "/v1/auth/login", "", body).await.0, StatusCode::FORBIDDEN);
+}
+
+/// EXT-037: a database error while resolving an item was reported as a skipped path.
+#[tokio::test]
+async fn batch_restore_skips_missing_revisions_but_fails_on_internal_errors() {
+    let ctx = setup_with(|_| {});
+    let vid = create_vault(&ctx).await;
+    add_file(&ctx, &vid, "a.md", b"one").await;
+    let uri = format!("/v1/vaults/{vid}/restore-batch");
+    let (st, v) = post(&ctx.app, &uri, &ctx.token, json!({"items": [{"path": "a.md", "rev": 99}]})).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["skipped"], json!(["a.md"]));
+
+    ctx.state.db.with_conn(|c| Ok(c.execute("UPDATE revisions SET size = 'broken'", [])?)).unwrap();
+    let (st, v) = post(&ctx.app, &uri, &ctx.token, json!({"items": [{"path": "a.md", "rev": 1}]})).await;
+    assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR, "{v}");
+}

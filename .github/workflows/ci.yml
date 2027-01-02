@@ -50,8 +50,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       # shellcheck is preinstalled on GitHub's Ubuntu runners.
-      - run: shellcheck -x deploy/*.sh
+      - run: shellcheck -x deploy/*.sh deploy/tests/*.sh
       - run: bash -n deploy/*.sh
+      - run: bash deploy/tests/deploy_test.sh
       - name: Compose files parse
         run: |
           mkdir -p src && touch .env

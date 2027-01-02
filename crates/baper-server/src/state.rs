@@ -42,6 +42,7 @@ impl AppState {
     pub fn open(config: ServerConfig) -> AppResult<Self> {
         std::fs::create_dir_all(&config.data_dir)?;
         let db = Db::open_with_readers(&config.db_path(), config.db_read_conns)?;
+        db.with_conn(crate::state_hash::backfill_missing_state_hashes)?;
         let blobs = BlobStore::open(&config.blobs_dir(), config.max_blob_bytes, config.zstd_level)?;
         let login_guard = LoginGuard::new(LoginGuardConfig::from_server(&config));
         let _ = login_guard.load_from_db(&db);

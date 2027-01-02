@@ -213,9 +213,6 @@ async fn load_and_verify_share(state: &AppState, token: &str, headers: &HeaderMa
     if rec.expires_at.is_some_and(|e| e <= now_s) {
         return Err(AppError::not_found("share link has expired"));
     }
-    if rec.max_views.is_some_and(|m| rec.view_count >= m) {
-        return Err(AppError::not_found("share link view limit reached"));
-    }
     if let Some(ref pw_hash) = rec.password_hash {
         let guard_key = format!("share:{}", rec.id);
         if let Err(block) = state.login_guard.check(&guard_key, ip) {
@@ -257,6 +254,9 @@ pub async fn get_public_share(
     headers: HeaderMap,
 ) -> AppResult<Json<PublicShareResponse>> {
     let rec = load_and_verify_share(&state, &token, &headers, &ip).await?;
+    if rec.max_views.is_some_and(|m| rec.view_count >= m) {
+        return Err(AppError::not_found("share link view limit reached"));
+    }
     let share_id = rec.id.clone();
     let vid = rec.vault_id.clone();
     let is_prefix = rec.is_prefix;
@@ -319,7 +319,8 @@ pub async fn get_public_share(
 
 /// `GET /v1/shares/{token}/blobs/{hash}` — public read-only download of a blob belonging to
 /// a live file covered by this capability share link (supports ETag `304`, `Range`, inline blobs,
-/// and S3 hydration).
+/// and S3 hydration). Listing the share is what counts as a view: a download belongs to the view
+/// that revealed the hash, so `max_views` does not block it. Expiry and revocation do.
 pub async fn download_shared_blob(
     State(state): State<AppState>,
     ClientIp(ip): ClientIp,

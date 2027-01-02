@@ -192,10 +192,15 @@ pub async fn admin_list_users(State(state): State<AppState>, _admin: AdminAuth) 
     Ok(Json(users))
 }
 
+/// Keep an explicit JSON `null` apart from an absent field: serde maps both to the outer `None`.
+fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<i64>>, D::Error> {
+    Option::deserialize(d).map(Some)
+}
+
 #[derive(Debug, Deserialize)]
 pub struct AdminUpdateUserRequest {
     /// Set to `Some(Some(bytes))` to set quota, `Some(None)` to clear (unlimited), `None` to leave unchanged.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present")]
     pub quota_bytes: Option<Option<i64>>,
     #[serde(default)]
     pub suspended: Option<bool>,

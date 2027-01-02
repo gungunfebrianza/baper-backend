@@ -547,10 +547,11 @@ pub async fn batch_restore(
                 auth.check_scope(&vault_id, VaultRole::Editor, Some(&path))?;
                 let (hash, size, meta) = match resolve_restore_target(&tx, &blobs_store, &vault_id, &path, item.rev) {
                     Ok(v) => v,
-                    Err(_) => {
+                    Err(e) if e.status().is_client_error() => {
                         skipped.push(path);
                         continue;
                     }
+                    Err(e) => return Err(e),
                 };
                 let cur = fetch_file_or_purged(&tx, &vault_id, &path)?;
                 // Skip if live file already has exact same content hash.

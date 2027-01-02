@@ -338,6 +338,13 @@ pub fn verify_password(password: &str, hash: &str) -> bool {
     Argon2::default().verify_password(password.as_bytes(), &parsed).is_ok()
 }
 
+/// Hash of a random password nobody knows, for spending the usual time on unknown accounts.
+pub fn dummy_password_hash() -> &'static str {
+    static HASH: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| hash_password(&generate_token("dummy")).unwrap_or_default());
+    &HASH
+}
+
 /// Create a user in SQLite (used by CLI `user add` and tests).
 pub fn create_user_sync(db: &Db, email: &str, password: &str, quota_bytes: Option<i64>) -> AppResult<String> {
     let email = email.trim().to_lowercase();

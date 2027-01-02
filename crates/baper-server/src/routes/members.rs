@@ -162,7 +162,7 @@ pub async fn remove_member(
             Ok(())
         })
         .await
-        .context("update_member: update role")?;
+        .context("remove_member: delete membership")?;
     Ok(StatusCode::NO_CONTENT)
 }
 
