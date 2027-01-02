@@ -57,7 +57,7 @@ Related documents: [FEATURES.md](FEATURES.md), [EXTERNALITIES.md](EXTERNALITIES.
 | --- | --- |
 | `cargo fmt --all -- --check` | Passed |
 | `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` | Passed |
-| `cargo test --workspace --locked --offline` | 174 passed, 0 failed at the baseline; 183 passed after the Phase 1 fixes |
+| `cargo test --workspace --locked --offline` | 174 passed, 0 failed at the baseline; 183 passed after Phase 1, 238 after Phase 2 |
 | Temporary probes for suspected defects | Eight defects reproduced; see the [recipes](EXTERNALITIES.md#reproduction-recipes) |
 | `cargo audit`, `shellcheck`, container build, compose validation | Not run: tools not installed |
 
@@ -704,7 +704,7 @@ Source paths below are relative to `crates/baper-server/src/`.
 | Reading handoff | `handoff_devices` | `handoff_state` (legacy) | [SYS-009](#sys-009) |
 | Metrics | Memory | None | [SYS-015](#sys-015) |
 
-**Duplicated or contradictory ownership.** Five writers change file state ([EXT-013](EXTERNALITIES.md#ext-013)). The `committed` flag is not set for chunks, so quota queries derive their state from the recipe ([EXT-003](EXTERNALITIES.md#ext-003)). The stored state hash can disagree with `files` after an upgrade ([EXT-005](EXTERNALITIES.md#ext-005)). Handoff is written twice ([EXT-019](EXTERNALITIES.md#ext-019)).
+**Duplicated or contradictory ownership.** Five writers change file state ([EXT-013](EXTERNALITIES.md#ext-013)). The `committed` flag is not set for chunks, so quota queries derive their state from the recipe ([EXT-003](EXTERNALITIES.md#ext-003)). The stored state hash repeats information held in `files` ([EXT-005](EXTERNALITIES.md#ext-005), fixed). Handoff is written twice ([EXT-019](EXTERNALITIES.md#ext-019)).
 
 ### State transitions
 
@@ -749,7 +749,7 @@ stateDiagram-v2
 | 9 | Handlers reject API tokens unless they opt in | Documented, enforced | `AuthContext` and `ScopedAuth` |
 | 10 | A path-scoped token sees only its path | Documented, enforced, tested | `sql_prefix_bounds`; `path_scoped_token_does_not_see_case_variant_folder`; [EXT-002](EXTERNALITIES.md#ext-002) |
 | 11 | Live counters equal the sum of live files | Enforced by triggers, tested | `live_byte_counters_follow_every_write_and_gc_repairs_drift` |
-| 12 | The state hash equals the hash of live files | Enforced on commit, **violated** after upgrade | [EXT-005](EXTERNALITIES.md#ext-005) |
+| 12 | The state hash equals the hash of live files | Enforced on commit and rebuilt when empty at startup, tested | [EXT-005](EXTERNALITIES.md#ext-005) |
 | 13 | The server never stores plaintext of encrypted vaults | Documented, partly enforceable | Server refuses patch and diff; it cannot prove that a client encrypted its data |
 | 14 | A published backup is complete | Inferred | Partial files are renamed last; [EXT-030](EXTERNALITIES.md#ext-030), [EXT-040](EXTERNALITIES.md#ext-040) |
 | 15 | A password reset ends all access by others | Enforced for sessions, tokens, passkeys and share links; tested | [EXT-004](EXTERNALITIES.md#ext-004) |

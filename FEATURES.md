@@ -53,7 +53,7 @@ Three dimensions have the same value for every feature:
 - **Operational: UNKNOWN.** The release workflow publishes an image for each push to `main`, and the runbook and blog describe a live server. Neither proves which version is running.
 - **Usage: UNKNOWN**, except for [FEAT-043](#feat-043) to [FEAT-046](#feat-046). For those, no non-test caller exists in this repository. The scope of that statement is this repository only.
 
-Integration tests here use the real router, a temporary SQLite database and real files. They are not called end-to-end because no client application takes part. On 2027-01-02, all 174 existing tests passed on Windows (97 unit, 77 integration), and 183 after the Phase 1 fixes added 9; Unix-only branches did not run.
+Integration tests here use the real router, a temporary SQLite database and real files. They are not called end-to-end because no client application takes part. On 2027-01-02, all 174 existing tests passed on Windows (97 unit, 77 integration), 183 after Phase 1, and 238 after Phase 2, mostly from splitting long tests; Unix-only branches did not run.
 
 ## Status matrix
 
@@ -161,7 +161,7 @@ Each table follows the trace from entry point through implementation, subsystem 
 | Data | `users`, `devices` |
 | Configuration | Token lifetimes (TOML only) |
 | Tests | security, nextgen_platform |
-| Known limitations | Account existence can be inferred |
+| Known limitations | Passkey sign-in start reveals accounts that have passkeys |
 | Externalities | [EXT-015](EXTERNALITIES.md#ext-015), [EXT-034](EXTERNALITIES.md#ext-034) |
 | Evidence | VERIFIED by tests and OBSERVED in code |
 
@@ -487,7 +487,7 @@ Each table follows the trace from entry point through implementation, subsystem 
 | Data | `vaults.state_hash` |
 | Configuration | None |
 | Tests | nextgen_platform, state_hash unit test |
-| Known limitations | Wrong after an upgrade until GC |
+| Known limitations | A wrong stored value is repaired by GC only |
 | Externalities | [EXT-005](EXTERNALITIES.md#ext-005) |
 | Evidence | VERIFIED by tests and OBSERVED in code |
 
@@ -689,7 +689,7 @@ Each table follows the trace from entry point through implementation, subsystem 
 | Data | `revisions` |
 | Configuration | Retention |
 | Tests | nextgen_platform |
-| Known limitations | Files created later are kept; errors become skipped items |
+| Known limitations | Files created later are kept |
 | Externalities | [EXT-008](EXTERNALITIES.md#ext-008), [EXT-013](EXTERNALITIES.md#ext-013), [EXT-024](EXTERNALITIES.md#ext-024), [EXT-037](EXTERNALITIES.md#ext-037) |
 | Evidence | VERIFIED by tests and OBSERVED in code |
 
@@ -763,7 +763,7 @@ Each table follows the trace from entry point through implementation, subsystem 
 | Data | `vault_shares` |
 | Configuration | None |
 | Tests | nextgen_platform |
-| Known limitations | `max_views=1` cannot be downloaded |
+| Known limitations | A view limit counts listings, not downloads |
 | Externalities | [EXT-004](EXTERNALITIES.md#ext-004), [EXT-006](EXTERNALITIES.md#ext-006), [EXT-014](EXTERNALITIES.md#ext-014), [EXT-020](EXTERNALITIES.md#ext-020), [EXT-024](EXTERNALITIES.md#ext-024), [EXT-031](EXTERNALITIES.md#ext-031) |
 | Evidence | VERIFIED by tests and OBSERVED in code |
 
@@ -983,7 +983,7 @@ Each table follows the trace from entry point through implementation, subsystem 
 | Data | `admin_audit_log` |
 | Configuration | `BAPER_ADMIN_TOKEN`, `BAPER_ADMIN_ALLOW` |
 | Tests | nextgen_platform |
-| Known limitations | User quota cannot be cleared; GC and scrub endpoints have no direct test |
+| Known limitations | GC and scrub endpoints have no direct test |
 | Externalities | [EXT-007](EXTERNALITIES.md#ext-007), [EXT-016](EXTERNALITIES.md#ext-016), [EXT-020](EXTERNALITIES.md#ext-020), [EXT-024](EXTERNALITIES.md#ext-024), [EXT-028](EXTERNALITIES.md#ext-028) |
 | Evidence | VERIFIED by tests and OBSERVED in code |
 
@@ -1198,8 +1198,8 @@ Each table follows the trace from entry point through implementation, subsystem 
 | Depends on | Docker, registry |
 | Data | Backups, image tags |
 | Configuration | Environment file |
-| Tests | None executed here |
-| Known limitations | No behavioural test |
+| Tests | `deploy/tests/deploy_test.sh` |
+| Known limitations | Tested with stubbed Docker only |
 | Externalities | [EXT-016](EXTERNALITIES.md#ext-016), [EXT-025](EXTERNALITIES.md#ext-025), [EXT-027](EXTERNALITIES.md#ext-027), [EXT-029](EXTERNALITIES.md#ext-029), [EXT-036](EXTERNALITIES.md#ext-036), [EXT-039](EXTERNALITIES.md#ext-039) |
 | Evidence | OBSERVED in files |
 
@@ -1350,7 +1350,7 @@ Journeys are reconstructed from the API and tests. Steps inside client applicati
 - **Start:** the vault holds a file to share.
 - **Capabilities:** [FEAT-034](#feat-034).
 - **Expected outcome:** the recipient opens the file within the limits that were set.
-- **Observed implementation:** password, expiry, listing and download work. A limit of one view prevents the download ([EXT-006](EXTERNALITIES.md#ext-006)).
+- **Observed implementation:** password, expiry, view limit, listing and download work ([EXT-006](EXTERNALITIES.md#ext-006), fixed).
 - **Failure conditions:** wrong password, expired, revoked or used-up link.
 - **Verification:** integration tests passed; the limit defect was reproduced.
 - **Uncertainty:** how clients present encrypted shares.

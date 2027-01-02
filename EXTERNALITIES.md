@@ -105,9 +105,9 @@ Findings are ordered by ID, not by rank. Severity, confidence, exposure and the 
 | [EXT-002](#ext-002) | Path-restricted access tokens match folder names case-insensitively | P1 | High | HIGH | Small | High | High | REFACTOR | REMEDIATED |
 | [EXT-003](#ext-003) | Chunks of committed files consume the pending-upload quota permanently | P1 | High | HIGH | Small to medium | High | High | REFACTOR | REMEDIATED |
 | [EXT-004](#ext-004) | Credential lifecycle is incomplete after password changes and resets | P1 | High | HIGH | Medium | Medium | High | REFACTOR | OPEN |
-| [EXT-005](#ext-005) | Vault state hash is wrong after upgrading an older database | P2 | Medium | HIGH | Small | High | Medium | REFACTOR | OPEN |
-| [EXT-006](#ext-006) | A share link limited to one view cannot be downloaded | P2 | Medium | HIGH | Small | High | Medium | REFACTOR | OPEN |
-| [EXT-007](#ext-007) | Admin API cannot clear a user quota | P2 | Low | HIGH | Small | High | Low | REFACTOR | OPEN |
+| [EXT-005](#ext-005) | Vault state hash is wrong after upgrading an older database | P2 | Medium | HIGH | Small | High | Medium | REFACTOR | REMEDIATED |
+| [EXT-006](#ext-006) | A share link limited to one view cannot be downloaded | P2 | Medium | HIGH | Small | High | Medium | REFACTOR | REMEDIATED |
+| [EXT-007](#ext-007) | Admin API cannot clear a user quota | P2 | Low | HIGH | Small | High | Low | REFACTOR | REMEDIATED |
 | [EXT-008](#ext-008) | Point-in-time rewind leaves later files in place | P2 | Medium | HIGH | Medium | High | Medium | INVESTIGATE | OPEN |
 | [EXT-009](#ext-009) | S3 cold tier replicates but never frees local space | P2 | Medium | HIGH | Large | High | Medium | COMPLETE INTEGRATION | OPEN |
 | [EXT-010](#ext-010) | S3 deletions can be lost or race with re-uploads | P3 | Medium | MEDIUM | Medium | Medium | Low | INVESTIGATE | INVESTIGATING |
@@ -124,7 +124,7 @@ Findings are ordered by ID, not by rank. Severity, confidence, exposure and the 
 | [EXT-021](#ext-021) | Overlapping blob format conversion commands | P4 | Low | MEDIUM | None | High | Low | RETAIN | OPEN |
 | [EXT-022](#ext-022) | External programs are required at run time | P3 | Medium | HIGH | Medium | Medium | Medium | INVESTIGATE | OPEN |
 | [EXT-023](#ext-023) | `tower` is a normal dependency but only tests use it | P4 | Low | HIGH | Small | High | Low | REFACTOR | OPEN |
-| [EXT-024](#ext-024) | Feature coverage is concentrated in very large tests | P2 | Medium | HIGH | Medium | High | High | REFACTOR | OPEN |
+| [EXT-024](#ext-024) | Feature coverage is concentrated in very large tests | P2 | Medium | HIGH | Medium | High | High | REFACTOR | REMEDIATED |
 | [EXT-025](#ext-025) | Operational scripts and external integrations have no behavioural tests | P2 | Medium | HIGH | Medium | High | High | COMPLETE INTEGRATION | OPEN |
 | [EXT-026](#ext-026) | Client-side modules have no consumer in this repository | P3 | Low | HIGH | Small | Medium | Medium | RETAIN | OPEN |
 | [EXT-027](#ext-027) | Operational documentation contradicts the code | P3 | Medium | HIGH | Small | High | Medium | DOCUMENT | OPEN |
@@ -137,7 +137,7 @@ Findings are ordered by ID, not by rank. Severity, confidence, exposure and the 
 | [EXT-034](#ext-034) | Responses reveal whether an account exists | P2 | Medium | MEDIUM | Small | High | Medium | REFACTOR | OPEN |
 | [EXT-035](#ext-035) | Development markers and a merged branch remain | P4 | Low | HIGH | Small | High | Low | REMOVE CANDIDATE | OPEN |
 | [EXT-036](#ext-036) | Repository templates contain operator-specific values | P3 | Low | HIGH | Small | High | Medium | ISOLATE | OPEN |
-| [EXT-037](#ext-037) | Batch restore hides internal errors | P3 | Medium | HIGH | Small | High | Medium | REFACTOR | OPEN |
+| [EXT-037](#ext-037) | Batch restore hides internal errors | P3 | Medium | HIGH | Small | High | Medium | REFACTOR | REMEDIATED |
 | [EXT-038](#ext-038) | Hand-written archive encoder | P4 | Low | HIGH | Medium | Medium | Low | RETAIN | OPEN |
 | [EXT-039](#ext-039) | A poisoned database lock needs a manual restart | P3 | High | MEDIUM | Small | High | Medium | INVESTIGATE | OPEN |
 | [EXT-040](#ext-040) | Backup copy trusts file size and may stop on a dead recipe | P3 | Medium | LOW | Medium | High | Medium | INVESTIGATE | INVESTIGATING |
@@ -283,7 +283,7 @@ Findings are ordered by ID, not by rank. Severity, confidence, exposure and the 
 | Field | Value |
 | --- | --- |
 | Category | 5. Architectural Drift |
-| Priority and status | P2, OPEN |
+| Priority and status | P2, REMEDIATED |
 | Evidence class and confidence | VERIFIED, HIGH |
 | Severity | Medium |
 | Exposure | Vaults created before migration 010 that already hold files |
@@ -306,6 +306,7 @@ Findings are ordered by ID, not by rank. Severity, confidence, exposure and the 
 - **Risk of modification:** Low: recompute at startup when the value is empty.
 - **Risk of removal:** Not applicable.
 - **Required verification:** Upgrade test with files present, asserting stored equals recomputed before and after a commit.
+- **Remediation (2027-01-02):** `backfill_missing_state_hashes` computes empty hashes when the store opens. Test `state_hash_is_rebuilt_on_first_start_after_upgrade` checks the value before and after a commit. A wrong hash already stored by an earlier version is still repaired by GC only.
 
 ### EXT-006
 
@@ -314,7 +315,7 @@ Findings are ordered by ID, not by rank. Severity, confidence, exposure and the 
 | Field | Value |
 | --- | --- |
 | Category | 5. Architectural Drift |
-| Priority and status | P2, OPEN |
+| Priority and status | P2, REMEDIATED |
 | Evidence class and confidence | VERIFIED, HIGH |
 | Severity | Medium |
 | Exposure | Shares created with `max_views` |
@@ -337,6 +338,7 @@ Findings are ordered by ID, not by rank. Severity, confidence, exposure and the 
 - **Risk of modification:** Low to medium: needs a definition of what a view is.
 - **Risk of removal:** Dropping `max_views` would break the request contract.
 - **Required verification:** Test listing plus download for limits 1 and 2, and after expiry.
+- **Remediation (2027-01-02):** Opening the listing counts as a view; downloading what it listed does not. Expiry and revocation still end downloads. Test `limited_share_allows_downloading_what_its_last_view_listed` covers limits 1 and 2 and expiry. A recipient who kept a hash can download that content again until the link expires or is revoked.
 
 ### EXT-007
 
@@ -345,7 +347,7 @@ Findings are ordered by ID, not by rank. Severity, confidence, exposure and the 
 | Field | Value |
 | --- | --- |
 | Category | 5. Architectural Drift |
-| Priority and status | P2, OPEN |
+| Priority and status | P2, REMEDIATED |
 | Evidence class and confidence | VERIFIED, HIGH |
 | Severity | Low |
 | Exposure | Operators using the admin API |
@@ -368,6 +370,7 @@ Findings are ordered by ID, not by rank. Severity, confidence, exposure and the 
 - **Risk of modification:** Low.
 - **Risk of removal:** Not applicable.
 - **Required verification:** Test set, clear and omit.
+- **Remediation (2027-01-02):** JSON `null` now clears the quota and an absent field keeps it. Test `admin_can_set_keep_and_clear_a_user_quota`.
 
 ### EXT-008
 
@@ -872,7 +875,7 @@ Findings are ordered by ID, not by rank. Severity, confidence, exposure and the 
 | Field | Value |
 | --- | --- |
 | Category | 8. Verification Debt |
-| Priority and status | P2, OPEN |
+| Priority and status | P2, REMEDIATED |
 | Evidence class and confidence | VERIFIED, HIGH |
 | Severity | Medium |
 | Exposure | Maintainers of platform features |
@@ -895,6 +898,7 @@ Findings are ordered by ID, not by rank. Severity, confidence, exposure and the 
 - **Risk of modification:** Low: test code only.
 - **Risk of removal:** High: would remove the only coverage.
 - **Required verification:** Split by feature and confirm that the assertion count does not fall.
+- **Remediation (2027-01-02):** The ten scenarios in `nextgen_platform.rs` are now 60 tests named after behaviours, with shared setup functions. Every original line was kept; assertions rose from 321 to 329. The compression test passed silently when nothing was compressed and now requires it. One scenario (rename, history, activity, trash, usage and handoff) and the passkey test remain long because their steps build on each other. That every API feature has a test named after it was not checked.
 
 ### EXT-025
 
@@ -926,6 +930,7 @@ Findings are ordered by ID, not by rank. Severity, confidence, exposure and the 
 - **Risk of modification:** Low.
 - **Risk of removal:** Not applicable.
 - **Required verification:** Container-based test of deploy and failed-health rollback; local S3-compatible server; virtual authenticator.
+- **Remediation (2027-01-02):** Partly done. `deploy/tests/deploy_test.sh` runs `deploy.sh` and `rollback.sh` against stubbed `docker` and `curl`: success, failed health check with automatic rollback, failed backup, failed pull, dry run and manual rollback. CI runs it. Still without behavioural tests: offsite copy, monitoring, SSH hardening, real S3, a webhook receiver and a browser authenticator.
 
 ### EXT-026
 
@@ -1205,6 +1210,7 @@ Findings are ordered by ID, not by rank. Severity, confidence, exposure and the 
 - **Risk of modification:** Low: dummy hash, uniform responses.
 - **Risk of removal:** Not applicable.
 - **Required verification:** Timing comparison and response-equality tests.
+- **Remediation (2027-01-02):** Partly done. Login spends a password hash on unknown emails and reports a suspension only after the correct password. Test `failed_login_does_not_reveal_account_state` compares responses and timing. Still open: passkey login start returns credential IDs only for accounts that have passkeys. Hiding that means returning invented IDs, which may affect clients that treat an empty list specially.
 
 ### EXT-035
 
@@ -1275,7 +1281,7 @@ Findings are ordered by ID, not by rank. Severity, confidence, exposure and the 
 | Field | Value |
 | --- | --- |
 | Category | 11. Operational and Maintenance Liabilities |
-| Priority and status | P3, OPEN |
+| Priority and status | P3, REMEDIATED |
 | Evidence class and confidence | OBSERVED, HIGH |
 | Severity | Medium |
 | Exposure | Users of batch restore |
@@ -1298,6 +1304,7 @@ Findings are ordered by ID, not by rank. Severity, confidence, exposure and the 
 - **Risk of modification:** Low.
 - **Risk of removal:** Not applicable.
 - **Required verification:** Test that an internal error fails the request and a missing revision does not.
+- **Remediation (2027-01-02):** Batch restore skips items only for client errors, such as a missing revision; internal errors fail the whole request and nothing is restored. Test `batch_restore_skips_missing_revisions_but_fails_on_internal_errors`. The `remove_member` error context is corrected.
 
 ### EXT-038
 
@@ -1546,7 +1553,7 @@ The defects EXT-001 to EXT-007 need no value debate: the function is wanted and 
 
 ## Reconciliation roadmap
 
-These phases are recommendations. Phase 1 was authorized and implemented on 2027-01-02; later phases have not been started.
+These phases are recommendations. Phase 1 was authorized and implemented on 2027-01-02; Phase 2 was implemented on the same day, with parts of EXT-025 and EXT-034 open. Later phases have not been started.
 
 ### Phase 1: critical integrity corrections
 
