@@ -1,11 +1,11 @@
 # Baper Engineering Blog
 
-Deep-dive technical articles written by the Baper developers explaining how the **Baper desktop/mobile apps** and **`baper-backend`** work together under the hood—from the shared `baper-sync-proto` Rust contract and 5-tier CAS storage to zero-knowledge E2EE, conflict-free merging, realtime WebSockets, and running in ~14 MB RAM on a 512 MB Linux VPS.
+Deep-dive technical articles written by the Baper developers explaining how the **Baper desktop/mobile apps** and **`baper-backend`** work together under the hood—from the `baper-sync-proto` protocol contract and 5-tier CAS storage to zero-knowledge E2EE, conflict-free merging, realtime WebSockets, and running in ~14 MB RAM on a 512 MB Linux VPS.
 
 ## Articles
 
 1. **[Inside Baper & `baper-backend`: How We Built a Local-First Knowledge App and Its Single-Binary Rust Sync Engine](./2026-12-26-1817-blog-how-baper-and-baper-backend-work-under-the-hood.md)** *(2026-12-26)*
-   - Why local-first workspaces break generic file sync, how both apps share `baper-sync-proto`, Baper Layout v2 rules, capability negotiation via `/healthz`, the 4-phase sync loop, optimistic concurrency + `Idempotency-Key`, and rolling XOR `vault_state_hash` self-healing.
+   - Why local-first workspaces break generic file sync, how `baper-sync-proto` defines the protocol for both apps, Baper Layout v2 rules, capability negotiation via `/healthz`, the 4-phase sync loop, optimistic concurrency + `Idempotency-Key`, and rolling XOR `vault_state_hash` self-healing.
 
 2. **[Under the Hood of Baper Sync: 5-Tier CAS Storage (`BZST`/`BRAW`/`BVIR`), Zero-Knowledge E2EE, and Conflict-Free Merging](./2026-12-26-1818-blog-cas-storage-zero-knowledge-e2ee-and-conflict-free-merging.md)** *(2026-12-26)*
    - Adaptive `BZST` vs `BRAW` streaming, `BVIR` virtual chunk recipes with `O(log K)` range seeks, SQLite `blob_inline`, S3 cold tiering, vault-scoped deduplication, Argon2id + XChaCha20-Poly1305 encryption (`BPRE2EE2`), LWW tombstone-dominant JSON state merging, 3-way Markdown merge, and streaming ZIP64/PAX exports.

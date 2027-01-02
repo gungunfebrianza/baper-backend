@@ -5,7 +5,7 @@
 ![Baper and baper-backend Local-First Sync Architecture](./assets/baper-architecture-hero.png)
 
 > **Series Navigation**
-> - **Part 1 (You are here):** Architecture, the shared `baper-sync-proto` contract, Baper Layout v2, and the end-to-end sync handshake
+> - **Part 1 (You are here):** Architecture, the `baper-sync-proto` contract, Baper Layout v2, and the end-to-end sync handshake
 > - **Part 2:** [5-Tier CAS Storage (`BZST`/`BRAW`/`BVIR`/Inline/S3), Zero-Knowledge E2EE, and Conflict-Free Merging](./2026-12-26-1818-blog-cas-storage-zero-knowledge-e2ee-and-conflict-free-merging.md)
 > - **Part 3:** [Realtime WebSockets, Defense-in-Depth Security, and Running on a 512 MB VPS](./2026-12-26-1819-blog-realtime-websockets-security-and-running-on-a-512mb-vps.md)
 
@@ -27,7 +27,7 @@ Early on, we tested every off-the-shelf file sync tool the community usually rea
 4. **No true Zero-Knowledge End-to-End Encryption (E2EE):** If you want a cloud server to never read your research notes *or even your filenames*, the encryption boundary has to live inside the app before bytes ever leave the device.
 5. **No cheap server-side time machine or instant cross-device handoff:** Users want to jump from a PDF page on their desktop straight to the exact line on their laptop, rewind a whole folder to Tuesday at 14:00 after an accidental bulk edit, or capture a quick note from a mobile shortcut into `inbox/` using a tightly scoped API token.
 
-So we built **`baper-backend`**: a single-binary Rust sync server (Axum + Tokio + SQLite WAL + Content-Addressed Storage) designed to run comfortably inside a **512 MB Linux VPS**, speaking a purpose-built protocol shared directly with the Baper client apps.
+So we built **`baper-backend`**: a single-binary Rust sync server (Axum + Tokio + SQLite WAL + Content-Addressed Storage) designed to run comfortably inside a **512 MB Linux VPS**, speaking a purpose-built protocol designed together with the Baper app.
 
 ![Baper Desktop Application with Live Cloud Sync Inspector](./assets/baper-desktop-sync-ui.png)
 *Architectural UI mockup illustrating Baper's 3-pane Layout v2 workspace, synced PDF highlight callout, and live Cloud Sync Inspector.*
@@ -36,25 +36,29 @@ In this first deep dive, we want to open the hood and walk you—as engineers ta
 
 ---
 
-## The Glue Between Both Apps: Sharing One Rust Crate (`baper-sync-proto`)
+## The Glue Between Both Apps: One Protocol Contract (`baper-sync-proto`)
+
+> **Corrected 2027-01-02.** An earlier version of this section said that the app and the server compile the same crate. The desktop app has its own compatible implementation.
 
 Most client-server systems drift apart over time. The backend team implements path validation in Go or Python; the frontend team re-implements a "mostly equivalent" version in TypeScript; six months later a subtle edge case in Unicode normalization or retry headers causes an infinite sync loop.
 
-We avoided that entire class of bugs by putting the protocol's brain in a single shared Rust crate: **`crates/baper-sync-proto`**.
+We reduce that risk by writing the protocol down as one Rust crate: **`crates/baper-sync-proto`**.
 
-Both the **Baper desktop/mobile core** and **`baper-backend`** compile against the exact same `baper-sync-proto` crate. That means both sides execute **identical Rust code** for:
+**`baper-backend`** compiles against this crate. The **Baper desktop app**, also written in Rust, has its own implementation of the parts it needs. Its tests use a copy of the server's sync-rule cases and sample messages shaped like the crate's types. Having two implementations means that they can still drift apart, so a protocol change has to be made and tested on both sides.
 
-| Shared Module | What It Guarantees Across Client & Server |
+The crate covers:
+
+| Module | What It Defines |
 |---|---|
 | `baper_sync_proto` root | Every HTTP/WS request & response DTO, `SYNC_PROTOCOL_VERSION = 2`, 49 `SERVER_FEATURES` flags, `sha256_hex`, `is_valid_sha256`, `ErrorCode` enum, and header constants (`x-request-id`, `idempotency-key`, `idempotency-replayed`). |
 | `paths` | Cross-OS canonicalization (`normalize_vault_path` / `normalize_e2ee_vault_path`): backslash→slash conversion, **Unicode NFD → NFC normalization**, traversal rejection (`..`, `.`, leading/trailing `/`), Windows reserved device names (`con`, `prn`, `aux`, `nul`, `com1`–`com9`, `lpt1`–`lpt9`), and E2EE encrypted-path length limits (`4096` bytes vs `1024` bytes plaintext). |
 | `rules` | **Baper Layout v2** sync rules (`SyncRules`, `is_always_excluded`, `.baperignore` parser with gitignore negation semantics) and `SyncRulesDocument` served live at `GET /v1/sync-rules`. |
 | `merge` | Conflict-free LWW-Element-Set JSON state mergers with tombstone dominance (`pdf-highlights.json`, `bookmarks.json`, `flashcards.json`, `memory.json`, `learn.json`), 3-way Markdown line merge, and RFC 6902 JSON Patch application. |
-| `e2ee` | Client-side Zero-Knowledge cryptography: Argon2id (`64 MiB`, 3 passes, 1 lane), HKDF-SHA256 domain-separated subkeys, XChaCha20-Poly1305 streaming `BPRE2EE2` chunks, and `BPRWRAP1` KEK/DEK key wrapping. |
+| `e2ee` | Client-side Zero-Knowledge cryptography: Argon2id (`64 MiB`, 3 passes, 1 lane), XChaCha20-Poly1305 streaming `BPRE2EE2` chunks, and path encryption. It also has `BPRWRAP1` key wrapping, which the desktop app does not use yet. |
 | `retry` | Deterministic backoff + jitter (`RetryPolicy`), `Retry-After` parsing, permanent vs retryable `ErrorCode` classification, and WebSocket reconnect policy (`1001` vs `4001` vs `4002`). |
-| `state_hash` | Order-independent 256-bit rolling XOR vault state commitment (`file_digest`, `apply_transition`, `encode_root`, `decode_root`) so both client and server detect silent drift in O(1). |
+| `state_hash` | Order-independent 256-bit rolling XOR vault state commitment (`file_digest`, `apply_transition`, `encode_root`, `decode_root`) so that silent drift can be detected in O(1). |
 
-Because both apps speak the same typed contract, **a client from an older release can still safely talk to a newer server** (and vice versa): `ErrorCode` is marked `#[non_exhaustive]` with `#[serde(other)] Unknown`, and new server capabilities are explicitly negotiated via `GET /healthz`.
+Because both apps follow the same contract, **a client from an older release can still safely talk to a newer server** (and vice versa): `ErrorCode` is marked `#[non_exhaustive]` with `#[serde(other)] Unknown`, and new server capabilities are explicitly negotiated via `GET /healthz`.
 
 ---
 
@@ -66,8 +70,8 @@ At a 10,000-foot view, the two systems form a **local-first hub-and-spoke topolo
 flowchart LR
     subgraph Clients["Baper Applications (macOS / Windows / Linux)"]
         direction TB
-        C1["Baper Desktop #1\nLocal Vault + .baper/\nWatcher + Local Sync DB\nbaper-sync-proto"]
-        C2["Baper Desktop #2\nLocal Vault + .baper/\nWatcher + Local Sync DB\nbaper-sync-proto"]
+        C1["Baper Desktop #1\nLocal Vault + .baper/\nWatcher + Local Sync State\nBaper sync engine"]
+        C2["Baper Desktop #2\nLocal Vault + .baper/\nWatcher + Local Sync State\nBaper sync engine"]
         C3["Quick Capture / Script\nScoped PAT (bpt_...)\nPOST /inbox"]
     end
 
@@ -133,7 +137,7 @@ Why enforce hard exclusions on the **server** too? Because if an older client or
 
 ## How Both Systems Connect: From "Sign In" to First Sync
 
-When a user opens **Baper → Settings → Cloud Sync**, types `https://laporin.sivad.web.id`, and clicks **Sign In**, here is the exact wire dance that establishes a trusted, self-healing link between the app and `baper-backend`:
+When a user opens **Baper → Settings → Cloud Sync**, types `https://sync.example.com`, and clicks **Sign In**, here is the exact wire dance that establishes a trusted, self-healing link between the app and `baper-backend`:
 
 ### Step 1: Capability Discovery (`GET /healthz`)
 
@@ -285,7 +289,7 @@ Want to check before uploading gigabytes? Calling `POST /v1/vaults/{id}/commit?d
 
 ## Self-Healing Convergence with Rolling XOR `vault_state_hash`
 
-One of our favorite engineering details in `baper-backend` is **`vault_state_hash`** (shared in `crates/baper-sync-proto/src/state_hash.rs` and persisted by `crates/baper-server/src/state_hash.rs`).
+One of our favorite engineering details in `baper-backend` is **`vault_state_hash`** (defined in `crates/baper-sync-proto/src/state_hash.rs` and persisted by `crates/baper-server/src/state_hash.rs`).
 
 In distributed sync systems, the scariest bug is **silent drift**: a client thinks it is at `seq = 418`, the server is at `seq = 418`, yet due to an interrupted write, disk error, or client bug 3 weeks ago, one file on disk has the wrong revision or went missing.
 
@@ -335,15 +339,15 @@ Because the sync protocol separates **metadata** (`manifest` / `changes`), **blo
 
 - **Sparse Sync (`?prefix=notes/work/`):** A mobile client or work laptop can pass `?prefix=...` to `GET /manifest`, `GET /changes`, `GET /export`, and `POST /restore-batch` to sync only a specific subfolder of a huge multi-gigabyte vault.
 - **Quick-Capture Inbox (`POST /v1/vaults/{id}/inbox`):** An iOS Shortcut, Raycast extension, or CLI script holding an `inbox`-scoped Personal Access Token (`bpt_...`) restricted to `path_prefix: "inbox"` can send plain UTF-8 Markdown straight to `POST /inbox` (with optional `append: true` + `expected_rev` CAS!). The server hashes, stores (even disklessly in `blob_inline` for tiny notes!), commits, updates `state_hash`, fires webhooks, and pushes a WebSocket event so the note pops up inside Baper on your desktop in milliseconds.
-- **Multi-User Shared Vaults:** Vaults have a `vault_members` RBAC table (`owner`, `editor`, `viewer`), so teams or study groups can share a single vault with real-time WebSocket updates, activity feeds (`GET /activity`), and even per-member wrapped E2EE keys!
+- **Multi-User Shared Vaults:** Vaults have a `vault_members` RBAC table (`owner`, `editor`, `viewer`), so teams or study groups can share a single vault with real-time WebSocket updates and activity feeds (`GET /activity`). The server can also store a wrapped E2EE key per member, although the desktop app does not use this yet.
 
 ---
 
 ## Coming Up in Part 2
 
-In Part 1, we walked through how Baper and `baper-backend` connect, negotiate features, share `baper-sync-proto`, and stay converged via `seq`, `base_rev`, `Idempotency-Key`, and rolling XOR `state_hash`.
+In Part 1, we walked through how Baper and `baper-backend` connect, negotiate features, follow the `baper-sync-proto` contract, and stay converged via `seq`, `base_rev`, `Idempotency-Key`, and rolling XOR `state_hash`.
 
 In **[Part 2: Under the Hood of Baper Sync — 5-Tier CAS Storage, Zero-Knowledge E2EE, and Conflict-Free Merging](./2026-12-26-1818-blog-cas-storage-zero-knowledge-e2ee-and-conflict-free-merging.md)**, we go even deeper into the storage and cryptography engine:
 - How our **5-tier blob engine** (`BZST`, `BRAW`, `BVIR` virtual chunk recipes with `O(log K)` range seeks, SQLite `blob_inline`, and S3 cold tier) works under the hood
-- How **Zero-Knowledge E2EE** (`BPRE2EE2` streaming AEAD + `BPRWRAP1` KEK/DEK key wrapping) keeps the server completely blind while still allowing O(1) passphrase rotation
+- How **Zero-Knowledge E2EE** (`BPRE2EE2` streaming AEAD) keeps file contents and names from the server, and what the server can still see
 - How **conflict-free JSON state mergers** (with tombstone dominance) and **3-way Markdown merging** eliminate conflicted copies for good.

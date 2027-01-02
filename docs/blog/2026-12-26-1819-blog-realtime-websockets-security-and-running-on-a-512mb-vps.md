@@ -5,7 +5,7 @@
 ![baper-backend Production VPS Terminal: 7-Second GHCR Deploy, Doctor, Monitor & Restore Drill](./assets/baper-vps-terminal-ops.png)
 
 > **Series Navigation**
-> - **Part 1:** [Architecture, the shared `baper-sync-proto` contract, Baper Layout v2, and the end-to-end sync handshake](./2026-12-26-1817-blog-how-baper-and-baper-backend-work-under-the-hood.md)
+> - **Part 1:** [Architecture, the `baper-sync-proto` contract, Baper Layout v2, and the end-to-end sync handshake](./2026-12-26-1817-blog-how-baper-and-baper-backend-work-under-the-hood.md)
 > - **Part 2:** [5-Tier CAS Storage (`BZST`/`BRAW`/`BVIR`/Inline/S3), Zero-Knowledge E2EE, and Conflict-Free Merging](./2026-12-26-1818-blog-cas-storage-zero-knowledge-e2ee-and-conflict-free-merging.md)
 > - **Part 3 (You are here):** Realtime WebSockets, Defense-in-Depth Security, and Running on a 512 MB VPS
 
@@ -137,7 +137,7 @@ Naive per-IP rate limiting fails against distributed credential stuffing; naive 
 
 ## Part C: Running in ~14 MB RAM on a 512 MB VPS
 
-One of our proudest engineering outcomes is how little hardware `baper-backend` needs. Our live production server (`https://laporin.sivad.web.id`) shares a modest VPS with other stacks inside a **strict `512m` Docker memory cap**, yet typically uses **~14 MB of RAM (`2.8%` of limit)**!
+One of our proudest engineering outcomes is how little hardware `baper-backend` needs. Our live production server shares a modest VPS with other stacks inside a **strict `512m` Docker memory cap**, yet typically uses **~14 MB of RAM (`2.8%` of limit)**!
 
 Here are the four engineering choices that made that possible:
 

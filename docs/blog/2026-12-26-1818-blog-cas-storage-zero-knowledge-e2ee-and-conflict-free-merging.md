@@ -5,7 +5,7 @@
 ![5-Tier CAS Storage, Zero-Knowledge E2EE, and Conflict-Free Merging](./assets/baper-cas-e2ee-merge.png)
 
 > **Series Navigation**
-> - **Part 1:** [Architecture, the shared `baper-sync-proto` contract, Baper Layout v2, and the end-to-end sync handshake](./2026-12-26-1817-blog-how-baper-and-baper-backend-work-under-the-hood.md)
+> - **Part 1:** [Architecture, the `baper-sync-proto` contract, Baper Layout v2, and the end-to-end sync handshake](./2026-12-26-1817-blog-how-baper-and-baper-backend-work-under-the-hood.md)
 > - **Part 2 (You are here):** 5-Tier CAS Storage (`BZST`/`BRAW`/`BVIR`/Inline/S3), Zero-Knowledge E2EE, and Conflict-Free Merging
 > - **Part 3:** [Realtime WebSockets, Defense-in-Depth Security, and Running on a 512 MB VPS](./2026-12-26-1819-blog-realtime-websockets-security-and-running-on-a-512mb-vps.md)
 
@@ -205,7 +205,7 @@ Plain XChaCha20-Poly1305 requires authenticating the whole buffer before releasi
 
 What happens when two offline laptops *both* edit the same file and Device B gets `409 Conflict` from `POST /v1/vaults/{id}/commit`?
 
-Instead of blindly creating `note (Conflict Copy 2026-12-26).md`, Baper pulls the remote revision and runs the shared **`baper_sync_proto::merge`** engine:
+Instead of blindly creating `note (Conflict Copy 2026-12-26).md`, Baper pulls the remote revision and merges it with your local version on your device. The **`baper_sync_proto::merge`** module describes the approach; the desktop app has its own implementation:
 
 ```mermaid
 flowchart TD
