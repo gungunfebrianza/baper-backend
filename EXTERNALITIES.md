@@ -652,7 +652,7 @@ Findings are ordered by ID, not by rank. Severity, confidence, exposure and the 
 - **Risk of modification:** Low.
 - **Risk of removal:** Not applicable.
 - **Required verification:** CI check comparing both lists; compose validation for all three files.
-- **Remediation (2027-01-02):** The three templates pass their whole env file to the container with `env_file`, so a new setting needs no template edit. Literal copies of defaults were removed or made overridable. Fixed on purpose: bind address, data and backup folders, and the mail relay in `vps-nginx.compose.yml`. Test `compose_templates_pass_every_setting`; CI validates all three files and checks that a value in the env file arrives. Needs Docker Compose 2.24. Remaining: the CI steps have not run yet (no Docker on the development computer), and the live production compose file is unchanged.
+- **Remediation (2027-01-02):** The three templates pass their whole env file to the container with `env_file`, so a new setting needs no template edit. Literal copies of defaults were removed or made overridable. Fixed on purpose: bind address, data and backup folders, and the mail relay in `vps-nginx.compose.yml`. Test `compose_templates_pass_every_setting`; CI validates all three files and checks that a value in the env file arrives. Needs Docker Compose 2.24. Both CI steps passed. Remaining: the live production compose file is unchanged.
 
 ### EXT-017
 
@@ -1058,7 +1058,7 @@ Findings are ordered by ID, not by rank. Severity, confidence, exposure and the 
 - **Risk of modification:** Low: rate-limited test write or free-space check.
 - **Risk of removal:** Not applicable.
 - **Required verification:** Test with a read-only directory on Linux.
-- **Remediation (2027-01-02):** `BlobStore::is_writable` writes and removes a 4 KiB file, and reuses the result for 15 seconds. Tests `readiness_fails_when_blob_storage_cannot_be_written` and, on Unix, `read_only_blob_folder_is_not_writable`. Consequence: with a full disk `/readyz` returns 503, although reads still work, and a deployment is rolled back. Remaining: the Unix test has not run yet, and a volume with less than an upload's size but more than 4 KiB free still passes.
+- **Remediation (2027-01-02):** `BlobStore::is_writable` writes and removes a 4 KiB file, and reuses the result for 15 seconds. Tests `readiness_fails_when_blob_storage_cannot_be_written` and, on Unix, `read_only_blob_folder_is_not_writable`. Consequence: with a full disk `/readyz` returns 503, although reads still work, and a deployment is rolled back. The Unix test passed in CI on Linux. Remaining: a volume with less than an upload's size but more than 4 KiB free still passes.
 
 ### EXT-030
 
