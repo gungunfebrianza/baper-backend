@@ -3,7 +3,7 @@
 *Published: 2026-12-26 · Engineering Deep Dive (Part 2 of 3) · By the Baper Team*
 
 ![5-Tier CAS Storage, Zero-Knowledge E2EE, and Conflict-Free Merging](./assets/baper-cas-e2ee-merge.png)
-*The merging column shows the rules in the protocol crate. The desktop app has its own merge, described below, which does not handle tombstones yet.*
+*The merging column shows the rules in the protocol crate. The desktop app has its own merge, described below, which does not use tombstones.*
 
 > **Series Navigation**
 > - **Part 1:** [Architecture, the `baper-sync-proto` contract, Baper Layout v2, and the end-to-end sync handshake](./2026-12-26-1817-blog-how-baper-and-baper-backend-work-under-the-hood.md)
@@ -229,7 +229,12 @@ Imagine 200 PDF highlights in `.baper/state/pdf-highlights.json`. You delete hig
 
 The protocol crate solves this with **tombstones**: a deleted item stays in the file marked `deleted: true` with a `deletedAt` time. The highest timestamp wins, and on an exact tie the deletion wins.
 
-**The desktop app's own merge does not handle tombstones yet.** It merges highlights by `id`, keeps the newer one, and preserves a note that only one side has. If both devices changed the file before syncing, an item deleted on one of them can come back.
+**The desktop app solves it another way, without tombstones.** Since version 0.12.1 it compares both sides of `pdf-highlights.json` and `bookmarks.json` with the version they last synced, just as it does for notes. An item that was in that version and is missing on one side was deleted there, so it stays deleted. If one device changed an item while the other deleted it, the changed item is kept.
+
+Three limits remain:
+- **Every device needs 0.12.1 or newer.** An older version can still bring a deleted item back.
+- **The last synced version must be available.** The app keeps a copy on each device and otherwise asks the vault's history. If neither has it, a deleted item can come back.
+- **Other state files, such as `flashcards.json`, are merged without that comparison.** An item deleted there can still come back.
 
 ### Server-Side Delta Patching (`CommitOp::Patch`), Time Machine & Portable Exports
 The server API offers four more capabilities on top of the revision log and blob store. The desktop app uses file history, rename detection, and restoring from the cloud trash. Patch commits, server-side diff, point-in-time restore, and exports are available through the API only. Patches and diffs need a vault without E2EE:
