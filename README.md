@@ -1,22 +1,66 @@
-# Baper Backend — Self-Hosted Cloud Sync for Baper
+<p align="center">
+  <img src="docs/assets/readme-banner.svg" alt="baper-backend: your notes stay on your computers, and your own server keeps them in step" width="100%">
+</p>
 
-A fast, single-binary Rust sync server designed to run on a small Linux VPS so Baper on **macOS, Windows, and Linux** stays synchronized automatically while remaining 100% local-first.
+<p align="center">
+  <a href="https://github.com/gungunfebrianza/baper-backend/actions/workflows/release.yml"><img src="https://github.com/gungunfebrianza/baper-backend/actions/workflows/release.yml/badge.svg?branch=main" alt="Build status"></a>
+  <img src="https://img.shields.io/badge/Rust-single_binary-ee7b5c" alt="Rust, single binary">
+  <img src="https://img.shields.io/badge/SQLite-no_separate_database-3b7c6b" alt="SQLite, no separate database">
+  <img src="https://img.shields.io/badge/E2EE-optional-f4b73f" alt="Optional end-to-end encryption">
+</p>
 
-## Highlights
-- **Single binary**: Axum + Tokio HTTP/WebSocket API + SQLite (WAL mode) + 5-tier Content-Addressed Storage (`BZST`, `BRAW`, `BVIR` virtual chunk recipes, SQLite `blob_inline`, optional S3/R2 cold tier).
-- **Cursor-based delta sync**: Devices fetch only changes since their last `seq` (`GET /v1/vaults/{id}/changes?since=N`) and detect silent drift in O(1) via rolling XOR `X-Vault-State-Hash`.
-- **Deduplicated streaming blobs**: SHA-256 verification, immutable ETags, `O(log K)` range seeks, and zero re-uploads on renames/moves.
-- **Optimistic concurrency**: Atomic batch commits check `base_rev` and return `409 Conflict` instead of silently overwriting, with `Idempotency-Key` replay safety.
-- **Real-time WebSocket push (`/v1/ws`)**: Instant sync, live presence, and scrubber-driven `ws_repair` self-healing across macOS, Windows, and Linux.
-- **Baper Layout v2 aware**: Syncs notes, assets, PDFs, `.baper/state/*`, `.baper/templates/`, `.baper/packs/`, opt-in `.baper/ai/`, and excludes `.baper/cache/`, `.git/`, and build directories.
-- **Optional Zero-Knowledge E2EE**: Client-side Argon2id + HKDF + XChaCha20-Poly1305 (`BPRE2EE2` streaming + `BPRWRAP1` KEK/DEK key wrapping) for filenames and file contents.
-- **Server-side revision history, time machine & portable exports**: 30-day trash/history, `manifest?at=<ms>`, `restore-batch`, and O(1)-RAM ZIP64 / `.tar.zst` exports.
+<p align="center">
+  <a href="#quick-start"><b>Quick start</b></a> ·
+  <a href="#how-it-works">How it works</a> ·
+  <a href="#encryption">Encryption</a> ·
+  <a href="#environment-variables">Settings</a> ·
+  <a href="deploy/RUNBOOK.md">Runbook</a> ·
+  <a href="docs/blog/README.md">Blog</a>
+</p>
 
-> **Engineering Deep-Dive Blog Series:** Read how Baper and `baper-backend` work together under the hood in [`docs/blog/README.md`](docs/blog/README.md).
+# Baper Backend: self-hosted cloud sync for Baper
+
+A single Rust binary that keeps Baper in sync across **macOS, Windows, and Linux**. It runs on a
+small Linux VPS that you control. Your files stay on your computers, so you can keep working offline.
+
+## Why you might like it
+
+| | |
+|---|---|
+| **One program to run** | HTTP API, WebSocket, SQLite database, and file store in one binary. Nothing else to install except an HTTPS proxy. |
+| **Small syncs** | Devices ask for changes since their last sequence number. Renaming or moving a file uploads nothing again in a standard vault. |
+| **No silent overwrites** | A commit made from an outdated revision gets `409 Conflict`, and the app merges instead of replacing. |
+| **Live updates** | Other devices hear about a change over WebSocket (`/v1/ws`). |
+| **Undo built in** | 30 days of history and trash by default, and a view of the vault at an earlier time. |
+| **Checks its own files** | Every upload is verified by SHA-256. A background scrubber re-checks stored files and quarantines damaged ones. |
+| **Private if you want it** | Optional end-to-end encryption hides file contents and names from the server. |
+| **Yours to take away** | Export as ZIP64 or `.tar.zst`, scheduled backups, and a restore drill that proves they work. |
+
+## How it works
+
+```mermaid
+flowchart LR
+    A["Baper on Mac"] <--> P
+    B["Baper on Windows"] <--> P
+    C["Baper on Linux"] <--> P
+    P["HTTPS proxy"] <--> S["baper-backend"]
+    S --> DB[("SQLite<br/>accounts, history, revisions")]
+    S --> BL[("Blob store<br/>file contents, by SHA-256")]
+    BL -. optional .-> S3[("S3 / R2 / B2")]
+```
+
+1. **Ask:** a device requests the changes since the last sequence number it saw.
+2. **Upload:** it sends only the file contents the vault does not have.
+3. **Commit:** a batch of changes is applied completely or not at all.
+4. **Notify:** the other devices are told, and fetch the change.
+
+Git data, caches, and build folders are never synced. AI chats are synced only if you opt in.
 
 ---
 
-## Quick Start (Docker Compose + Auto-HTTPS on a VPS)
+## Quick Start
+
+**Docker Compose with automatic HTTPS, on a VPS**
 
 1. Point a domain (e.g., `sync.yourdomain.com`) to your VPS IP.
 2. Edit `deploy/Caddyfile` with your domain name.
@@ -25,16 +69,48 @@ A fast, single-binary Rust sync server designed to run on a small Linux VPS so B
    cd deploy
    docker compose up -d --build
    ```
-4. Create your first user via CLI:
+4. Create your first user:
    ```bash
    # Type the password, then Enter (it is shown while you type).
    docker compose exec baper-backend baper-backend user add you@example.com
    ```
-5. In **Baper** (macOS, Windows, or Linux), open **Settings → Cloud Sync**, enter `https://sync.yourdomain.com`, sign in, and link your project folder to a cloud vault.
+5. In **Baper**, open **Settings → Cloud Sync**, enter `https://sync.yourdomain.com`, sign in, and link your project folder to a vault.
+
+> [!IMPORTANT]
+> Want end-to-end encryption? Choose it **when you create the vault**. An existing vault cannot be converted.
+
+## Encryption
+
+| | Standard vault | End-to-end encrypted vault |
+|---|---|---|
+| Connection | HTTPS | HTTPS |
+| Can the server read file contents and names? | Yes | **No** |
+| Still visible to the server | Everything in the vault | Vault name, approximate sizes, times, devices |
+| If you forget the passphrase | There is none | Only the Recovery Key can help |
+
+Files are encrypted on your computer with XChaCha20-Poly1305, using a key made from your passphrase with Argon2id.
+The server never receives the passphrase or the key. Full explanation, including the limits:
+[How Baper vaults and encryption work](docs/blog/2027-01-02-1113-blog-how-baper-vaults-and-encryption-work-from-client-to-backend.md).
+
+## Documentation
+
+| Read this | To |
+|---|---|
+| [Deployment guide](deploy/README.md) | Choose a compose file and configure it |
+| [Runbook](deploy/RUNBOOK.md) | Deploy, roll back, back up, restore, and monitor |
+| [Engineering blog](docs/blog/README.md) | Learn how sync, storage, and security work |
+| [Architecture](ARCHITECTURE.md) | Find your way around the code |
+| [Features](FEATURES.md) | See what exists and how it was verified |
+| [Known issues](EXTERNALITIES.md) | See open risks and technical debt |
+
+The rest of this page is reference. Open the section you need.
 
 ---
 
 ## Bare-Metal Linux VPS (`systemd`)
+
+<details>
+<summary><b>Install without Docker</b></summary>
 
 ```bash
 cargo build --release --bin baper-backend
@@ -47,7 +123,12 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now baper-backend
 ```
 
+</details>
+
 ## Admin CLI Commands
+
+<details>
+<summary><b>Show all commands</b></summary>
 
 ```bash
 # Users & devices
@@ -90,7 +171,12 @@ baper-backend --config /etc/baper-backend/config.toml invite create [--email you
 Operations (deploying prebuilt images, rollback, offsite backups, restore drills, monitoring,
 SSH hardening): [`deploy/RUNBOOK.md`](deploy/RUNBOOK.md).
 
+</details>
+
 ## Environment Variables
+
+<details>
+<summary><b>Show all settings</b></summary>
 
 Every setting can be given in the TOML file (see `config.example.toml`); these env vars override it.
 The variable is always `BAPER_` plus the TOML name in capitals. A value that cannot be read (for example
@@ -144,7 +230,12 @@ except for the comma-separated lists (`BAPER_CORS_ORIGINS`, `BAPER_METRICS_ALLOW
 | `BAPER_LOG_JSON` | `false` | JSON logs |
 | `MALLOC_ARENA_MAX` | – | Set to `2` in Docker; only matters if built without the default `mimalloc` feature |
 
+</details>
+
 ## Rate Limiting & Sign-in Protection
+
+<details>
+<summary><b>Show limits and lockouts</b></summary>
 
 - All requests: token bucket per client IP (`rate_limit_per_sec` / `rate_limit_burst`). The key is the
   first `X-Forwarded-For` entry (the reverse proxy must overwrite it, e.g. nginx
@@ -161,7 +252,12 @@ except for the comma-separated lists (`BAPER_CORS_ORIGINS`, `BAPER_METRICS_ALLOW
 - `POST /v1/auth/password-reset/request` allows 3 requests per (email, IP), 10 per IP and 5 per
   email within 15 min (`429 rate_limited` beyond that), whether or not the account exists.
 
+</details>
+
 ## Account Security
+
+<details>
+<summary><b>Show account security endpoints</b></summary>
 
 - **Two-factor authentication (TOTP, RFC 6238)**: `POST /v1/auth/2fa/setup` returns a secret and an
   `otpauth://` URL for authenticator apps; `POST /v1/auth/2fa/enable {"code"}` confirms it and
@@ -194,7 +290,12 @@ except for the comma-separated lists (`BAPER_CORS_ORIGINS`, `BAPER_METRICS_ALLOW
   stored per revision and returned on manifest, changes and history entries (healthz feature
   `client_meta`).
 
+</details>
+
 ## Sync API Extras
+
+<details>
+<summary><b>Show API details</b></summary>
 
 - **Ranged downloads** (`blob_ranges`): `GET /v1/vaults/{id}/blobs/{hash}` sends `Content-Length`
   and `Accept-Ranges: bytes`; a single `Range: bytes=a-b` / `a-` / `-n` gets `206` with
@@ -223,7 +324,12 @@ BAPER_MAIL_COMMAND='msmtp -t --host=smtp.example.com --port=465 --tls=on --tls-s
 BAPER_MAIL_FROM='Baper <baper@example.com>'
 ```
 
+</details>
+
 ## Chunked Uploads (healthz feature `chunked_blobs`)
+
+<details>
+<summary><b>Show the chunked upload protocol</b></summary>
 
 Clients may upload only the changed parts of a large file. The client splits the file into
 chunks (the server never chunks), uploads the chunks the vault lacks as ordinary blobs
@@ -255,7 +361,12 @@ pinned while any live file, revision, or snapshot references the composed blob. 
 counts committed file sizes only: a composed file counts once when committed, and chunk blobs
 (never committed) do not count.
 
+</details>
+
 ## Metrics
+
+<details>
+<summary><b>Show metrics and access rules</b></summary>
 
 `GET /metrics` is served to requests with `Authorization: Bearer $BAPER_METRICS_TOKEN`, and to
 direct requests from loopback or from a `BAPER_METRICS_ALLOW` CIDR (e.g. `172.16.0.0/12` for a
@@ -276,3 +387,5 @@ all-IP email lock), `baper_backup_last_status` (1/0, after the first backup) and
 ```bash
 curl -H "Authorization: Bearer $BAPER_METRICS_TOKEN" https://sync.yourdomain.com/metrics
 ```
+
+</details>

@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 400" role="img" aria-labelledby="t d">
+  <title id="t">baper-backend: self-hosted sync for Baper</title>
+  <desc id="d">A numbered line of changes stored on your server. A Mac and a Linux computer are at the newest change, 418. A Windows computer that was offline at change 413 catches up to 418.</desc>
+  <style>
+    .mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"DejaVu Sans Mono",monospace}
+    .sans{font-family:system-ui,-apple-system,"Segoe UI",Helvetica,Arial,sans-serif}
+    .late{animation:catch 7s cubic-bezier(.6,0,.2,1) infinite}
+    @keyframes catch{0%,22%{transform:translateX(-700px)}62%,100%{transform:translateX(0)}}
+    @media (prefers-reduced-motion:reduce){.late{animation:none}}
+  </style>
+  <rect width="1200" height="400" rx="18" fill="#10231f"/>
+  <text x="64" y="112" class="mono" font-size="60" font-weight="700" fill="#f5f0e3" letter-spacing="-2">baper-backend</text>
+  <text x="66" y="156" class="sans" font-size="25" fill="#a9c2b8">Your notes stay on your computers. Your own server keeps them in step.</text>
+
+  <line x1="66" y1="280" x2="1134" y2="280" stroke="#3b5c52" stroke-width="3"/>
+  <g fill="#10231f" stroke="#7fa496" stroke-width="3">
+    <circle cx="140" cy="280" r="9"/><circle cx="280" cy="280" r="9"/><circle cx="420" cy="280" r="9"/>
+    <circle cx="560" cy="280" r="9"/><circle cx="700" cy="280" r="9"/><circle cx="840" cy="280" r="9"/>
+  </g>
+  <circle cx="980" cy="280" r="13" fill="#f4b73f"/>
+  <g class="mono" font-size="19" fill="#8fb0a3" text-anchor="middle">
+    <text x="140" y="254">412</text><text x="280" y="254">413</text><text x="420" y="254">414</text>
+    <text x="560" y="254">415</text><text x="700" y="254">416</text><text x="840" y="254">417</text>
+    <text x="980" y="250" fill="#f4b73f" font-weight="700" font-size="22">seq 418</text>
+  </g>
+
+  <g class="sans" font-size="18" font-weight="600" text-anchor="middle">
+    <path class="late" d="M980 298v56" stroke="#ee7b5c" stroke-width="3"/>
+    <path d="M980 300l8 12h-16z" fill="#f5f0e3"/>
+    <rect x="900" y="312" width="160" height="32" rx="6" fill="#f5f0e3"/>
+    <text x="980" y="334" fill="#10231f">Mac, Linux</text>
+    <g class="late">
+      <rect x="900" y="352" width="160" height="32" rx="6" fill="#ee7b5c"/>
+      <text x="980" y="374" fill="#10231f">Windows</text>
+    </g>
+  </g>
+</svg>

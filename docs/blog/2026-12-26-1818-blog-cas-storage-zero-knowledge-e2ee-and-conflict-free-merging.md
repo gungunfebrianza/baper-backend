@@ -18,7 +18,7 @@ In Part 1, we traced how a Baper client talks to `baper-backend` through `GET /h
 Now let's go beneath the HTTP layer and look at the three hardest engineering challenges of a local-first knowledge sync platform:
 
 1. **Storage efficiency & integrity:** A real research vault holds 10,000 tiny 2 KB Markdown notes *and* 80 MB annotated PDFs *and* encrypted ciphertext blobs (which do not compress at all). How do you store all of them on a small VPS without wasting CPU, doubling disk space on chunked uploads, leaking cross-tenant data, or risking silent bit rot?
-2. **True Zero-Knowledge E2EE:** How do you encrypt file contents *and* filenames on the client so the VPS never sees plaintext, stream 100 MB encrypted files in O(1) RAM, and still let users rotate their passphrase or share an encrypted vault in O(1) without re-uploading a single blob?
+2. **True Zero-Knowledge E2EE:** How do you encrypt file contents *and* filenames on the client so the VPS never sees plaintext, stream 100 MB encrypted files in O(1) RAM, and be clear about what the server can still see?
 3. **Conflict-free convergence:** When two offline laptops edit `.baper/state/pdf-highlights.json` or the same Markdown note, how do both devices converge cleanly without losing annotations or resurrecting deleted items as zombies?
 
 Here is exactly how we engineered all three inside `baper-server` and `baper-sync-proto`.
@@ -167,42 +167,37 @@ erDiagram
 
 ---
 
-## Part B: Zero-Knowledge End-to-End Encryption (`baper-sync-proto::e2ee`)
+## Part B: Zero-Knowledge End-to-End Encryption
 
-When a user toggles **End-to-End Encryption** on a Baper vault, our security goal is strict: **even if an attacker gets root access to the VPS, dumps `baper.db`, and copies the entire `/blobs` directory, they learn neither your note contents nor your filenames.**
+> **Corrected 2027-01-02.** An earlier version of this section described separate content, path, and check keys, per-segment path encryption, and instant passphrase changes. The desktop app does not work that way. For a full walkthrough, see [How Baper Vaults and Encryption Work](./2027-01-02-1113-blog-how-baper-vaults-and-encryption-work-from-client-to-backend.md).
 
-Here is the exact cryptographic stack shared in `crates/baper-sync-proto/src/e2ee.rs`:
+When a user creates a Baper vault with **end-to-end encryption**, our security goal is strict: **even if an attacker gets root access to the VPS, dumps `baper.db`, and copies the entire `/blobs` directory, they cannot read your notes or filenames without your passphrase or Recovery Key.** They can still try to guess a weak passphrase, so choose a strong one.
+
+The desktop app and `crates/baper-sync-proto/src/e2ee.rs` implement the same base format:
 
 ```mermaid
 flowchart LR
-    PASS["User Passphrase\n+ 16-byte Vault Salt"] -->|"Argon2id\n64 MiB · 3 passes · 1 lane"| KEK["KEK (Key Encryption Key)\n32 bytes · Zeroizing"]
-    KEK -->|"HKDF-SHA256\n'baper-key-wrap-v1'"| WRAP["BPRWRAP1 Envelope\nXChaCha20-Poly1305\n(Stored in vaults / vault_members)"]
-    WRAP <-->|"Unwraps random 32-byte"| DEK["Vault Master Key (DEK)\n32 bytes · Zeroizing on Drop"]
-
-    DEK -->|"HKDF-SHA256\n'baper-blob-v2'"| BKEY["Blob Encryption Subkey"]
-    DEK -->|"HKDF-SHA256\n'baper-path-v2'"| PKEY["Path Encryption Subkey"]
-    DEK -->|"HKDF-SHA256\n'baper-check-v1'"| CKEY["Key-Check Token\n(Verifies passphrase on unlock)"]
-
-    BKEY -->|"64 KiB streaming chunks\nXChaCha20-Poly1305"| EBLOB["BPRE2EE2 Ciphertext Blob\nUploaded to CAS -> stored as BRAW"]
-    PKEY -->|"Deterministic SIV-like\nper-segment encryption"| EPATH["Base64url Encrypted Path\ne.g. a8F2.../k9Qm... (<= 4096 B)"]
+    PASS["User passphrase<br/>+ 16-byte vault salt"] -->|"Argon2id<br/>64 MiB, 3 passes, 1 lane"| KEY["Vault key<br/>32 bytes, never sent to the server"]
+    KEY -->|"64 KiB chunks<br/>XChaCha20-Poly1305"| EBLOB["BPRE2EE2 blob"]
+    KEY -->|"Whole path, deterministic<br/>XChaCha20-Poly1305"| EPATH["Encrypted path<br/>e2ee/xx/..."]
+    KEY -->|"Encrypts a fixed text"| CHECK["Key check token<br/>(verifies the passphrase on unlock)"]
 ```
 
-### Why KEK/DEK Wrapping (`BPRWRAP1`) Changes Everything
-In naive E2EE designs, every file is encrypted directly with `Argon2id(passphrase)`. That creates two painful operational problems:
-1. Changing your passphrase requires downloading, decrypting, re-encrypting, and re-uploading your entire 10 GB vault.
-2. Sharing an E2EE vault with a collaborator means sharing your personal passphrase.
+- **One vault key:** in the base format, the key derived from the passphrase directly encrypts contents, paths, and the check token. The associated data differs for each use, so a value made for one purpose is not accepted for another.
+- **Whole-path encryption:** the path is encrypted as a single value, which hides folder structure. The same path always gives the same result, so that all devices agree on where a file lives.
+- **Recovery Key:** `BAPER-RECOVERY-1-...` contains the vault key itself. Anyone who has it can decrypt the vault's contents.
 
-By introducing a random 32-byte **Vault Master Key (DEK)** wrapped inside a `BPRWRAP1` XChaCha20-Poly1305 envelope under each user's **KEK** (with associated data binding it to the vault):
-- **Passphrase rotation is O(1):** Baper unwraps the DEK with the old KEK, re-wraps the *same* DEK with the new KEK, and sends one `PATCH /v1/vaults/{id}` call—**0 blobs re-uploaded!**
-- **Shared E2EE vaults work per-member:** Each collaborator in `vault_members` can have their own `e2ee_wrapped_key` column, returned directly on `GET /v1/vaults/{id}` so every member unlocks the vault with their own key.
-- **Recovery keys:** Baper exports a human-readable `BAPER-RECOVERY-1-...` key so users can recover their vault if they forget their passphrase.
+### Key Wrapping (`BPRWRAP1`): Available in the Protocol, Not Yet in the App
+The protocol library can also encrypt a random vault key under a key made from the passphrase, and the server can store that wrapped key for a vault or for each member. This design would allow a passphrase change, or a separate passphrase per member, without uploading files again.
 
-### True Streaming AEAD (`BPRE2EE2`)
-Plain XChaCha20-Poly1305 requires authenticating the whole buffer before releasing plaintext, which would spike RAM on a 100 MB PDF. Our `BPRE2EE2` envelope encrypts in **64 KiB chunks** (`encrypt_stream` / `decrypt_stream`), binding each chunk's sequence index and final-chunk flag into the AEAD AAD so an attacker cannot reorder, truncate, or drop chunks—while keeping memory usage constant at ~64 KiB on both upload and download!
+**The desktop app does not use it yet.** Today it cannot change the passphrase of an existing vault, and members of an encrypted vault share its passphrase or Recovery Key.
+
+### Streaming AEAD (`BPRE2EE2`)
+Plain XChaCha20-Poly1305 requires authenticating the whole buffer before releasing plaintext, which would spike RAM on a 100 MB PDF. The `BPRE2EE2` envelope encrypts in **64 KiB chunks** and binds each chunk's index and final-chunk flag into the associated data, so an attacker cannot reorder, truncate, or drop chunks. Memory use stays small whatever the file size.
 
 ### What the Server Sees vs. Doesn't See
-- **Server sees:** Vault ID, sequence numbers, opaque base64url paths (up to `E2EE_MAX_PATH_BYTES = 4096`), ciphertext byte lengths, ciphertext SHA-256 hashes, and `mtime_ms`.
-- **Server NEVER sees:** Plaintext filenames, folder names, Markdown content, PDFs, or the Vault Master Key. (And because paths are ciphertext, server-side `purge-excluded` automatically skips E2EE vaults while clients still enforce `SyncRules` locally before encrypting.)
+- **Server sees:** the vault's name, sequence numbers, encrypted paths (up to `E2EE_MAX_PATH_BYTES = 4096`), ciphertext sizes and SHA-256 hashes, modification times, and which member and device made each change.
+- **Server does not see:** filenames, folder names, file contents, the passphrase, or the vault key. Because paths are ciphertext, the server-side `purge-excluded` command skips E2EE vaults; clients apply the sync rules before encrypting.
 
 ---
 
