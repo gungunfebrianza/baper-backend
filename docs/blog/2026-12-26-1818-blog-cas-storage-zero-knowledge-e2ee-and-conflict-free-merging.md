@@ -229,12 +229,12 @@ Imagine 200 PDF highlights in `.baper/state/pdf-highlights.json`. You delete hig
 
 The protocol crate solves this with **tombstones**: a deleted item stays in the file marked `deleted: true` with a `deletedAt` time. The highest timestamp wins, and on an exact tie the deletion wins.
 
-**The desktop app solves it another way, without tombstones.** Since version 0.12.1 it compares both sides of `pdf-highlights.json` and `bookmarks.json` with the version they last synced, just as it does for notes. An item that was in that version and is missing on one side was deleted there, so it stays deleted. If one device changed an item while the other deleted it, the changed item is kept.
+**The desktop app solves it another way, without tombstones.** It compares both sides of a state file with the version they last synced, just as it does for notes: `pdf-highlights.json` and `bookmarks.json` since version 0.12.1, and `flashcards.json`, `memory.json`, `learn.json` and `reminders.json` since 0.12.2. An item that was in that version and is missing on one side was deleted there, so it stays deleted. If one device changed an item while the other deleted it, the changed item is kept.
 
 Three limits remain:
-- **Every device needs 0.12.1 or newer.** An older version can still bring a deleted item back.
+- **Every device needs 0.12.2 or newer.** An older version can still bring a deleted item back, or write over newer review progress.
 - **The last synced version must be available.** The app keeps a copy on each device and otherwise asks the vault's history. If neither has it, a deleted item can come back.
-- **Other state files, such as `flashcards.json`, are merged without that comparison.** An item deleted there can still come back.
+- **The state file must be 2 MB or smaller.** A larger one is not compared with the last synced version, so an item deleted there can come back.
 
 ### Server-Side Delta Patching (`CommitOp::Patch`), Time Machine & Portable Exports
 The server API offers four more capabilities on top of the revision log and blob store. The desktop app uses file history, rename detection, and restoring from the cloud trash. Patch commits, server-side diff, point-in-time restore, and exports are available through the API only. Patches and diffs need a vault without E2EE:
