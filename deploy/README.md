@@ -18,7 +18,12 @@ sudo chown "$(docker compose run --rm --entrypoint id baper-backend -u)" /opt/ba
 docker compose up -d --build
 ```
 
-## Settings (`deploy/.env` or the `environment:` block)
+## Settings (`deploy/.env`)
+
+Every variable in the main [README](../README.md#environment-variables) can be set in `deploy/.env`,
+except `BAPER_BIND`, `BAPER_DATA_DIR` and `BAPER_BACKUP_DIR`, which `docker-compose.yml` fixes. Set
+`BAPER_SECRET_KEY` (2FA secrets are stored unencrypted without it) and `BAPER_RP_ID` (passkeys work only
+on `localhost` without it). Common ones:
 
 | Variable | Compose default | Notes |
 |---|---|---|

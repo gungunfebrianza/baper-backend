@@ -50,7 +50,12 @@ pub struct BlobStore {
     root: PathBuf,
     max_blob_bytes: u64,
     zstd_level: i32,
+    /// Time and result of the last write test, shared by all clones.
+    write_probe: std::sync::Arc<std::sync::Mutex<Option<(std::time::Instant, bool)>>>,
 }
+
+const WRITE_PROBE_TTL: std::time::Duration = std::time::Duration::from_secs(15);
+const WRITE_PROBE_FILE: &str = ".write-probe";
 
 /// Where the bytes of an upload in progress go while streaming.
 enum Sink {
@@ -340,7 +345,12 @@ impl BlobStore {
         std::fs::create_dir_all(root)?;
         std::fs::create_dir_all(root.join(".tmp"))?;
         std::fs::create_dir_all(root.join(".uploads"))?;
-        Ok(Self { root: root.to_path_buf(), max_blob_bytes, zstd_level: zstd_level.clamp(1, 19) })
+        Ok(Self {
+            root: root.to_path_buf(),
+            max_blob_bytes,
+            zstd_level: zstd_level.clamp(1, 19),
+            write_probe: Default::default(),
+        })
     }
 
     pub fn root(&self) -> &Path {
@@ -356,8 +366,24 @@ impl BlobStore {
         self.root.join(".uploads")
     }
 
+    /// Whether uploads can be stored: writes and removes a small file, so a full or read-only
+    /// volume is noticed. The result is reused for [`WRITE_PROBE_TTL`] because health endpoints
+    /// are public. Blocking.
     pub fn is_writable(&self) -> bool {
-        self.root.is_dir() && self.root.join(".tmp").is_dir()
+        let mut last = self.write_probe.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, ok)) = *last {
+            if at.elapsed() < WRITE_PROBE_TTL {
+                return ok;
+            }
+        }
+        let path = self.root.join(".tmp").join(WRITE_PROBE_FILE);
+        let res = std::fs::write(&path, [0u8; 4096]);
+        let _ = std::fs::remove_file(&path);
+        if let Err(e) = &res {
+            tracing::error!(error = %e, "blob storage is not writable");
+        }
+        *last = Some((std::time::Instant::now(), res.is_ok()));
+        res.is_ok()
     }
 
     pub fn blob_path(&self, hash: &str) -> AppResult<PathBuf> {

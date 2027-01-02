@@ -23,17 +23,21 @@ services:
     # Only the host nginx reaches the server (it proxies laporin.sivad.web.id -> 127.0.0.1:4100).
     ports:
       - "127.0.0.1:4100:8787"
+    # Every BAPER_* setting in .env reaches the server (list: README.md). The entries below win
+    # over it, so an entry must be fixed by this file or read the variable itself. Needs
+    # Docker Compose 2.24 or newer.
+    env_file:
+      - path: .env
+        required: false
     environment:
       BAPER_BIND: "0.0.0.0:8787"
       BAPER_DATA_DIR: "/var/lib/baper-backend"
-      BAPER_LOG_JSON: "true"
+      BAPER_LOG_JSON: "${BAPER_LOG_JSON:-true}"
       BAPER_MAX_BLOB_BYTES: "${BAPER_MAX_BLOB_BYTES:-104857600}"
       BAPER_RETENTION_DAYS: "${BAPER_RETENTION_DAYS:-30}"
-      BAPER_AUTO_GC_HOURS: "24"
       # Daily online backup (integrity-checked, blobs copied incrementally) to the host folder.
       BAPER_AUTO_BACKUP_HOURS: "${BAPER_AUTO_BACKUP_HOURS:-24}"
       BAPER_BACKUP_DIR: "/backups"
-      BAPER_BACKUP_KEEP: "7"
       # Optional offsite hook run after each scheduled backup (prefer the host cron of
       # deploy/offsite-backup.sh: the image ships no rclone/restic).
       BAPER_BACKUP_COMMAND: "${BAPER_BACKUP_COMMAND:-}"
@@ -56,6 +60,7 @@ services:
       MALLOC_ARENA_MAX: "2"
       # Mail (password reset codes, new-device notices) through the postfix relay of the
       # sivad-messenger stack (network alias "postfix"; it relays for sender domain sivad.web.id).
+      # Edit the mail settings here; the env file does not override them.
       # `$$` is compose's escape for `$`: the server sets BAPER_MAIL_TO for each message.
       BAPER_MAIL_COMMAND: 'curl -sS --max-time 30 --url smtp://postfix:587 --mail-from noreply@sivad.web.id --mail-rcpt "$$BAPER_MAIL_TO" --upload-file -'
       BAPER_MAIL_FROM: "Baper <noreply@sivad.web.id>"

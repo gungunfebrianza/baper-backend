@@ -27,7 +27,8 @@ A fast, single-binary Rust sync server designed to run on a small Linux VPS so B
    ```
 4. Create your first user via CLI:
    ```bash
-   docker compose exec baper-backend baper-backend user add you@example.com --password "a-strong-passphrase"
+   # Type the password, then Enter (it is shown while you type).
+   docker compose exec baper-backend baper-backend user add you@example.com
    ```
 5. In **Baper** (macOS, Windows, or Linux), open **Settings → Cloud Sync**, enter `https://sync.yourdomain.com`, sign in, and link your project folder to a cloud vault.
 
@@ -50,8 +51,10 @@ sudo systemctl enable --now baper-backend
 
 ```bash
 # Users & devices
-baper-backend --config /etc/baper-backend/config.toml user add you@example.com --password "secretpass"
-baper-backend --config /etc/baper-backend/config.toml user passwd you@example.com --password "newpass"
+baper-backend --config /etc/baper-backend/config.toml user add you@example.com
+baper-backend --config /etc/baper-backend/config.toml user passwd you@example.com
+# Both read the password from the first line of standard input. In scripts: `... < password-file`.
+# `--password <text>` still works, but other users of the machine can see it in the process list.
 baper-backend --config /etc/baper-backend/config.toml user revoke you@example.com
 baper-backend --config /etc/baper-backend/config.toml user list
 # Delete an account (dry run without --yes). Refuses if the user is the sole owner of a vault
@@ -90,6 +93,10 @@ SSH hardening): [`deploy/RUNBOOK.md`](deploy/RUNBOOK.md).
 ## Environment Variables
 
 Every setting can be given in the TOML file (see `config.example.toml`); these env vars override it.
+The variable is always `BAPER_` plus the TOML name in capitals. A value that cannot be read (for example
+`BAPER_RETENTION_DAYS=30d`) stops the command with exit code 2 and names the variable. Blank means "not set",
+except for the comma-separated lists (`BAPER_CORS_ORIGINS`, `BAPER_METRICS_ALLOW`, `BAPER_TRUSTED_PROXIES`,
+`BAPER_PREVIOUS_SECRET_KEYS`, `BAPER_ADMIN_ALLOW`), where it means an empty list.
 
 | Variable | Default | Purpose |
 |---|---|---|
@@ -118,7 +125,22 @@ Every setting can be given in the TOML file (see `config.example.toml`); these e
 | `BAPER_VIRTUAL_COMPOSE` | `true` | Store chunk-composed blobs as tiny `BVIR` virtual recipes (zero 2× duplication + `O(log K)` range seeks) |
 | `BAPER_INLINE_BLOB_MAX_BYTES` | `0` | Optional ceiling (bytes) for storing tiny micro-blobs inline in SQLite (`0` = disabled) |
 | `BAPER_ADMIN_TOKEN` / `BAPER_ADMIN_ALLOW` | – | Optional bearer token & CIDR allowlist enabling `/v1/admin/*` |
-| `BAPER_S3_ENDPOINT` / `BUCKET` / `REGION` / `ACCESS_KEY` / `SECRET_KEY` | – | Optional S3/R2/B2 cold-tier blob replication & SigV4 presigned URLs |
+| `BAPER_S3_ENDPOINT` / `BAPER_S3_BUCKET` / `BAPER_S3_REGION` / `BAPER_S3_ACCESS_KEY` / `BAPER_S3_SECRET_KEY` | – | Optional S3/R2/B2 cold-tier blob replication & SigV4 presigned URLs |
+| `BAPER_S3_COLD_THRESHOLD_BYTES` | `1048576` | Blobs larger than this are copied to S3 when it is configured |
+| `BAPER_TRUSTED_PROXIES` | loopback and private ranges | CIDRs of proxies whose `X-Forwarded-For` is believed; blank = none |
+| `BAPER_DEFAULT_VAULT_QUOTA_BYTES` | – (unlimited) | Storage limit per vault |
+| `BAPER_MAX_PENDING_BLOB_BYTES` | `536870912` | Uncommitted upload bytes per vault before uploads get 507 (0 = unlimited) |
+| `BAPER_ACCESS_TTL_SECS` / `BAPER_REFRESH_TTL_SECS` | `604800` / `7776000` | Access and refresh token lifetimes |
+| `BAPER_RATE_LIMIT_PER_SEC` / `BAPER_RATE_LIMIT_BURST` | `30` / `120` | Request rate limit per client |
+| `BAPER_LOGIN_MAX_FAILURES` / `BAPER_LOGIN_IP_MAX_FAILURES` / `BAPER_LOGIN_EMAIL_MAX_FAILURES` | `5` / `20` / `50` | Failed sign-ins before a lockout: per email and IP, per IP, per email |
+| `BAPER_LOGIN_WINDOW_SECS` | `900` | Window for counting failed sign-ins |
+| `BAPER_LOGIN_LOCKOUT_SECS` / `BAPER_LOGIN_MAX_LOCKOUT_SECS` | `300` / `3600` | First and longest lockout |
+| `BAPER_REQUEST_TIMEOUT_SECS` | `30` | Timeout of JSON API requests (0 = off) |
+| `BAPER_MAX_CONCURRENT_REQUESTS` | `256` | Requests in flight before new ones get 503 (0 = unlimited) |
+| `BAPER_MAX_WS_PER_USER` / `BAPER_MAX_WS_TOTAL` | `32` / `2048` | WebSocket connections per user and in total (0 = unlimited) |
+| `BAPER_MAX_ARGON2_CONCURRENT` | `4` | Password hash jobs at the same time |
+| `BAPER_DB_READ_CONNS` | `4` | SQLite reader connections |
+| `BAPER_ZSTD_LEVEL` | `3` | Compression level of stored blobs (1 to 19) |
 | `BAPER_LOG_JSON` | `false` | JSON logs |
 | `MALLOC_ARENA_MAX` | – | Set to `2` in Docker; only matters if built without the default `mimalloc` feature |
 

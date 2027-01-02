@@ -225,8 +225,10 @@ enum UserAction {
     /// Create a new user account
     Add {
         email: String,
+        /// Visible in the process list and shell history; leave it out to read the password
+        /// from the first line of standard input
         #[arg(short, long)]
-        password: String,
+        password: Option<String>,
         /// Optional storage quota in MiB
         #[arg(long)]
         quota_mb: Option<i64>,
@@ -234,8 +236,10 @@ enum UserAction {
     /// Update a user's password
     Passwd {
         email: String,
+        /// Visible in the process list and shell history; leave it out to read the password
+        /// from the first line of standard input
         #[arg(short, long)]
-        password: String,
+        password: Option<String>,
     },
     /// Revoke all active device tokens for a user
     Revoke { email: String },
@@ -324,6 +328,7 @@ async fn run(command: Command, cfg: ServerConfig) -> anyhow::Result<()> {
             let auto_gc_hours = cfg.auto_gc_hours;
             let auto_backup_hours = cfg.auto_backup_hours;
             let retention_days = cfg.retention_days;
+            let data_dir = cfg.data_dir.clone();
             let backup_dir = cfg.resolved_backup_dir();
             let backup_keep = cfg.backup_keep;
             let backup_command = cfg.backup_command.clone();
@@ -443,8 +448,8 @@ async fn run(command: Command, cfg: ServerConfig) -> anyhow::Result<()> {
                 let webhook = alert_webhook.clone();
                 let mut rx = shutdown_rx.clone();
                 bg_tasks.push(tokio::spawn(async move {
-                    let mut interval = tokio::time::interval(Duration::from_secs(auto_gc_hours * 3600));
-                    interval.tick().await; // skip immediate tick at boot
+                    let every = Duration::from_secs(auto_gc_hours.saturating_mul(3600));
+                    let mut interval = ops::maintenance_interval(every, ops::last_gc_age(&data_dir));
                     loop {
                         tokio::select! {
                             _ = interval.tick() => {}
@@ -460,6 +465,7 @@ async fn run(command: Command, cfg: ServerConfig) -> anyhow::Result<()> {
                         {
                             Ok(Ok(rep)) => {
                                 metrics::record_gc_result(true, rep.delete_failures);
+                                ops::record_gc_run(&data_dir);
                                 if rep.delete_failures > 0 {
                                     let msg = format!(
                                         "scheduled gc could not remove {} blob file(s) from disk",
@@ -503,8 +509,8 @@ async fn run(command: Command, cfg: ServerConfig) -> anyhow::Result<()> {
                 let webhook = alert_webhook.clone();
                 let mut rx = shutdown_rx.clone();
                 bg_tasks.push(tokio::spawn(async move {
-                    let mut interval = tokio::time::interval(Duration::from_secs(auto_backup_hours * 3600));
-                    interval.tick().await;
+                    let every = Duration::from_secs(auto_backup_hours.saturating_mul(3600));
+                    let mut interval = ops::maintenance_interval(every, ops::latest_backup_age(&backup_dir));
                     loop {
                         tokio::select! {
                             _ = interval.tick() => {}
@@ -589,12 +595,14 @@ async fn run(command: Command, cfg: ServerConfig) -> anyhow::Result<()> {
             let state = open_state(cfg)?;
             match action {
                 UserAction::Add { email, password, quota_mb } => {
+                    let password = password_or_stdin(password)?;
                     let quota_bytes = quota_mb.map(|mb| mb * 1024 * 1024);
                     let id = create_user_sync(&state.db, &email, &password, quota_bytes)
                         .with_context(|| format!("creating user {email}"))?;
                     println!("Created user {email} (id: {id})");
                 }
                 UserAction::Passwd { email, password } => {
+                    let password = password_or_stdin(password)?;
                     let email_norm = email.trim().to_lowercase();
                     let hash = hash_password(&password)?;
                     let now = now_ms();
@@ -1166,7 +1174,30 @@ fn init_tracing(json: bool) {
     }
 }
 
+/// The `--password` value, or the first line of standard input when the option is absent.
+fn password_or_stdin(arg: Option<String>) -> anyhow::Result<String> {
+    use std::io::{BufRead, IsTerminal};
+    if let Some(p) = arg {
+        return Ok(p);
+    }
+    let stdin = std::io::stdin();
+    if stdin.is_terminal() {
+        eprintln!("New password (shown while you type), then Enter:");
+    }
+    let mut line = String::new();
+    stdin.lock().read_line(&mut line).context("reading the password from standard input")?;
+    let password = line.trim_end_matches(['\r', '\n']);
+    anyhow::ensure!(!password.is_empty(), "no password given: use standard input or --password");
+    Ok(password.to_string())
+}
+
 fn warn_insecure_config(cfg: &ServerConfig) {
+    if cfg.secret_key.is_none() {
+        tracing::warn!(
+            "secret_key is not set: 2FA and webhook secrets are stored unencrypted in the database and its backups; \
+             set BAPER_SECRET_KEY, then run `baper-backend rekey-secrets`"
+        );
+    }
     if cfg.cors_origins.trim() == "*" {
         tracing::warn!("cors_origins is '*' (allows any browser origin); restrict to explicit origins in production");
     }

@@ -56,8 +56,15 @@ jobs:
       - name: Compose files parse
         run: |
           mkdir -p src && touch .env
-          for f in deploy/vps-nginx.compose.yml deploy/staging.compose.yml; do
+          for f in deploy/docker-compose.yml deploy/vps-nginx.compose.yml deploy/staging.compose.yml; do
             BAPER_IMAGE=example/baper-backend:ci docker compose -f "$f" --project-directory . config --quiet
+          done
+      - name: Settings in the env file reach the container
+        run: |
+          echo 'BAPER_ZSTD_LEVEL=7' > .env && cp .env .env.staging
+          for f in deploy/docker-compose.yml deploy/vps-nginx.compose.yml deploy/staging.compose.yml; do
+            BAPER_IMAGE=example/baper-backend:ci docker compose -f "$f" --project-directory . config \
+              | grep -q 'BAPER_ZSTD_LEVEL: "7"' || { echo "$f drops settings"; exit 1; }
           done
 
   docker:

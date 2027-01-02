@@ -111,12 +111,12 @@ Findings are ordered by ID, not by rank. Severity, confidence, exposure and the 
 | [EXT-008](#ext-008) | Point-in-time rewind leaves later files in place | P2 | Medium | HIGH | Medium | High | Medium | INVESTIGATE | OPEN |
 | [EXT-009](#ext-009) | S3 cold tier replicates but never frees local space | P2 | Medium | HIGH | Large | High | Medium | COMPLETE INTEGRATION | OPEN |
 | [EXT-010](#ext-010) | S3 deletions can be lost or race with re-uploads | P3 | Medium | MEDIUM | Medium | Medium | Low | INVESTIGATE | INVESTIGATING |
-| [EXT-011](#ext-011) | Scheduled GC and backup restart their timer at every boot | P2 | Medium | HIGH | Small | High | Medium | REFACTOR | OPEN |
+| [EXT-011](#ext-011) | Scheduled GC and backup restart their timer at every boot | P2 | Medium | HIGH | Small | High | Medium | REFACTOR | REMEDIATED |
 | [EXT-012](#ext-012) | Offsite backup is not automatic and its failures are not alerted by the server | P2 | High | MEDIUM | Medium | High | High | COMPLETE INTEGRATION | OPEN |
 | [EXT-013](#ext-013) | File-change transaction logic is duplicated across five writers | P2 | Medium | HIGH | Large | Medium | High | CONSOLIDATE | OPEN |
 | [EXT-014](#ext-014) | Path-prefix matching has four implementations | P2 | Medium | HIGH | Medium | High | Medium | CONSOLIDATE | OPEN |
-| [EXT-015](#ext-015) | Environment configuration is incomplete and fails silently | P2 | Medium | HIGH | Small to medium | High | Medium | REFACTOR | OPEN |
-| [EXT-016](#ext-016) | Shipped compose files do not pass many supported settings | P2 | Medium | HIGH | Small | High | High | COMPLETE INTEGRATION | OPEN |
+| [EXT-015](#ext-015) | Environment configuration is incomplete and fails silently | P2 | Medium | HIGH | Small to medium | High | Medium | REFACTOR | REMEDIATED |
+| [EXT-016](#ext-016) | Shipped compose files do not pass many supported settings | P2 | Medium | HIGH | Small | High | High | COMPLETE INTEGRATION | REMEDIATED |
 | [EXT-017](#ext-017) | Unreferenced helper functions in the server crate | P4 | Low | HIGH | Small | High | Low | REMOVE CANDIDATE | OPEN |
 | [EXT-018](#ext-018) | Production wrappers used only by tests | P4 | Low | HIGH | Small | High | Low | RETAIN | OPEN |
 | [EXT-019](#ext-019) | Legacy handoff table is still written on every update | P3 | Low | HIGH | Small | Medium | Low | DEPRECATE | OPEN |
@@ -129,7 +129,7 @@ Findings are ordered by ID, not by rank. Severity, confidence, exposure and the 
 | [EXT-026](#ext-026) | Client-side modules have no consumer in this repository | P3 | Low | HIGH | Small | Medium | Medium | RETAIN | OPEN |
 | [EXT-027](#ext-027) | Operational documentation contradicts the code | P3 | Medium | HIGH | Small | High | Medium | DOCUMENT | OPEN |
 | [EXT-028](#ext-028) | Advertised feature flags ignore configuration | P3 | Low | HIGH | Small | High | Medium | REFACTOR | OPEN |
-| [EXT-029](#ext-029) | Readiness does not test that blob storage is writable | P2 | Medium | HIGH | Small | High | Medium | REFACTOR | OPEN |
+| [EXT-029](#ext-029) | Readiness does not test that blob storage is writable | P2 | Medium | HIGH | Small | High | Medium | REFACTOR | REMEDIATED |
 | [EXT-030](#ext-030) | Maintenance lock gives up after thirty seconds | P2 | Medium | HIGH | Small | High | Medium | INVESTIGATE | INVESTIGATING |
 | [EXT-031](#ext-031) | Some reads load whole tables and some hold the writer | P3 | Medium | MEDIUM | Medium | Medium | Medium | MEASURE | OPEN |
 | [EXT-032](#ext-032) | Login guard rewrites its tables periodically | P4 | Low | MEDIUM | Small | High | Low | MEASURE | OPEN |
@@ -472,7 +472,7 @@ Findings are ordered by ID, not by rank. Severity, confidence, exposure and the 
 | Field | Value |
 | --- | --- |
 | Category | 11. Operational and Maintenance Liabilities |
-| Priority and status | P2, OPEN |
+| Priority and status | P2, REMEDIATED |
 | Evidence class and confidence | OBSERVED, HIGH |
 | Severity | Medium |
 | Exposure | Servers restarted more often than the interval |
@@ -495,6 +495,7 @@ Findings are ordered by ID, not by rank. Severity, confidence, exposure and the 
 - **Risk of modification:** Low: derive the next run from the newest backup or a stored time.
 - **Risk of removal:** Not applicable.
 - **Required verification:** Test with a short interval and repeated restarts.
+- **Remediation (2027-01-02):** `maintenance_interval` derives the first run from the newest backup file and from `<data_dir>/.last-gc`, written after each successful scheduled GC. A job that is due runs 60 seconds after the start. Tests `daily_job_runs_although_the_server_restarts_every_ten_hours` and `restarts_do_not_postpone_maintenance`. A GC started by CLI or admin API does not reset the timer. A failing job is tried again at each start, otherwise once per interval. Consequence: a server without any backup now makes one a minute after its first start. The `BaperBackupStale` alert still needs a success in the same process.
 
 ### EXT-012
 
@@ -596,7 +597,7 @@ Findings are ordered by ID, not by rank. Severity, confidence, exposure and the 
 | Field | Value |
 | --- | --- |
 | Category | 11. Operational and Maintenance Liabilities |
-| Priority and status | P2, OPEN |
+| Priority and status | P2, REMEDIATED |
 | Evidence class and confidence | OBSERVED, HIGH |
 | Severity | Medium |
 | Exposure | Operators configuring by environment |
@@ -619,6 +620,7 @@ Findings are ordered by ID, not by rank. Severity, confidence, exposure and the 
 - **Risk of modification:** Low; failing on invalid values may stop servers that start today.
 - **Risk of removal:** Not applicable.
 - **Required verification:** Test that every field has an override or a documented exception; test invalid values.
+- **Remediation (2027-01-02):** Every field now has the variable `BAPER_<FIELD>`, generated from one list in `config.rs` that does not compile when a field is missing. An unreadable value stops every command with exit code 2 and names the variable, not the value. Blank keeps the default, except for the five comma-separated lists. Tests `invalid_environment_values_stop_startup_and_name_every_variable`, `environment_overrides_every_kind_of_setting` and `every_setting_is_in_the_readme_and_the_example_file`. Incompatible for a server whose environment holds an invalid value: it started with the default before and refuses to start now. Misspelled variable names are still ignored.
 
 ### EXT-016
 
@@ -627,7 +629,7 @@ Findings are ordered by ID, not by rank. Severity, confidence, exposure and the 
 | Field | Value |
 | --- | --- |
 | Category | 2. Orphaned Functionality |
-| Priority and status | P2, OPEN |
+| Priority and status | P2, REMEDIATED |
 | Evidence class and confidence | VERIFIED, HIGH |
 | Severity | Medium |
 | Exposure | Operators using the shipped templates |
@@ -650,6 +652,7 @@ Findings are ordered by ID, not by rank. Severity, confidence, exposure and the 
 - **Risk of modification:** Low.
 - **Risk of removal:** Not applicable.
 - **Required verification:** CI check comparing both lists; compose validation for all three files.
+- **Remediation (2027-01-02):** The three templates pass their whole env file to the container with `env_file`, so a new setting needs no template edit. Literal copies of defaults were removed or made overridable. Fixed on purpose: bind address, data and backup folders, and the mail relay in `vps-nginx.compose.yml`. Test `compose_templates_pass_every_setting`; CI validates all three files and checks that a value in the env file arrives. Needs Docker Compose 2.24. Remaining: the CI steps have not run yet (no Docker on the development computer), and the live production compose file is unchanged.
 
 ### EXT-017
 
@@ -1032,7 +1035,7 @@ Findings are ordered by ID, not by rank. Severity, confidence, exposure and the 
 | Field | Value |
 | --- | --- |
 | Category | 11. Operational and Maintenance Liabilities |
-| Priority and status | P2, OPEN |
+| Priority and status | P2, REMEDIATED |
 | Evidence class and confidence | OBSERVED, HIGH |
 | Severity | Medium |
 | Exposure | Health checks, deployment and monitoring |
@@ -1055,6 +1058,7 @@ Findings are ordered by ID, not by rank. Severity, confidence, exposure and the 
 - **Risk of modification:** Low: rate-limited test write or free-space check.
 - **Risk of removal:** Not applicable.
 - **Required verification:** Test with a read-only directory on Linux.
+- **Remediation (2027-01-02):** `BlobStore::is_writable` writes and removes a 4 KiB file, and reuses the result for 15 seconds. Tests `readiness_fails_when_blob_storage_cannot_be_written` and, on Unix, `read_only_blob_folder_is_not_writable`. Consequence: with a full disk `/readyz` returns 503, although reads still work, and a deployment is rolled back. Remaining: the Unix test has not run yet, and a volume with less than an upload's size but more than 4 KiB free still passes.
 
 ### EXT-030
 
@@ -1429,6 +1433,7 @@ Findings are ordered by ID, not by rank. Severity, confidence, exposure and the 
 - **Risk of modification:** Low: warn at startup, read passwords from standard input.
 - **Risk of removal:** Not applicable.
 - **Required verification:** Test the startup warning; rekey drill on a copy.
+- **Remediation (2027-01-02):** Startup warns when no secret key is set. `user add` and `user passwd` read the password from standard input when `--password` is absent; the option stays for compatibility. Tests `startup_warns_when_secrets_are_stored_unencrypted` and `cli_reads_passwords_from_stdin`. Still open: secrets are stored unencrypted without a key (warning only), typed input is visible on a terminal, and no rekey drill was run on a copy of production.
 
 ### EXT-042
 
@@ -1553,7 +1558,7 @@ The defects EXT-001 to EXT-007 need no value debate: the function is wanted and 
 
 ## Reconciliation roadmap
 
-These phases are recommendations. Phase 1 was authorized and implemented on 2027-01-02; Phase 2 was implemented on the same day, with parts of EXT-025 and EXT-034 open. Later phases have not been started.
+These phases are recommendations. Phase 1 was authorized and implemented on 2027-01-02; Phase 2 was implemented on the same day, with parts of EXT-025 and EXT-034 open. From Phase 3, EXT-011, EXT-015, EXT-016, EXT-029 and EXT-041 were worked on the same day; EXT-041 is partly open. The rest has not been started.
 
 ### Phase 1: critical integrity corrections
 

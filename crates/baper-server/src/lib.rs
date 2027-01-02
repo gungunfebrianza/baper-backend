@@ -242,7 +242,8 @@ fn request_span(req: &axum::http::Request<axum::body::Body>) -> tracing::Span {
 
 async fn build_health(state: &AppState) -> HealthResponse {
     let db_ok = state.db.ping().await;
-    let blobs_ok = state.blobs.is_writable();
+    let blobs = state.blobs.clone();
+    let blobs_ok = tokio::task::spawn_blocking(move || blobs.is_writable()).await.unwrap_or(false);
     HealthResponse {
         status: if db_ok && blobs_ok { "ok".into() } else { "degraded".into() },
         version: env!("CARGO_PKG_VERSION").into(),

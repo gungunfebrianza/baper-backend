@@ -1,8 +1,8 @@
 # Staging next to production on the same VPS: its own project, port, data volume and backups.
 #
-#   cd /opt/baper
+#   cd /opt/baper && touch .env.staging     # staging settings; always pass it with --env-file,
 #   BAPER_IMAGE=ghcr.io/<owner>/baper-backend:sha-<commit> \
-#     docker compose -f staging.compose.yml up -d
+#     docker compose -f staging.compose.yml --env-file .env.staging up -d   # or .env (production) is read
 #   curl -fsS http://127.0.0.1:4101/healthz
 #
 # or through deploy.sh (same backup / health check / rollback logic as production):
@@ -23,15 +23,20 @@ services:
     restart: unless-stopped
     ports:
       - "127.0.0.1:4101:4100"
+    # Every BAPER_* setting in .env.staging reaches the server (list: README.md). The entries below win
+    # over it, so an entry must be fixed by this file or read the variable itself. Needs
+    # Docker Compose 2.24 or newer.
+    env_file:
+      - path: .env.staging
+        required: false
     environment:
       BAPER_BIND: "0.0.0.0:4100"
       BAPER_DATA_DIR: "/var/lib/baper-backend"
-      BAPER_LOG_JSON: "true"
-      BAPER_AUTO_BACKUP_HOURS: "24"
+      BAPER_LOG_JSON: "${BAPER_LOG_JSON:-true}"
+      BAPER_AUTO_BACKUP_HOURS: "${BAPER_AUTO_BACKUP_HOURS:-24}"
       BAPER_BACKUP_DIR: "/backups"
-      BAPER_BACKUP_KEEP: "3"
-      BAPER_ALERT_WEBHOOK: "${BAPER_ALERT_WEBHOOK:-}"
-      BAPER_MAX_BLOCKING_THREADS: "8"
+      BAPER_BACKUP_KEEP: "${BAPER_BACKUP_KEEP:-3}"
+      BAPER_MAX_BLOCKING_THREADS: "${BAPER_MAX_BLOCKING_THREADS:-8}"
       MALLOC_ARENA_MAX: "2"
     volumes:
       - staging_data:/var/lib/baper-backend

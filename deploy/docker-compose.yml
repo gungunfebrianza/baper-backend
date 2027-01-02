@@ -4,16 +4,19 @@ services:
       context: ..
       dockerfile: deploy/Dockerfile
     restart: unless-stopped
+    # Every BAPER_* setting in .env reaches the server (list: README.md). The entries below win
+    # over it, so an entry must be fixed by this file or read the variable itself. Needs
+    # Docker Compose 2.24 or newer.
+    env_file:
+      - path: .env
+        required: false
     environment:
       BAPER_BIND: "0.0.0.0:8787"
       BAPER_DATA_DIR: "/var/lib/baper-backend"
-      BAPER_MAX_BLOB_BYTES: "104857600"
-      BAPER_RETENTION_DAYS: "30"
-      BAPER_LOG_JSON: "true"
+      BAPER_LOG_JSON: "${BAPER_LOG_JSON:-true}"
       # Daily online backups go to a separate host directory (not the data volume).
-      BAPER_AUTO_BACKUP_HOURS: "24"
+      BAPER_AUTO_BACKUP_HOURS: "${BAPER_AUTO_BACKUP_HOURS:-24}"
       BAPER_BACKUP_DIR: "/backups"
-      BAPER_BACKUP_KEEP: "7"
       # Optional offsite hook run via /bin/sh after each backup; gets the backup .db path and
       # manifest path as arguments (also $BAPER_BACKUP_FILE / $BAPER_BACKUP_MANIFEST).
       # Failures/timeouts are logged, never fatal. Easiest: a script on the backups mount, e.g.
@@ -28,7 +31,6 @@ services:
       BAPER_CORS_ORIGINS: "${BAPER_CORS_ORIGINS:-}"
       BAPER_MAIL_COMMAND: "${BAPER_MAIL_COMMAND:-}"
       BAPER_MAIL_FROM: "${BAPER_MAIL_FROM:-}"
-      BAPER_MAX_BLOCKING_THREADS: "16"
       # Belt-and-braces: the binary uses mimalloc, this caps glibc arenas otherwise.
       MALLOC_ARENA_MAX: "2"
     volumes:

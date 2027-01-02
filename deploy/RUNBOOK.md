@@ -189,9 +189,16 @@ EOF
 chmod 600 /opt/baper/offsite.env
 /opt/baper/src/deploy/offsite-backup.sh --env-file /opt/baper/offsite.env --dry-run
 /opt/baper/src/deploy/offsite-backup.sh --env-file /opt/baper/offsite.env
-# crontab -e (the scheduled backup runs 24 h after container start; check its time in the logs)
+# crontab -e (the scheduled backup runs 24 h after the newest backup, restarts included; check its time in the logs)
 30 4 * * * /opt/baper/src/deploy/offsite-backup.sh --env-file /opt/baper/offsite.env >>/var/log/baper-offsite.log 2>&1
 ```
+
+Google Drive works as the rclone remote. Three points from <https://rclone.org/drive/>: create your own
+Google client ID (the shared one is being retired), publish that Google app (in "Testing" status the
+sign-in expires after a week), and choose the scope `drive.file` (rclone then sees only files it
+created). Put an rclone `crypt` remote on top and use it as the target (`offsite-crypt:`), because
+backups contain password hashes and the files of vaults without end-to-end encryption. **Keep the crypt
+passwords somewhere other than this VPS**; without them the copy cannot be read.
 
 With restic (deduplicated, encrypted, snapshots): set `BAPER_OFFSITE_TOOL=restic`,
 `BAPER_OFFSITE_TARGET=<repository>` (or `RESTIC_REPOSITORY`), `RESTIC_PASSWORD_FILE=...` plus the

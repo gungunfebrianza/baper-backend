@@ -53,7 +53,7 @@ Three dimensions have the same value for every feature:
 - **Operational: UNKNOWN.** The release workflow publishes an image for each push to `main`, and the runbook and blog describe a live server. Neither proves which version is running.
 - **Usage: UNKNOWN**, except for [FEAT-043](#feat-043) to [FEAT-046](#feat-046). For those, no non-test caller exists in this repository. The scope of that statement is this repository only.
 
-Integration tests here use the real router, a temporary SQLite database and real files. They are not called end-to-end because no client application takes part. On 2027-01-02, all 174 existing tests passed on Windows (97 unit, 77 integration), 183 after Phase 1, and 238 after Phase 2, mostly from splitting long tests; Unix-only branches did not run.
+Integration tests here use the real router, a temporary SQLite database and real files. They are not called end-to-end because no client application takes part. On 2027-01-02, all 174 existing tests passed on Windows (97 unit, 77 integration), 183 after Phase 1, 238 after Phase 2, mostly from splitting long tests, and 248 after the Phase 3 items; Unix-only branches did not run.
 
 ## Status matrix
 
@@ -1293,11 +1293,10 @@ The detail tables above trace each feature. These links are missing:
 | Implemented without an entry point | None among features; unused helper functions only | [EXT-017](EXTERNALITIES.md#ext-017) |
 | Interface elements without behaviour | Not applicable: this repository has no user interface | None |
 | Backend functionality without an identifiable consumer | Client usage of every API is UNKNOWN; client toolkit has no caller here | [EXT-026](EXTERNALITIES.md#ext-026) |
-| Missing persistence | Webhook delivery queue, S3 retry queue, scheduler times | [EXT-033](EXTERNALITIES.md#ext-033), [EXT-010](EXTERNALITIES.md#ext-010), [EXT-011](EXTERNALITIES.md#ext-011) |
+| Missing persistence | Webhook delivery queue, S3 retry queue | [EXT-033](EXTERNALITIES.md#ext-033), [EXT-010](EXTERNALITIES.md#ext-010) |
 | Incomplete authorization | Path-restricted tokens; credential revocation | [EXT-002](EXTERNALITIES.md#ext-002), [EXT-004](EXTERNALITIES.md#ext-004) |
 | Without meaningful tests | Deployment scripts; WebSocket presence; admin GC and scrub endpoints | [EXT-025](EXTERNALITIES.md#ext-025) |
-| Documented but not fully present | S3 as a space-saving tier; exact rewind; an environment override for every setting | [EXT-009](EXTERNALITIES.md#ext-009), [EXT-008](EXTERNALITIES.md#ext-008), [EXT-015](EXTERNALITIES.md#ext-015) |
-| Present but missing from the README settings table | Eight environment variables | [EXT-015](EXTERNALITIES.md#ext-015) |
+| Documented but not fully present | S3 as a space-saving tier; exact rewind | [EXT-009](EXTERNALITIES.md#ext-009), [EXT-008](EXTERNALITIES.md#ext-008) |
 | Available only in demonstration environments | None found | None |
 | Dependent on infrastructure not provided | S3 bucket, mail relay, Prometheus, offsite target | [EXT-009](EXTERNALITIES.md#ext-009), [EXT-012](EXTERNALITIES.md#ext-012), [EXT-016](EXTERNALITIES.md#ext-016) |
 
@@ -1361,7 +1360,7 @@ Journeys are reconstructed from the API and tests. Steps inside client applicati
 - **Capabilities:** [FEAT-051](#feat-051), [FEAT-052](#feat-052), [FEAT-053](#feat-053), [FEAT-057](#feat-057), [FEAT-059](#feat-059), [FEAT-060](#feat-060).
 - **Expected outcome:** a new version runs, or the previous one returns, and a usable backup exists.
 - **Observed implementation:** `deploy.sh` pulls an image, tags the old one, makes a backup, replaces the container, checks readiness and rolls back on failure.
-- **Failure conditions:** a full disk may not be noticed by readiness ([EXT-029](EXTERNALITIES.md#ext-029)); backups may stay on the same host ([EXT-012](EXTERNALITIES.md#ext-012)).
+- **Failure conditions:** a nearly full disk may not be noticed by readiness ([EXT-029](EXTERNALITIES.md#ext-029)); backups may stay on the same host ([EXT-012](EXTERNALITIES.md#ext-012)).
 - **Verification:** backup and drill commands passed in tests; scripts were only read.
 - **Uncertainty:** the state of the live server.
 

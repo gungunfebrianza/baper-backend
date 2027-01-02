@@ -164,6 +164,42 @@ pub fn latest_backup(dir: &Path) -> std::io::Result<Option<(PathBuf, Option<Path
     }))
 }
 
+/// Wait before the first scheduled run after a start, so maintenance does not compete with boot.
+const FIRST_RUN_MIN_DELAY: Duration = Duration::from_secs(60);
+
+/// Time from a server start to the first scheduled run of a job that last ran `since_last` ago
+/// (`None` = never or unknown). Restarts therefore do not postpone a job that is due.
+pub fn first_run_delay(every: Duration, since_last: Option<Duration>) -> Duration {
+    every.saturating_sub(since_last.unwrap_or(every)).max(FIRST_RUN_MIN_DELAY)
+}
+
+/// Timer for a maintenance job: first tick after [`first_run_delay`], then once per `every`.
+pub fn maintenance_interval(every: Duration, since_last: Option<Duration>) -> tokio::time::Interval {
+    tokio::time::interval_at(tokio::time::Instant::now() + first_run_delay(every, since_last), every)
+}
+
+fn file_age(path: &Path) -> Option<Duration> {
+    std::time::SystemTime::now().duration_since(std::fs::metadata(path).ok()?.modified().ok()?).ok()
+}
+
+/// Age of the newest backup in `dir`.
+pub fn latest_backup_age(dir: &Path) -> Option<Duration> {
+    file_age(&latest_backup(dir).ok()??.0)
+}
+
+/// Its modification time is the time of the last successful scheduled GC.
+const LAST_GC_FILE: &str = ".last-gc";
+
+pub fn last_gc_age(data_dir: &Path) -> Option<Duration> {
+    file_age(&data_dir.join(LAST_GC_FILE))
+}
+
+pub fn record_gc_run(data_dir: &Path) {
+    if let Err(e) = std::fs::write(data_dir.join(LAST_GC_FILE), now_ms().to_string()) {
+        tracing::warn!(error = %e, "could not record the gc time; gc will run again after a restart");
+    }
+}
+
 /// Delete all but the newest `keep` backups (DB + manifest) in `dir`. `keep == 0` keeps all.
 /// Only files matching the backup naming scheme are touched. Returns the number of files removed.
 pub fn prune_backups(dir: &Path, keep: usize) -> std::io::Result<usize> {
@@ -614,9 +650,7 @@ fn dir_entry_count(dir: &Path) -> usize {
 }
 
 fn latest_backup_age_secs(backup_dir: &Path) -> Option<u64> {
-    let (db_file, _) = latest_backup(backup_dir).ok()??;
-    let mtime = std::fs::metadata(db_file).ok()?.modified().ok()?;
-    std::time::SystemTime::now().duration_since(mtime).ok().map(|d| d.as_secs())
+    latest_backup_age(backup_dir).map(|d| d.as_secs())
 }
 
 /// Inspect the local database, blob store, and optional backup directory without mutating data.
@@ -1048,6 +1082,38 @@ mod tests {
         let body: serde_json::Value = serde_json::from_str(request.split("\r\n\r\n").nth(1).unwrap()).unwrap();
         assert_eq!(body["event"], "backup_failed");
         assert!(body["text"].as_str().unwrap().contains("page 7"));
+    }
+
+    #[test]
+    fn restarts_do_not_postpone_maintenance() {
+        let hour = Duration::from_secs(3600);
+        let day = 24 * hour;
+        assert_eq!(first_run_delay(day, Some(hour)), 23 * hour);
+        for due in [None, Some(day), Some(30 * day), Some(day - Duration::from_secs(5))] {
+            assert_eq!(first_run_delay(day, due), FIRST_RUN_MIN_DELAY);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!((last_gc_age(dir.path()), latest_backup_age(dir.path())), (None, None));
+        record_gc_run(dir.path());
+        std::fs::write(dir.path().join("baper-20260101-000000.db"), b"x").unwrap();
+        assert!(last_gc_age(dir.path()).unwrap() < hour);
+        assert!(latest_backup_age(dir.path()).unwrap() < hour);
+    }
+
+    /// EXT-011: a daily job on a server that restarts every 10 hours never ran.
+    #[test]
+    fn daily_job_runs_although_the_server_restarts_every_ten_hours() {
+        let hours = |h: u64| Duration::from_secs(h * 3600);
+        let (mut last, mut runs) = (hours(0), Vec::new());
+        for start in (0..12).map(|n| hours(10 * n)) {
+            let mut next = start + first_run_delay(hours(24), Some(start - last));
+            while next < start + hours(10) {
+                last = next;
+                runs.push(next.as_secs() / 3600);
+                next += hours(24);
+            }
+        }
+        assert_eq!(runs, [24, 48, 72, 96]);
     }
 
     #[test]

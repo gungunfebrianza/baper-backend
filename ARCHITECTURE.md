@@ -57,7 +57,7 @@ Related documents: [FEATURES.md](FEATURES.md), [EXTERNALITIES.md](EXTERNALITIES.
 | --- | --- |
 | `cargo fmt --all -- --check` | Passed |
 | `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` | Passed |
-| `cargo test --workspace --locked --offline` | 174 passed, 0 failed at the baseline; 183 passed after Phase 1, 238 after Phase 2 |
+| `cargo test --workspace --locked --offline` | 174 passed, 0 failed at the baseline; 183 passed after Phase 1, 238 after Phase 2, 248 after the Phase 3 items |
 | Temporary probes for suspected defects | Eight defects reproduced; see the [recipes](EXTERNALITIES.md#reproduction-recipes) |
 | `cargo audit`, `shellcheck`, container build, compose validation | Not run: tools not installed |
 
@@ -772,7 +772,7 @@ The blog reports about 14 MB of memory in normal operation under a 512 MB limit.
 | --- | --- | --- | --- |
 | CPU | Argon2, zstd, SHA-256, diff, export checksum | Blocking pool, Argon2 limit, diff cell limit | Large exports |
 | Memory | Full-list queries, JSON bodies, diff | 4 MiB JSON bodies, 1 MiB diff files | [EXT-001](EXTERNALITIES.md#ext-001), [EXT-031](EXTERNALITIES.md#ext-031) |
-| Storage | Blobs, history, same-host backups | Quotas, retention, GC | GC depends on uptime ([EXT-011](EXTERNALITIES.md#ext-011)) |
+| Storage | Blobs, history, same-host backups | Quotas, retention, GC | Scheduled GC survives restarts ([EXT-011](EXTERNALITIES.md#ext-011)) |
 | Network | Blob transfer, webhooks, S3 | Rate and concurrency limits | Outbound calls depend on `curl` |
 | Concurrency | One writer connection | WAL readers, short transactions | Long GC or listings delay commits |
 
@@ -782,7 +782,7 @@ The blog reports about 14 MB of memory in normal operation under a 512 MB limit.
 | --- | --- | --- | --- |
 | Process abort | Full outage until restart | Container restart, monitor script | Automatic restart policy |
 | Poisoned writer | Writes fail | `/readyz`, metric, alert rule | Manual restart ([EXT-039](EXTERNALITIES.md#ext-039)) |
-| Disk full or read-only | Writes fail | Monitor script; not readiness ([EXT-029](EXTERNALITIES.md#ext-029)) | Free space |
+| Disk full or read-only | Writes fail | Readiness test write; monitor script ([EXT-029](EXTERNALITIES.md#ext-029)) | Free space |
 | Damaged blob | One file unreadable | Scrubber | Client upload or backup |
 | Disk lost | Data lost, including local backups | Outage | Offsite copy, if configured ([EXT-012](EXTERNALITIES.md#ext-012)) |
 | Webhook receiver down | Events lost after two retries | Log | Change feed |

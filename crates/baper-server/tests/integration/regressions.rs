@@ -485,3 +485,99 @@ async fn batch_restore_skips_missing_revisions_but_fails_on_internal_errors() {
     let (st, v) = post(&ctx.app, &uri, &ctx.token, json!({"items": [{"path": "a.md", "rev": 1}]})).await;
     assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR, "{v}");
 }
+
+fn cli(data_dir: &std::path::Path, env: &[(&str, &str)], args: &[&str], stdin: &str) -> std::process::Output {
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new(env!("CARGO_BIN_EXE_baper-backend"))
+        .env("BAPER_DATA_DIR", data_dir)
+        .envs(env.iter().copied())
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // A command that rejects its arguments may exit before reading.
+    let _ = child.stdin.take().unwrap().write_all(stdin.as_bytes());
+    child.wait_with_output().unwrap()
+}
+
+/// EXT-015: a mistyped number was ignored, and the default stayed active without a trace.
+#[test]
+fn invalid_environment_values_stop_startup_and_name_every_variable() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = [("BAPER_RETENTION_DAYS", "30d"), ("BAPER_VIRTUAL_COMPOSE", "maybe"), ("BAPER_MAX_WS_TOTAL", "")];
+    let out = cli(dir.path(), &env, &["user", "list"], "");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("BAPER_RETENTION_DAYS") && stderr.contains("BAPER_VIRTUAL_COMPOSE"), "{stderr}");
+    // Compose passes unset variables as empty strings: those keep the default.
+    assert!(!stderr.contains("BAPER_MAX_WS_TOTAL"), "{stderr}");
+}
+
+/// EXT-041: `--password` shows the password in the process list, so it can come from stdin.
+#[test]
+fn cli_reads_passwords_from_stdin() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = cli(dir.path(), &[], &["user", "add", EMAIL], "first long password\n");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let out = cli(dir.path(), &[], &["user", "passwd", EMAIL], "second long password\r\n");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let cfg = ServerConfig { data_dir: dir.path().to_path_buf(), ..Default::default() };
+    let hash: String = AppState::open(cfg)
+        .unwrap()
+        .db
+        .with_read_conn(|c| Ok(c.query_row("SELECT password_hash FROM users", [], |r| r.get(0))?))
+        .unwrap();
+    assert!(baper_server::auth::verify_password("second long password", &hash));
+    assert!(!cli(dir.path(), &[], &["user", "passwd", EMAIL], "").status.success(), "no password given");
+}
+
+/// EXT-041: storing second factors in plain text was silent.
+#[test]
+fn startup_warns_when_secrets_are_stored_unencrypted() {
+    let dir = tempfile::tempdir().unwrap();
+    // The unusable address makes `serve` exit after its startup checks.
+    let bind = ("BAPER_BIND", "not-an-address");
+    let warned = |env: &[(&str, &str)]| {
+        let out = cli(dir.path(), env, &["serve"], "");
+        assert!(!out.status.success());
+        String::from_utf8_lossy(&out.stdout).contains("secret_key is not set")
+    };
+    assert!(warned(&[bind]));
+    assert!(!warned(&[bind, ("BAPER_SECRET_KEY", "a passphrase for this test")]));
+}
+
+/// EXT-029: readiness only looked for the folders, so a volume without space or write access
+/// passed. A folder in the place of the test file makes the write fail on every platform.
+#[tokio::test]
+async fn readiness_fails_when_blob_storage_cannot_be_written() {
+    for broken in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = ServerConfig { data_dir: dir.path().to_path_buf(), ..Default::default() };
+        let app = baper_server::build_router(AppState::open(cfg).unwrap());
+        if broken {
+            std::fs::create_dir(dir.path().join("blobs/.tmp/.write-probe")).unwrap();
+            std::fs::write(dir.path().join("blobs/.tmp/.write-probe/x"), b"").unwrap();
+        }
+        let req = Request::builder().uri("/readyz").body(Body::empty()).unwrap();
+        let status = app.oneshot(req).await.unwrap().status();
+        assert_eq!(status, if broken { StatusCode::SERVICE_UNAVAILABLE } else { StatusCode::OK });
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn read_only_blob_folder_is_not_writable() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let store = baper_server::blobs::BlobStore::open(dir.path(), 1024, 3).unwrap();
+    let tmp = dir.path().join(".tmp");
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o555)).unwrap();
+    // Root ignores permissions: nothing to check then.
+    if std::fs::write(tmp.join("x"), b"").is_err() {
+        assert!(!store.is_writable());
+    }
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
